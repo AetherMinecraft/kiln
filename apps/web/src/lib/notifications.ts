@@ -1,3 +1,4 @@
+import { scopeTypeSchema } from "@workspace/contracts"
 import { z } from "zod"
 
 const releaseUrlSchema = z.url({ protocol: /^https$/ })
@@ -6,8 +7,17 @@ const notificationResourceSchema = z.object({
   id: z.string(),
   name: z.string(),
   relayId: z.string(),
-  type: z.enum(["relay", "instance", "database", "app"]),
+  type: scopeTypeSchema.exclude(["tunnel"]),
 })
+
+// What was moved or duplicated: an instance, or a volume, which has no page
+// of its own.
+const migratedResourceSchema = notificationResourceSchema.extend({
+  type: z.enum(["instance", "database", "app", "volume"]),
+})
+export type MigratedNotificationResource = z.infer<
+  typeof migratedResourceSchema
+>
 
 const severitySchema = z.enum([
   "critical",
@@ -43,6 +53,12 @@ export const notificationContentSchema = z.discriminatedUnion("kind", [
     url: releaseUrlSchema.nullable(),
     version: z.string(),
   }),
+  // Kiln hasn't been backed up off its machine for a while, or ever. It goes
+  // away once it has.
+  z.object({
+    kind: z.literal("kiln.backup-overdue"),
+    lastAt: z.number().nullable(),
+  }),
   z.object({
     actorName: z.string(),
     invitationId: z.string(),
@@ -67,13 +83,22 @@ export const notificationContentSchema = z.discriminatedUnion("kind", [
     resource: notificationResourceSchema,
     usedBytes: z.number(),
   }),
-  // An image app's tag names a newer image than the one it runs. What
-  // happens next, deploying it or not, is on the app's page.
+  // An instance's image tag names a newer image than the one it runs: an
+  // App's, a database's, a game server's. What happens next, deploying it
+  // or not, is on its page.
   z.object({
     digest: z.string(),
     image: z.string(),
-    kind: z.literal("app.image-update"),
+    kind: z.literal("instance.image-update"),
     resource: notificationResourceSchema,
+  }),
+  // The Brick an instance was installed from has a newer revision of its
+  // recipe. Taking it, or not, is on the instance's page.
+  z.object({
+    brickName: z.string(),
+    kind: z.literal("instance.brick-update"),
+    resource: notificationResourceSchema,
+    revision: z.number().int().positive(),
   }),
   // An app finished deploying when someone else, or Kiln itself, started
   // it. `update` marks an image update, which says the app was updated. The
@@ -98,18 +123,18 @@ export const notificationContentSchema = z.discriminatedUnion("kind", [
     resources: z.array(notificationResourceSchema).min(1),
     severity: severitySchema,
   }),
-  // A game server finished copying to a new one, as a duplicate or a move to
-  // another Relay. A finished move offers to delete the server it left;
+  // A resource finished copying to a new one, as a duplicate or a move to
+  // another Relay. A finished move offers to delete the one it left;
   // `sourceDeleting` marks one the move deletes itself after a final backup,
   // and `sourceDeleted` one that's gone.
   z.object({
-    destination: notificationResourceSchema,
+    destination: migratedResourceSchema,
     error: z.string().optional(),
-    kind: z.literal("server.migration"),
+    kind: z.literal("resource.migration"),
     migrationId: z.string(),
     mode: z.enum(["duplicate", "migrate"]),
     outcome: z.enum(["completed", "failed", "cancelled"]),
-    source: notificationResourceSchema,
+    source: migratedResourceSchema,
     sourceDeleted: z.boolean().optional(),
     sourceDeleting: z.boolean().optional(),
   }),
@@ -169,6 +194,7 @@ export const storedNotificationContentSchema = z.union([
 export const formerNotificationKinds: Partial<
   Record<NotificationKind, ReadonlyArray<string>>
 > = {
+  "instance.image-update": ["app.image-update"],
   "kiln.updated": ["relay.updated"],
   "security.report": ["security.vulnerabilities"],
 }

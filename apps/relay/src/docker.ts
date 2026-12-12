@@ -21,11 +21,14 @@ import {
   type DockerContainerSummary,
   type DockerLogOptions,
 } from "./docker-engine.js"
+import { gameServerBrick } from "./bricks.js"
 import type { BrickCatalog } from "./bricks.js"
 import type { DockerCleanup } from "./docker-cleanup.js"
 import { directoryApparentSizeEffect } from "./disk-usage.js"
 import { ensuringPromise, recoverPromise } from "./effect/promise.js"
 import { reportRelayError } from "./effect/runtime.js"
+import type { RelayInstanceImageCheckResult } from "@workspace/contracts"
+import { checkContainerImages, installedRevision } from "./image-checks.js"
 import type {
   RelayStateStore,
   RelayStoredLifecycleSession,
@@ -46,14 +49,13 @@ import type {
   ResourceLimits,
 } from "@workspace/contracts"
 import {
-  builtinTailscaleBrickId,
   NO_RESOURCE_LIMITS,
   brickConsoleSchema,
   brickReadinessSchema,
   brickVariableValuesSchema,
   DEFAULT_INSTANCE_DISK_LIMIT_BYTES,
+  isInstanceId,
   relayInstanceLifecycleEventTime as lifecycleEventTime,
-  relayInstanceTailscaleSchema,
 } from "@workspace/contracts"
 
 import type { RelayConfig, RelayInstanceConfig } from "./config.js"
@@ -88,6 +90,7 @@ import {
 } from "./console-parsing.js"
 import { procNetTcpHasListener } from "./docker-port-parsing.js"
 import { legacyDiskLimitAssignments } from "./resource-quotas.js"
+import { instanceIdFrom } from "./instance-keys.js"
 import { containerPower } from "./resource-power.js"
 import {
   containerCpuAndMemory,
@@ -119,6 +122,8 @@ interface DockerInspect {
     Tty?: boolean
   }
   Id: string
+  /** The image it runs, by ID. */
+  Image?: string
   HostConfig?: {
     Memory?: number
     NanoCpus?: number
@@ -364,11 +369,7 @@ function instanceConnectAddress(input: {
   gameHost?: string
   publicPort?: number
   relayHost?: string
-  tailscaleHost?: string
 }): string {
-  const tailscaleHost = input.tailscaleHost?.trim()
-  if (tailscaleHost) return tailscaleHost
-
   const publicHost =
     input.gameHost?.trim() ||
     input.discoveredPublicIp?.trim() ||
@@ -773,30 +774,24 @@ export class DockerDriver {
   }
 
   /**
-   * Where a game server's files live. Inspects only its container when
-   * addressed by its full id, rather than every server the way
-   * `findInstance` does. Other ids, and a fleet whose labels discovery would
-   * reject as ambiguous, fall back to it.
+   * Where a game server's files live. Inspects only its container, rather
+   * than every server the way `findInstance` does. A fleet whose labels
+   * discovery would reject as ambiguous falls back to it.
    */
   async findFileRoot(
     id: string
   ): Promise<Pick<RelayInstanceConfig, "directory" | "id"> | null> {
-    if (/^[a-f0-9]{40}$/u.test(id)) {
+    if (isInstanceId(id)) {
       const serverIdLabel = this.#config.serverIdLabel
       const containers = await this.#inspectManaged((owned) => {
         // Checked as discovery does, from the listing's labels: ids compare
-        // case-insensitively and must be unique in full and in short.
+        // case-insensitively, an old one as its new one, and must be unique.
         const ids = owned.map((container) =>
-          container.Labels?.[serverIdLabel]?.toLowerCase()
+          instanceIdFrom(container.Labels?.[serverIdLabel])
         )
-        const valid = ids.filter(
-          (value): value is string =>
-            value !== undefined && /^[a-f0-9]{40}$/u.test(value)
-        )
+        const valid = ids.filter((value): value is string => value !== null)
         const unambiguous =
-          valid.length === ids.length &&
-          new Set(valid).size === valid.length &&
-          new Set(valid.map((value) => value.slice(0, 8))).size === valid.length
+          valid.length === ids.length && new Set(valid).size === valid.length
         const match = owned[ids.indexOf(id)]
         return unambiguous && match ? [match.Id] : []
       })
@@ -820,23 +815,23 @@ export class DockerDriver {
     return found?.config ?? null
   }
 
-  async publishedHostPorts(
-    protocol: "tcp" | "udp",
-    range: { end: number; start: number }
-  ): Promise<Set<number>> {
-    const publishedPort =
-      range.start === range.end
-        ? `${range.start}/${protocol}`
-        : `${range.start}-${range.end}/${protocol}`
-    const containers = await runEffect(
-      this.#engine.listContainers({ filters: { publish: [publishedPort] } })
+  // A game server's container, for a shell in it.
+  async terminalContainer(
+    id: string
+  ): Promise<{ id: string; running: boolean } | null> {
+    const found = (await this.#discover()).find((item) =>
+      matchesInstanceId(item.config, id)
     )
-    return new Set(
-      containers.flatMap((container) =>
-        (container.Ports ?? []).flatMap((port) =>
-          port.Type === protocol && port.PublicPort ? [port.PublicPort] : []
-        )
-      )
+    return found
+      ? { id: found.container.Id, running: found.container.State.Running }
+      : null
+  }
+
+  // Every running game server's container, for sweeping shells a stopped
+  // Relay left in them.
+  async runningContainerIds(): Promise<Array<string>> {
+    return (await this.#discover()).flatMap(({ container }) =>
+      container.State.Running ? [container.Id] : []
     )
   }
 
@@ -1563,8 +1558,9 @@ export class DockerDriver {
         configured: instance.brickConsoleStopCommands,
         instanceId: instance.id,
         load: async (source) =>
-          (await bricks.recipe(source, instance.brickSnapshotSha256)).console
-            ?.stopCommands ?? [],
+          gameServerBrick(
+            await bricks.recipe(source, instance.brickSnapshotSha256)
+          ).stopCommands ?? [],
         source: instance.brickSource,
       })
     )
@@ -1581,12 +1577,7 @@ export class DockerDriver {
       completedPrefix: null,
       suggestions: [],
     }
-    const implementation = (instance.brickId ?? instance.implementation)
-      .trim()
-      .toLowerCase()
-    if (!["paper", "folia", "purpur"].includes(implementation)) {
-      return emptyResult
-    }
+    if (!instance.brickConsoleCompletion) return emptyResult
 
     return this.#withConsoleLock(instance.id, async () => {
       const discovered = await this.#findDiscovered(instance.id)
@@ -1939,16 +1930,15 @@ export class DockerDriver {
     instance: RelayInstanceConfig,
     container: DockerInspect
   ): Promise<boolean | undefined> {
+    const minecraft = instance.brickType === "minecraft"
     const protocol =
-      instance.brickPrimaryPortProtocol ??
-      (instance.brickNetworkMode === "minecraft-backend" ? "tcp" : undefined)
+      instance.brickPrimaryPortProtocol ?? (minecraft ? "tcp" : undefined)
     const port = instance.brickPrimaryPort
     if ((protocol !== "tcp" && protocol !== "both") || !port) return undefined
 
     const addresses = Object.values(
       container.NetworkSettings?.Networks ?? {}
     ).flatMap(({ IPAddress: address }) => (address ? [address] : []))
-    const minecraft = instance.brickNetworkMode === "minecraft-backend"
     const probe = minecraft ? minecraftStatusReady : tcpPortOpen
     const attempts = await Promise.all(
       addresses.map((address) => probe(address, port))
@@ -2041,7 +2031,9 @@ export class DockerDriver {
     const readiness = await runEffect(
       promiseEffect(
         async () =>
-          (await bricks.recipe(source, instance.brickSnapshotSha256)).readiness
+          gameServerBrick(
+            await bricks.recipe(source, instance.brickSnapshotSha256)
+          ).readiness ?? undefined
       ).pipe(
         Effect.catch((cause) =>
           Effect.logWarning("Could not recover legacy Brick readiness", {
@@ -2331,7 +2323,7 @@ export class DockerDriver {
           !quotaStops.has(current.config.id)
         ) {
           // Waits for its lane apart from the scan, so a server busy
-          // reinstalling doesn't hold up every other server's scan. One
+          // redeploying doesn't hold up every other server's scan. One
           // waits per server at a time.
           const instanceId = current.config.id
           quotaStops.add(instanceId)
@@ -2396,28 +2388,11 @@ export class DockerDriver {
   }
 
   async #consoleTargets(
-    instance: RelayInstanceConfig,
+    _instance: RelayInstanceConfig,
     discovered: DiscoveredInstance,
-    signal?: AbortSignal
+    _signal?: AbortSignal
   ): Promise<Array<ConsoleTarget>> {
-    if (instance.brickId !== builtinTailscaleBrickId) {
-      return [{ component: null, container: discovered.container }]
-    }
-    const companionName = this.#resources.tailscaleStackDnsContainer(
-      instance.id
-    )
-    const companion = await Effect.runPromise(
-      this.#engine
-        .inspectContainer<DockerInspect>(companionName)
-        .pipe(Effect.catch(() => Effect.succeed(null))),
-      { signal }
-    )
-    return [
-      { component: "tailscale", container: discovered.container },
-      ...(companion
-        ? [{ component: "coredns" as const, container: companion }]
-        : []),
-    ]
+    return [{ component: null, container: discovered.container }]
   }
 
   // Runs on every snapshot: one listing, then one inspect per server, all on
@@ -2426,6 +2401,53 @@ export class DockerDriver {
    * Inspects the server containers this Relay owns that `select` picks from
    * their listing, by container id.
    */
+  /**
+   * What each game server's image tag names now, against what its
+   * container runs. A deploy pulls that tag again.
+   */
+  async checkImages(
+    ids: ReadonlyArray<string>,
+    signal?: AbortSignal
+  ): Promise<Array<RelayInstanceImageCheckResult>> {
+    const serverIdLabel = this.#config.serverIdLabel
+    const idOf = (labels: Record<string, string | undefined> | null) =>
+      instanceIdFrom(labels?.[serverIdLabel])
+    const containers = await this.#inspectManaged(
+      (owned) =>
+        owned.flatMap((container) =>
+          ids.includes(idOf(container.Labels ?? null) ?? "")
+            ? [container.Id]
+            : []
+        ),
+      signal
+    )
+    return checkContainerImages(
+      this.#engine,
+      ids.map((id) => {
+        const container = containers.find(
+          (candidate) => idOf(candidate.Config.Labels) === id
+        )
+        const source = container?.Config.Labels?.["kiln.brick.source"]
+        return {
+          ...(source && {
+            brick: {
+              revision: installedRevision(container?.Config.Labels ?? {}),
+              source,
+            },
+          }),
+          container: container
+            ? {
+                image: container.Config.Image,
+                imageId: container.Image ?? null,
+              }
+            : null,
+          id,
+        }
+      }),
+      signal
+    )
+  }
+
   #inspectManaged(
     select: (
       owned: ReadonlyArray<DockerContainerSummary>
@@ -2513,19 +2535,12 @@ export class DockerDriver {
         ) ?? DEFAULT_INSTANCE_DISK_LIMIT_BYTES
       ),
     }))
-    const fullIds = new Set<string>()
-    const shortIds = new Set<string>()
+    const ids = new Set<string>()
     for (const { config } of discovered) {
-      if (fullIds.has(config.id)) {
+      if (ids.has(config.id)) {
         throw new Error(`Duplicate kiln.server.id ${config.id}`)
       }
-      if (shortIds.has(config.shortId)) {
-        throw new Error(
-          `The first 8 characters of kiln.server.id must be unique; ${config.shortId} is duplicated`
-        )
-      }
-      fullIds.add(config.id)
-      shortIds.add(config.shortId)
+      ids.add(config.id)
     }
     return discovered
   }
@@ -2550,8 +2565,12 @@ export class DockerDriver {
     const directory = resolve(serverMount.Source)
     const owned = labels["kiln.relay.owned"] === "true"
     const ownedDirectory = labels["kiln.instance.directory"]
+    // A folder named after its ID, or after its old one before 12-character
+    // IDs, which it keeps.
     const usesOwnedDirectory = Boolean(
-      owned && ownedDirectory && /^[a-f0-9]{40}$/iu.test(ownedDirectory)
+      owned &&
+      ownedDirectory &&
+      /^(?:[a-f0-9]{40}|[a-f0-9]{12})$/iu.test(ownedDirectory)
     )
     let relativeDirectory =
       usesOwnedDirectory && ownedDirectory
@@ -2582,6 +2601,11 @@ export class DockerDriver {
     const validNetworkMode = normalizedBrickNetworkMode(
       labels["kiln.brick.network-mode"]
     )
+    const brickType = labels["kiln.brick.type"]
+    const validBrickType =
+      brickType && /^[a-z][a-z0-9-]{0,31}$/u.test(brickType)
+        ? brickType
+        : undefined
     const brickReadiness = parseBrickReadinessLabel(
       labels["kiln.brick.readiness"]
     )
@@ -2601,10 +2625,6 @@ export class DockerDriver {
       instanceHost: labels["kiln.instance.public-host"],
       relayHost: this.#config.advertisedHost,
     })
-    const tailscale = relayInstanceTailscaleSchema.parse({
-      enabled: labels["kiln.instance.tailscale-enabled"] === "true",
-      subdomain: labels["kiln.instance.tailscale-subdomain"],
-    })
     const implementation = titleCase(validBrickId ?? parsed?.[1] ?? name)
     const version =
       labels["kiln.instance.version"] ??
@@ -2618,19 +2638,41 @@ export class DockerDriver {
       labels["kiln.instance.java"] ??
       container.Config.Image.split(":").at(-1) ??
       "Unknown"
-    const rawId = container.Config.Labels?.[this.#config.serverIdLabel]
-    if (!rawId || !/^[a-f0-9]{40}$/iu.test(rawId)) {
+    // A server from before 12-character IDs carries its old one, which
+    // stands for its new one (instance-keys.ts).
+    const id = instanceIdFrom(
+      container.Config.Labels?.[this.#config.serverIdLabel]
+    )
+    if (!id) {
       throw new Error(
-        `${container.Name} must have a ${this.#config.serverIdLabel} label containing 40 hexadecimal characters`
+        `${container.Name} must have a ${this.#config.serverIdLabel} label containing 12 hexadecimal characters`
       )
     }
-    const id = rawId.toLowerCase()
     return {
       brickFormat: labels["kiln.brick.format"],
+      // One made before Bricks had revisions was installed from the first.
+      ...(labels["kiln.brick.source"] && {
+        brickRevision: installedRevision(labels),
+      }),
       brickId: validBrickId,
       brickConsoleStopCommands: parseBrickConsoleStopCommandsLabel(
         labels["kiln.brick.console-stop-commands"]
       ),
+      // Every container read here runs a game server Brick.
+      brickKind: "game-server",
+      // One made before a container said so is asked by its Brick's ID, or
+      // by what it runs when it has none, as Kiln decided it then.
+      brickConsoleCompletion:
+        labels["kiln.brick.console-completion"] === undefined
+          ? ["paper", "folia", "purpur"].includes(
+              (validBrickId ?? implementation).trim().toLowerCase()
+            )
+          : labels["kiln.brick.console-completion"] === "true",
+      // One made before a container said its type says it by how its
+      // network was set up.
+      brickType:
+        validBrickType ??
+        (validNetworkMode === "minecraft-backend" ? "minecraft" : undefined),
       brickNetworkMode: validNetworkMode,
       brickPrimaryPort:
         effectivePrimaryPort &&
@@ -2653,9 +2695,6 @@ export class DockerDriver {
         gameHost: publicHost,
         publicPort,
         relayHost: this.#config.advertisedHost,
-        tailscaleHost: tailscale.enabled
-          ? labels["kiln.instance.hostname"]
-          : undefined,
       }),
       directory: relativeDirectory,
       hostDirectory: serverMount.Source,
@@ -2669,9 +2708,7 @@ export class DockerDriver {
       ports,
       publicHost,
       publicPort,
-      shortId: id.slice(0, 8),
       service,
-      tailscale,
       variables: parseBrickVariablesLabel(labels["kiln.brick.variables"]),
       limits: containerResourceLimits(container, diskLimitBytes),
       version,
@@ -2852,7 +2889,7 @@ function encodeVarInt(value: number): Buffer {
 }
 
 function matchesInstanceId(instance: RelayInstanceConfig, id: string): boolean {
-  return instance.id === id || instance.shortId === id || instance.name === id
+  return instance.id === id
 }
 
 function parseBrickVariablesLabel(

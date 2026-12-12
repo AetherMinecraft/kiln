@@ -1,3 +1,4 @@
+import type { ResourceKind } from "@workspace/contracts"
 import type { RowDataPacket } from "mysql2/promise"
 import { Clock, Effect } from "effect"
 
@@ -13,9 +14,13 @@ import {
 import type { AuthenticatedUser } from "@/lib/auth-session"
 import { databaseTable } from "@/lib/database-config"
 import { Database } from "@/effect/database"
-import { PermissionDeniedError } from "@/effect/errors"
+import { PermissionDeniedError, ResourceNotFoundError } from "@/effect/errors"
 import { runAppEffect } from "@/effect/runtime"
 import { advanceAuthorizationRevisionEffect } from "@/lib/authorization-revision"
+import {
+  fileRootPermission,
+  type FileRootAccess,
+} from "@/lib/file-root-permissions"
 import type { AccessPermission, PlatformPermission } from "@/lib/permissions"
 import {
   platformRoleHasPermission,
@@ -71,6 +76,25 @@ export function grantsAllowPermission(
         grant.resourceId === target.appId)
     )
   })
+}
+
+/**
+ * A game server, App or database as a permission check targets it: its
+ * Relay and itself, by the field its kind is checked through.
+ */
+export function resourceTarget(
+  kind: ResourceKind,
+  relayId: string,
+  id: string
+): {
+  relayId: string
+  appId?: string
+  databaseId?: string
+  instanceId?: string
+} {
+  if (kind === "app") return { appId: id, relayId }
+  if (kind === "database") return { databaseId: id, relayId }
+  return { instanceId: id, relayId }
 }
 
 export async function listUserGrants(
@@ -148,6 +172,44 @@ export const requireRelayPermissionEffect = Effect.fn(
     permissions: [input.permission],
   })
 })
+
+/**
+ * Requires reading, changing or deleting the files under a file root: a game
+ * server's, an App's folder or volume, a database's dumps, or the Relay's
+ * host files. Every file root is checked here.
+ */
+export const requireFileRootPermissionEffect = Effect.fnUntraced(function* (
+  user: AuthenticatedUser,
+  relayId: string,
+  rootId: string,
+  access: FileRootAccess
+) {
+  const required = fileRootPermission(relayId, rootId, access)
+  if (!required) {
+    return yield* ResourceNotFoundError.make({
+      resource: "relay",
+      message: "Relay not found",
+    })
+  }
+  return yield* requireRelayPermissionEffect({
+    ...required.scope,
+    permission: required.permission,
+    relayId,
+    user,
+  })
+})
+
+export function requireFileRootPermission(
+  user: AuthenticatedUser,
+  relayId: string,
+  rootId: string,
+  access: FileRootAccess
+): Promise<void> {
+  return runAppEffect(
+    "files.permission",
+    requireFileRootPermissionEffect(user, relayId, rootId, access)
+  )
+}
 
 export const requireRelayPermissionsEffect = Effect.fn(
   "access.requireRelayPermissions"
@@ -283,31 +345,6 @@ export const refreshRelayAuthorizationUserEffect = Effect.fn(
   }
   return { revision, user: { ...freshUser, role } }
 })
-
-export async function allowedInstanceIds(
-  user: AuthenticatedUser,
-  relayId: string,
-  instanceIds: Array<string>
-): Promise<Set<string>> {
-  return runAppEffect(
-    "access.allowedInstanceIds",
-    allowedInstanceIdsEffect(user, relayId, instanceIds)
-  )
-}
-
-export const allowedInstanceIdsEffect = Effect.fn("access.allowedInstanceIds")(
-  function* (
-    user: AuthenticatedUser,
-    relayId: string,
-    instanceIds: Array<string>
-  ) {
-    if (!isAccountEnabled(user) || !isAccountVerified(user))
-      return new Set<string>()
-    if (isPlatformAdmin(user)) return new Set(instanceIds)
-    const grants = yield* listUserGrantsEffect(user.id, relayId)
-    return allowedInstanceIdsForUser(user, relayId, instanceIds, grants)
-  }
-)
 
 export function canReadRelayNode(
   user: AuthenticatedUser,

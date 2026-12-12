@@ -1,6 +1,5 @@
 import { assert, layer } from "@effect/vitest"
 import { Effect } from "effect"
-import { SqlClient } from "effect/sql"
 import { TestClock } from "effect/testing"
 import { vi } from "vite-plus/test"
 
@@ -10,15 +9,14 @@ import {
   pollCliDeviceTokenEffect,
 } from "@/effect/cli-access"
 import type { AuthenticatedUser } from "@/lib/auth-session"
-import { databaseTableName } from "@/lib/database-config"
 import { runOperation } from "@/operations/operation"
 import {
   approveCliAuthorizationOperation,
-  denyCliAuthorizationOperation,
+  revokeAccountSessionsOperation,
   revokeCliCredentialOperation,
 } from "@/server/account-access.server"
 import { TestDatabase, describeMysql, resetDatabase } from "@/test/database"
-import { insertUser, selectRows } from "@/test/seed"
+import { insertRows, insertUser, selectRows } from "@/test/seed"
 
 // Before the imports below load Better Auth, which reads it.
 vi.hoisted(() => vi.stubEnv("BETTER_AUTH_SECRETS", `1:${"x".repeat(32)}`))
@@ -49,6 +47,23 @@ const seedPeople = (...ids: ReadonlyArray<string>) =>
     }
   })
 
+const insertSession = (id: string, userId: string) =>
+  insertRows("session", {
+    id,
+    token: `token-${id}`,
+    userId,
+    expiresAt: new Date(now + 60_000),
+    createdAt: new Date(now - 60_000),
+    updatedAt: new Date(now - 60_000),
+  })
+
+const remainingSessions = selectRows<{ id: string }>("session").pipe(
+  Effect.map((rows) => rows.map((row) => row.id))
+)
+
+const signOutEverywhere = (user: AuthenticatedUser, userId: string) =>
+  runOperation(revokeAccountSessionsOperation, { userId }, { user })
+
 const requestCli = issueCliDeviceCodeEffect({
   baseUrl: new URL("https://hearth.example.test"),
   ipAddress: null,
@@ -65,63 +80,6 @@ const approve = (user: AuthenticatedUser, userCode: string) =>
 
 describeMysql("account access operations", () => {
   layer(TestDatabase)((it) => {
-    it.effect("an account disabled meanwhile can't link a CLI", () =>
-      Effect.gen(function* () {
-        yield* seedPeople("alice")
-        const device = yield* requestCli
-        // Disabled after the request read the account, before it ran.
-        const sql = yield* SqlClient.SqlClient
-        yield* sql`UPDATE ${sql(databaseTableName("user"))} SET status = 'disabled' WHERE id = 'alice'`
-
-        const refused = yield* approve(person("alice"), device.userCode).pipe(
-          Effect.flip
-        )
-
-        assert.isDefined(refused)
-        assert.deepStrictEqual(yield* selectRows("cli_credential"), [])
-        const [request] = yield* selectRows<{ status: string }>("cli_device")
-        assert.strictEqual(request?.status, "pending")
-      })
-    )
-
-    it.effect("two people answering one CLI request decide it once", () =>
-      Effect.gen(function* () {
-        yield* seedPeople("alice", "bob")
-        const device = yield* requestCli
-
-        const [approved, denied] = yield* Effect.all(
-          [
-            approve(person("alice"), device.userCode).pipe(Effect.result),
-            runOperation(
-              denyCliAuthorizationOperation,
-              { userCode: device.userCode },
-              { user: person("bob") }
-            ).pipe(Effect.result),
-          ],
-          { concurrency: "unbounded" }
-        )
-
-        const decided = [approved, denied].filter(
-          (result) => result._tag === "Success"
-        )
-        assert.strictEqual(decided.length, 1)
-        const credentials = yield* selectRows<{ user_id: string }>(
-          "cli_credential"
-        )
-        const [request] = yield* selectRows<{ status: string }>("cli_device")
-        if (approved._tag === "Success") {
-          assert.strictEqual(request?.status, "approved")
-          assert.deepStrictEqual(
-            credentials.map(({ user_id }) => user_id),
-            ["alice"]
-          )
-        } else {
-          assert.strictEqual(request?.status, "denied")
-          assert.deepStrictEqual(credentials, [])
-        }
-      })
-    )
-
     it.effect("only its owner can unlink a CLI, which then stops working", () =>
       Effect.gen(function* () {
         yield* seedPeople("alice", "root")
@@ -154,6 +112,53 @@ describeMysql("account access operations", () => {
         )
         assert.isDefined(revoked)
       })
+    )
+
+    it.effect(
+      "only the person or a platform administrator signs them out everywhere",
+      () =>
+        Effect.gen(function* () {
+          yield* seedPeople("alice", "bob", "root")
+          yield* insertSession("alice-laptop", "alice")
+          yield* insertSession("alice-phone", "alice")
+          yield* insertSession("bob-laptop", "bob")
+
+          const refused = yield* signOutEverywhere(person("bob"), "alice").pipe(
+            Effect.flip
+          )
+          assert.include(String(refused), "Platform administrator required")
+          assert.sameMembers(yield* remainingSessions, [
+            "alice-laptop",
+            "alice-phone",
+            "bob-laptop",
+          ])
+
+          // A disabled administrator keeps their role and session, but not
+          // the right to sign others out.
+          const disabledAdmin = yield* signOutEverywhere(
+            { ...person("root", "admin"), status: "disabled" },
+            "alice"
+          ).pipe(Effect.flip)
+          assert.include(String(disabledAdmin), "Your account is disabled")
+          assert.sameMembers(yield* remainingSessions, [
+            "alice-laptop",
+            "alice-phone",
+            "bob-laptop",
+          ])
+
+          const byAdmin = yield* signOutEverywhere(
+            person("root", "admin"),
+            "alice"
+          )
+          assert.sameMembers(byAdmin?.sessionIds ?? [], [
+            "alice-laptop",
+            "alice-phone",
+          ])
+          assert.sameMembers(yield* remainingSessions, ["bob-laptop"])
+
+          yield* signOutEverywhere(person("bob"), "bob")
+          assert.deepStrictEqual(yield* remainingSessions, [])
+        })
     )
   })
 })

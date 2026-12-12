@@ -6,6 +6,7 @@ import {
   ArrowRightLeft,
   ChevronDown,
   CloudUpload,
+  DatabaseBackup,
   HardDrive,
   PackageCheck,
   PackagePlus,
@@ -271,13 +272,16 @@ function NotificationActions({
     content.kind === "security.report" && !commands.length
       ? content.resources
       : null
+  // A moved game server is deleted from here. Any other kind's old one is
+  // opened and deleted where it is.
   const movedServer =
-    content.kind === "server.migration" &&
+    content.kind === "resource.migration" &&
     content.outcome === "completed" &&
     content.mode === "migrate" &&
+    content.source.type === "instance" &&
     !content.sourceDeleted &&
     !content.sourceDeleting
-      ? content.source
+      ? { ...content.source, type: content.source.type }
       : null
   if (!commands.length && !reportedResources) return null
   return (
@@ -408,11 +412,13 @@ const notificationIcons = {
   "access.removed": UserMinus,
   "kiln.release": Rocket,
   "kiln.updated": PackageCheck,
+  "kiln.backup-overdue": DatabaseBackup,
   "resource.disk-limit": HardDrive,
-  "app.image-update": PackagePlus,
+  "instance.image-update": PackagePlus,
+  "instance.brick-update": PackagePlus,
   "app.deployed": CloudUpload,
   "security.report": ShieldAlert,
-  "server.migration": ArrowRightLeft,
+  "resource.migration": ArrowRightLeft,
 } satisfies Record<
   NotificationContent["kind"],
   React.ComponentType<{ className?: string }>

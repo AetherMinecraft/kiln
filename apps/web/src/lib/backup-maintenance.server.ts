@@ -8,6 +8,7 @@ import {
   scheduledBackupRelayIdsEffect,
 } from "@/effect/backup-retention"
 import { reserveBackupDeleteEffect } from "@/effect/backups"
+import { warnOfOverdueKilnBackups } from "@/effect/kiln-backups"
 import { promiseEffect } from "@/effect/promise"
 import { forkAppWorker } from "@/effect/runtime"
 import { backupKey } from "@/lib/backup-lanes"
@@ -35,16 +36,25 @@ declare global {
 
 const seedDefaultSchedule = Effect.fn("backupMaintenance.seedDefault")(
   function* () {
-    const { redeployUnacknowledgedSchedules, seedDefaultKilnBackupSchedule } =
-      yield* promiseEffect(() => import("@/server/schedule-deployment.server"))
+    const {
+      oweLostSchedules,
+      redeployUnacknowledgedSchedules,
+      seedDefaultKilnBackupSchedule,
+    } = yield* promiseEffect(
+      () => import("@/server/schedule-deployment.server")
+    )
     yield* promiseEffect(seedDefaultKilnBackupSchedule)
+    yield* promiseEffect(oweLostSchedules)
     // Including the one just seeded, if its Relay didn't take it.
     yield* promiseEffect(redeployUnacknowledgedSchedules)
   }
 )
 
 // A Relay makes scheduled backups on its own; Hearth catalogs them when it
-// next lists the Relay's backups, which retention needs first.
+// next lists the Relay's backups, which retention needs first. The sweep
+// reads each such Relay's whole journal, a page at a time, so a report
+// Hearth refused before gets another look and a change passes missed is
+// found.
 const catalogScheduledBackups = Effect.fn("backupMaintenance.catalog")(
   function* () {
     const relayIds = new Set(yield* scheduledBackupRelayIdsEffect())
@@ -55,7 +65,9 @@ const catalogScheduledBackups = Effect.fn("backupMaintenance.catalog")(
       () => import("@/lib/backup-reconciliation")
     )
     for (const relay of relays) {
-      yield* promiseEffect(() => reconcileRelayBackups(relay)).pipe(
+      yield* promiseEffect(() =>
+        reconcileRelayBackups(relay, undefined, { rescan: true })
+      ).pipe(
         Effect.catchCause((cause) =>
           Effect.logWarning(`Couldn't list ${relay.name}'s backups`, cause)
         )
@@ -90,7 +102,7 @@ const applyRetention = Effect.fn("backupMaintenance.applyRetention")(
         Effect.gen(function* () {
           // Fails when it's no longer deletable, such as mid-restore; a later
           // sweep looks again.
-          const input = yield* reserveBackupDeleteEffect({
+          const reservation = yield* reserveBackupDeleteEffect({
             backupId: backup.backupId,
             requestedBy: null,
             taskId: randomUUID(),
@@ -98,10 +110,12 @@ const applyRetention = Effect.fn("backupMaintenance.applyRetention")(
           started += 1
           publishBackupChange(relay.id, backup.backupId)
           // Undelivered, the delete waits queued; the Relay's next
-          // reconciliation sends it. Null when only the record went, its
-          // archive still shared with a linked backup.
-          if (input)
-            yield* promiseEffect(() => dispatchBackupTask(relay, input))
+          // reconciliation sends it. Retention only expires finished
+          // backups, so none waits on a create.
+          if (reservation.kind === "dispatch")
+            yield* promiseEffect(() =>
+              dispatchBackupTask(relay, reservation.dispatch)
+            )
         })
       ).pipe(
         Effect.catchCause((cause) =>
@@ -130,6 +144,27 @@ export function startBackupMaintenance(): void {
     logFailure("backupMaintenance.seedDefault"),
     Effect.andThen(
       catalogScheduledBackups().pipe(logFailure("backupMaintenance.catalog"))
+    ),
+    Effect.andThen(
+      promiseEffect(async () => {
+        const { ensureBackupRepositoryRoot } =
+          await import("@/server/recovery-code.server")
+        await ensureBackupRepositoryRoot()
+      }).pipe(logFailure("backupMaintenance.passwords"))
+    ),
+    Effect.andThen(
+      warnOfOverdueKilnBackups().pipe(
+        logFailure("backupMaintenance.warnOverdue")
+      )
+    ),
+    // Bucket copies still waiting to be seen, as after a restart or a
+    // bucket that couldn't be asked: the sweep wakes the look, and doesn't
+    // wait on the buckets.
+    Effect.andThen(
+      Effect.promise(() => import("@/lib/bucket-copy-checks.server")).pipe(
+        Effect.map(({ requestBucketCopyChecks }) => requestBucketCopyChecks()),
+        logFailure("backupMaintenance.bucketCopies")
+      )
     ),
     Effect.andThen(applyRetentionLogged)
   )

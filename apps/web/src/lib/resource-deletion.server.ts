@@ -1,8 +1,11 @@
 import { randomUUID } from "node:crypto"
 
 import {
+  instanceKind,
+  instanceNouns,
   relayControlDeadlineMs,
   relaySnapshotSchema,
+  relaySubject,
   relayVolumesSchema,
 } from "@workspace/contracts"
 import { Cause, Duration, Effect, Schema } from "effect"
@@ -10,7 +13,6 @@ import { Activity, DurableClock } from "effect/workflow"
 import { z } from "zod"
 
 import {
-  purgeInstanceBackupRepositoriesEffect,
   reserveDatabaseBackupEffect,
   reserveInstanceBackupEffect,
   reserveResourceBackupEffect,
@@ -24,6 +26,7 @@ import {
   recordRelayDeletedEffect,
   recordRelayDeletingEffect,
   recordResourceDeletionStatusEffect,
+  requestNamedVolumeDeletionRowEffect,
   requestResourceDeletionRowEffect,
   requestResourceKeepRowEffect,
   unfinishedDeletionStatuses,
@@ -32,6 +35,8 @@ import {
   type ResourceDeletionStatus,
 } from "@/effect/resource-deletions"
 import { runAppEffect } from "@/effect/runtime"
+import type { Database } from "@/effect/database"
+import type { OperationsEngineService } from "@/operations/engine-service"
 import { requireRelayPermissionsEffect } from "@/lib/access-control"
 import type { AuthenticatedUser } from "@/lib/auth-session"
 import { timestampedBackupName } from "@/lib/backup-name"
@@ -40,15 +45,14 @@ import { requireBackupStorageSelection } from "@/lib/backup-storage-selection.se
 import { publishRealtimeChange } from "@/lib/realtime-source.server"
 import { relayRpc } from "@/lib/relay-connection"
 import { activeRelay } from "@/lib/relay-registry"
-import {
-  rewriteTailscaleDnsOf,
-  tailscaleNetworksOf,
-} from "@/lib/tailscale-dns.server"
+import { rewriteTailscaleDnsOf, tunnelsOf } from "@/lib/tunnel-dns.server"
+import { pruneTunnelGatewaysAfter } from "@/lib/tunnel-gateway-pruning.server"
 import { currentActingUser } from "@/operations/acting-user"
 import {
   durableOperation,
   queueDurableOperation,
   startDurableOperation,
+  whileMySqlIsAway,
 } from "@/operations/durable"
 import { exclusive, resourceKey, type Initiator } from "@/operations/lanes"
 import { inLanes } from "@/operations/operation"
@@ -76,11 +80,20 @@ import { deliverPendingSchedules } from "@/server/schedule-deployment.server"
 // nothing. A reconciler starts any attempt whose operation is missing.
 //
 // A final backup is taken as steps of this operation, never as an operation
-// of its own: an App's folder, then each of its volumes, one after another.
+// of its own.
 
 /** A step of a deletion that stopped it, with what to tell its person. */
 export class ResourceDeletionError extends Schema.TaggedError<ResourceDeletionError>()(
   "ResourceDeletionError",
+  { message: Schema.String }
+) {}
+
+/**
+ * A deletion, or keeping what one left, that hadn't ended when whoever
+ * asked stopped waiting: it goes on in the background, and isn't a failure.
+ */
+export class ResourceDeletionContinuesError extends Schema.TaggedError<ResourceDeletionContinuesError>()(
+  "ResourceDeletionContinuesError",
   { message: Schema.String }
 ) {}
 
@@ -103,8 +116,7 @@ type FinalBackupPart = typeof FinalBackupPart.Type
 /**
  * What a deletion takes, decided once, after the freeze, and kept in its
  * journal: what its final backup is made of, if it takes one, and the
- * volumes of an App's own its Relay may delete. Nothing that comes to use
- * them later adds to either; a volume something else came to use stays.
+ * volumes an App's deletion was asked to delete after it.
  */
 const DeletionPlan = Schema.Struct({
   parts: Schema.Array(FinalBackupPart),
@@ -217,7 +229,7 @@ const deletionSteps = (input: DeletionInput) =>
           volumeIds: plan.volumeIds,
         }).pipe(Effect.orDie),
       })
-      yield* deleteOnRelay(input, plan)
+      yield* deleteOnRelay(input)
       yield* Activity.make({
         name: "relay-deleted",
         execute: recordRelayDeletedEffect(input.deletionId).pipe(Effect.orDie),
@@ -241,6 +253,15 @@ const deletionSteps = (input: DeletionInput) =>
         name: `cleanup/retry/${round}`,
       })
     }
+    // The last thing a tunnel connected on its Relay leaves its gateway
+    // there with nothing to connect, which goes now.
+    if (input.kind !== "volume") {
+      yield* pruneTunnelGatewaysAfter({
+        idempotencyKey: `${input.deletionId}:${input.attempt}:gateways`,
+        name: "tunnel-gateways",
+      })
+    }
+    if (input.kind === "app") yield* deleteNamedVolumes(input)
     yield* Activity.make({
       name: "completed",
       execute: recordStatus(input, "completed", null).pipe(
@@ -269,6 +290,7 @@ const prepare = (input: DeletionInput, takeFinalBackup: boolean) =>
       relayId: input.relayId,
       // It went through: the resource is frozen for this deletion.
       recover: Effect.succeed({ frozen: true }),
+      subject: asker(input),
       timeoutMs: relayControlDeadlineMs("resource.freeze"),
     }).pipe(Effect.mapError(asDeletionError))
     // Frozen, it has no DNS: its networks' DNS is written without it before
@@ -318,32 +340,45 @@ const checkAccess = (input: DeletionInput) =>
           : { databaseId: input.resourceId }),
       })
     } else {
-      // A Kiln volume is the Relay's, shared by design. An App's own
-      // volumes are backed up as the App is.
+      // A Kiln volume is the Relay's, shared by design. An App has no
+      // final backup: what it keeps is on its volumes.
       yield* requireRelayPermissionsEffect({
         permissions: [input.kind === "app" ? "app.delete" : "relay.configure"],
         relayId: input.relayId,
         user,
         ...(input.kind === "app" ? { appId: input.resourceId } : {}),
       })
-      if (deletion.finalBackup) {
+      // Deleting volumes with an App takes what deleting them alone does.
+      if (input.kind === "app" && (deletion.volumeIds?.length ?? 0) > 0) {
+        yield* requireRelayPermissionsEffect({
+          permissions: ["relay.configure"],
+          relayId: input.relayId,
+          user,
+        })
+      }
+      if (deletion.finalBackup && input.kind === "volume") {
         yield* promiseEffect(() =>
           requireBackupTargetPermission(
             user,
             input.relayId,
-            { id: input.resourceId, kind: input.kind },
+            { id: input.resourceId, kind: "volume" },
             "backup.create"
           )
         )
       }
     }
-    if (deletion.finalBackup && deletion.storageId !== null) {
+    if (
+      deletion.finalBackup &&
+      deletion.storageId !== null &&
+      input.kind !== "app"
+    ) {
+      const targetKind = input.kind
       yield* promiseEffect(() =>
         requireBackupStorageSelection({
           relayId: input.relayId,
           storageIds: [deletion.storageId],
           targetId: input.resourceId,
-          targetKind: input.kind,
+          targetKind,
           user,
         })
       )
@@ -399,49 +434,101 @@ const finalBackup = (
     }
   })
 
-// What a deletion takes: the resource itself, or for an App, its folder and
-// each volume its Compose project made that nothing else uses, which its
-// Relay may delete with it. One another App or container also mounts stays
-// when the App goes; backing it up would stop what else uses it for good,
-// as a final backup doesn't start what it stopped again.
-const deletionPlan = (
-  input: DeletionInput
-): Effect.Effect<DeletionPlan, ResourceDeletionError> =>
-  input.kind !== "app"
-    ? Effect.succeed({
-        parts: [{ id: input.resourceId, kind: input.kind }],
-        volumeIds: [],
+// What a deletion takes: the resource itself. An App has nothing of its
+// own to back up first: what it keeps is on its volumes, which are no
+// App's and stay when it goes, but for those its deletion was asked to
+// delete after it.
+const deletionPlan = (input: DeletionInput) =>
+  loadResourceDeletionEffect(input.deletionId).pipe(
+    Effect.orDie,
+    Effect.map((deletion): DeletionPlan => ({
+      parts:
+        input.kind === "app"
+          ? []
+          : [{ id: input.resourceId, kind: input.kind }],
+      volumeIds: [...(deletion?.volumeIds ?? [])],
+    }))
+  )
+
+// Deletes the volumes an App's deletion named, once the App is gone from
+// its Relay, each as deleting it from Volumes does: a deletion of its own,
+// queued, which shows on its Relay's Volumes and can be tried again or
+// kept there. One the Relay finds something else using stays, and says so
+// there. Each is asked for on its own, so one that can't be doesn't hold
+// back the rest, and is asked for again like cleanup that failed; if it
+// still can't be, the App's deletion stops and says which are left, rather
+// than end as if they went. One already asked for is no longer named on
+// the App's deletion, so trying that again asks only for the rest.
+const deleteNamedVolumes = (input: DeletionInput) =>
+  Effect.gen(function* () {
+    const named = yield* Activity.make({
+      name: "volumes",
+      success: Schema.Array(Schema.String),
+      execute: loadResourceDeletionEffect(input.deletionId).pipe(
+        Effect.orDie,
+        Effect.map((deletion) => [...(deletion?.volumeIds ?? [])])
+      ),
+    })
+    let left = named.map((id, index) => ({ id, index }))
+    for (let round = 1; left.length > 0; round++) {
+      const failed: typeof left = []
+      let failure = ""
+      for (const volume of left) {
+        const refused = yield* Activity.make({
+          name: `volumes/${volume.index}/${round}`,
+          success: Schema.NullOr(Schema.String),
+          execute: queueVolumeDeletion(input, volume.id),
+        })
+        if (refused === null) continue
+        failed.push(volume)
+        failure ||= refused
+      }
+      left = failed
+      if (left.length === 0) return
+      const retryAfter = CLEANUP_RETRY_AFTER[round - 1]
+      if (!retryAfter) {
+        return yield* new ResourceDeletionError({
+          message: `The App was deleted, but ${left.length === 1 ? "one of its volumes wasn't" : `${left.length} of its volumes weren't`}: ${failure}. Delete ${left.length === 1 ? "it" : "them"} from the Relay's Volumes.`,
+        })
+      }
+      yield* DurableClock.sleep({
+        duration: retryAfter,
+        name: `volumes/retry/${round}`,
       })
-    : promiseEffect(async () => {
-        const relay = await activeRelay(input.relayId)
-        const { volumes } = relayVolumesSchema.parse(
-          await relayRpc(relay, "relay.volumes.read", {}, 30_000)
-        )
-        const ownOnly = (volume: (typeof volumes)[number]) =>
-          volume.owner?.appId === input.resourceId &&
-          volume.users.every((user) => user.appId === input.resourceId) &&
-          volume.mounts.every(
-            (mount) =>
-              mount.kind === "app" && mount.resourceId === input.resourceId
-          )
-        const volumeIds = volumes.flatMap((volume) =>
-          volume.id !== null && ownOnly(volume) ? [volume.id] : []
-        )
-        return {
-          parts: [
-            { id: input.resourceId, kind: "app" as const },
-            ...volumeIds.map((id) => ({ id, kind: "volume" as const })),
-          ],
-          volumeIds,
-        }
-      }).pipe(
-        Effect.mapError(
-          (cause) =>
-            new ResourceDeletionError({
-              message: `The App's volumes couldn't be read, so nothing was deleted: ${messageOf(cause)}`,
-            })
-        )
-      )
+    }
+  })
+
+// Asks for one volume's deletion, for whoever asked for the App's. Why it
+// couldn't be asked for, or null. It is asked for once: taken off the
+// App's deletion as its own is recorded, so a retry of the App's, or this
+// step run twice, never starts again a volume's deletion that failed or
+// that someone chose to keep since.
+const queueVolumeDeletion = (
+  input: DeletionInput,
+  volumeId: string
+): Effect.Effect<string | null, never, Database | OperationsEngineService> =>
+  Effect.gen(function* () {
+    const deletion = yield* loadResourceDeletionEffect(input.deletionId)
+    if (!deletion) return null
+    const user = yield* currentActingUser(deletion.requestedBy, deletion.actor)
+    const asked = yield* requestNamedVolumeDeletionRowEffect({
+      credentialId: deletion.requestedThrough,
+      namedBy: deletion.id,
+      relayId: input.relayId,
+      user,
+      volumeId,
+    })
+    if (!asked) return null
+    yield* deliverSchedules
+    // Recorded, so the reconciler starts it if this doesn't.
+    if (unfinishedDeletionStatuses.some((status) => status === asked.status)) {
+      yield* startAttempt(asked, "person", true).pipe(Effect.ignore)
+    }
+    publishDeletionChange(asked)
+    return null
+  }).pipe(
+    Effect.catchCause((cause) => Effect.succeed(messageOf(Cause.squash(cause))))
+  )
 
 const reserveFinalBackup = (
   input: DeletionInput,
@@ -453,6 +540,13 @@ const reserveFinalBackup = (
       Effect.orDie
     )
     if (!deletion) return yield* Effect.die("The deletion is gone")
+    // Only a plan made before Apps stopped being backed up names one.
+    if (part.kind === "app") {
+      return yield* new ResourceDeletionError({
+        message:
+          "An App has no final backup any more; nothing was deleted. Delete it again.",
+      })
+    }
     // Reserved before, by this attempt or one before it while the resource
     // stayed frozen: followed, not taken again.
     if (deletion.backupId !== null && deletion.backupId !== previous) {
@@ -482,7 +576,6 @@ const reserveFinalBackup = (
               reserveResourceBackupEffect({
                 ...reservation,
                 consistency: "stopped",
-                targetKind: part.kind,
               })
       )
     ).pipe(
@@ -500,7 +593,7 @@ const reserveFinalBackup = (
     yield* promiseEffect(async () => {
       const relay = await activeRelay(input.relayId)
       const { dispatchBackupTask } = await import("@/lib/backup-reconciliation")
-      await dispatchBackupTask(relay, dispatch, deletion.requestedBy)
+      await dispatchBackupTask(relay, dispatch, askedAs(deletion))
     }).pipe(Effect.ignore)
     return dispatch.backupId
   })
@@ -525,9 +618,9 @@ const checkFinalBackup = (input: DeletionInput, backupId: string) =>
 // Deletes the resource on its Relay. A refusal where the Relay in fact no
 // longer has it, as when an earlier delete's reply was lost, counts as
 // deleted; anything else stops the deletion with the resource frozen.
-const deleteOnRelay = (input: DeletionInput, plan: DeletionPlan) =>
+const deleteOnRelay = (input: DeletionInput) =>
   Effect.gen(function* () {
-    if (input.kind === "app") return yield* deleteAppOnRelay(input, plan)
+    if (input.kind === "app") return yield* deleteAppOnRelay(input)
     // A database the Relay lists nothing of, as when an earlier delete
     // stopped partway, keeps what's left of its data: nothing could back it
     // up.
@@ -571,6 +664,7 @@ const deleteOnRelay = (input: DeletionInput, plan: DeletionPlan) =>
       name: "delete",
       relayId: input.relayId,
       ...command,
+      subject: asker(input),
       timeoutMs: relayControlDeadlineMs(command.operation),
       recover: gone,
     }).pipe(
@@ -589,26 +683,23 @@ const deleteOnRelay = (input: DeletionInput, plan: DeletionPlan) =>
     )
   })
 
-// Deletes an App on its Relay: its folder and the volumes its plan names,
-// never a Kiln volume or one something else mounts. An App whose containers
+// Deletes an App on its Relay: its containers and its folder, never a
+// volume. An App whose containers
 // and network are gone may still have its folder and the Relay's records of
 // it, as when the Relay stopped partway, so its absence from the Relay's
 // Apps isn't taken as deleted. Deleting it is safe to send again, and the
 // Relay says it's deleted only once its folder is gone, so one that failed,
 // or whose outcome is lost, is sent again once.
-const deleteAppOnRelay = (input: DeletionInput, plan: DeletionPlan) => {
+const deleteAppOnRelay = (input: DeletionInput) => {
   const send = (name: string) =>
     relayCommand({
       name,
       operation: "app.delete",
-      payload: {
-        appId: input.resourceId,
-        deleteData: true,
-        volumeIds: plan.volumeIds,
-      },
+      payload: { appId: input.resourceId, deleteData: true },
       relayId: input.relayId,
       // It went through: the Relay said it's deleted.
       recover: Effect.succeed({ deleted: true as const }),
+      subject: asker(input),
       success: AppDeleted,
       timeoutMs: relayControlDeadlineMs("app.delete"),
     })
@@ -662,7 +753,7 @@ const resourceOnRelay = (input: DeletionInput) =>
   )
 
 // Whether the Relay has anything of the resource left to delete: the
-// resource, or its place on a Tailscale network, which its Relay takes off
+// resource, or its place on a tunnel, which its Relay takes off
 // once it has deleted the resource.
 const leftOnRelay = (input: DeletionInput) =>
   resourceOnRelay(input).pipe(
@@ -670,7 +761,7 @@ const leftOnRelay = (input: DeletionInput) =>
       present
         ? Effect.succeed(true)
         : promiseEffect(() =>
-            tailscaleNetworksOf({
+            tunnelsOf({
               id: input.resourceId,
               kind: input.kind,
               relayId: input.relayId,
@@ -694,19 +785,22 @@ const leftOnRelay = (input: DeletionInput) =>
 const cleanUp = (input: DeletionInput) =>
   Effect.gen(function* () {
     const deletion = yield* loadResourceDeletionEffect(input.deletionId)
-    const subject = deletion?.requestedBy ?? "system"
-    if (input.kind === "instance") {
-      // Its incremental snapshots go with it; its archives, the final
-      // backup among them, stay until they're deleted as backups are.
-      yield* promiseEffect(() =>
-        runAppEffect(
-          "resourceDeletions.purgeRepositories",
-          purgeInstanceBackupRepositoriesEffect(input.relayId, input.resourceId)
+    const subject = deletion ? askedAs(deletion) : "system"
+    // Its backups, incremental snapshots and their repositories among them,
+    // stay until they're deleted as backups are, and can be restored into
+    // another resource meanwhile.
+    // Hearth keeps nothing else of a Kiln volume but the schedules that
+    // back it up, which stop naming it, and its backups, which stay.
+    if (input.kind === "volume") {
+      yield* promiseEffect(async () => {
+        const { removeDeletedResourceFromSchedules } =
+          await import("@/server/schedules")
+        await removeDeletedResourceFromSchedules(
+          { id: input.resourceId, kind: "volume", relayId: input.relayId },
+          subject
         )
-      )
-    }
-    // Hearth keeps nothing of a Kiln volume but its backups, which stay.
-    if (input.kind !== "volume") {
+      })
+    } else {
       const resource = {
         id: input.resourceId,
         kind: input.kind,
@@ -779,6 +873,8 @@ export const keepResource = durableOperation({
         relayId: input.relayId,
         // It went through: the resource is let go.
         recover: Effect.succeed({ frozen: false }),
+        // Whoever keeps it, whom its row names from when they asked.
+        subject: asker(input),
         timeoutMs: relayControlDeadlineMs("resource.unfreeze"),
       }).pipe(Effect.mapError(asDeletionError))
       // Let go, it has DNS again.
@@ -836,7 +932,8 @@ const abortAppDeployment = (deletion: ResourceDeletion) =>
         relay,
         "app.deployment.abort",
         { appId: deletion.resourceId },
-        15_000
+        15_000,
+        askedAs(deletion)
       )
     }).pipe(
       Effect.catchCause((cause) =>
@@ -981,27 +1078,37 @@ export const requestResourceDeletionEffect = Effect.fn(
   retryOf?: number
   storageId: string | null
   user: AuthenticatedUser
+  /** The CLI credential `user` asked through, if they did. */
+  credentialId?: string | null
+  /** The volumes an App's deletion deletes after it. */
+  volumeIds?: ReadonlyArray<string>
 }) {
-  const storageId = input.finalBackup ? input.storageId : null
-  if (input.finalBackup) {
+  // An App has nothing of its own to back up first: what it keeps is on
+  // its volumes, which stay.
+  const finalBackup = input.finalBackup && input.kind !== "app"
+  const storageId = finalBackup ? input.storageId : null
+  if (input.finalBackup && input.kind !== "app") {
+    const targetKind = input.kind
     yield* promiseEffect(() =>
       requireBackupStorageSelection({
         relayId: input.relayId,
         storageIds: [input.storageId],
         targetId: input.resourceId,
-        targetKind: input.kind,
+        targetKind,
         user: input.user,
       })
     )
   }
   const deletion = yield* requestResourceDeletionRowEffect({
-    finalBackup: input.finalBackup,
+    finalBackup,
     kind: input.kind,
     relayId: input.relayId,
     resourceId: input.resourceId,
     ...(input.retryOf === undefined ? {} : { retryOf: input.retryOf }),
     storageId,
     user: input.user,
+    credentialId: input.credentialId ?? null,
+    ...(input.volumeIds === undefined ? {} : { volumeIds: input.volumeIds }),
   })
   yield* deliverSchedules
   if (unfinishedDeletionStatuses.some((status) => status === deletion.status)) {
@@ -1022,8 +1129,8 @@ export function requestResourceDeletion(
 
 /**
  * Waits for a deletion's attempt to end, up to `timeoutMs`: returns once
- * it's done, throws with why it stopped, or says it carries on in the
- * background.
+ * it's done, throws why it stopped (`ResourceDeletionError`), or that it
+ * carries on in the background (`ResourceDeletionContinuesError`).
  */
 export function awaitResourceDeletion(
   deletion: Pick<ResourceDeletion, "attempt" | "id" | "kind">,
@@ -1042,24 +1149,31 @@ async function awaitAttempt(
   let current: ResourceDeletion | null = null
   while (Date.now() < deadline) {
     current = await loadResourceDeletion(deletion.id)
-    if (!current) throw new Error("The deletion is gone")
+    if (!current) {
+      throw new ResourceDeletionError({ message: "The deletion is gone" })
+    }
     if (current.status === done) return
     if (current.attempt !== deletion.attempt) break
     if (current.status === "failed") {
-      throw new Error(current.error ?? `The ${subject} was not deleted`)
+      throw new ResourceDeletionError({
+        message: current.error ?? `The ${subject} was not deleted`,
+      })
     }
     if (current.status === "cancelled") {
-      throw new Error(`Deleting this ${subject} was cancelled`)
+      throw new ResourceDeletionError({
+        message: `Deleting this ${subject} was cancelled`,
+      })
     }
     await new Promise((resolveDelay) => setTimeout(resolveDelay, 500))
   }
-  throw new Error(
-    done === "cancelled"
-      ? `Keeping this ${subject} continues in the background.`
-      : current?.status === "backing_up"
-        ? `The final backup is still running. Deleting this ${subject} continues in the background.`
-        : `Deleting this ${subject} continues in the background.`
-  )
+  throw new ResourceDeletionContinuesError({
+    message:
+      done === "cancelled"
+        ? `Keeping this ${subject} continues in the background.`
+        : current?.status === "backing_up"
+          ? `The final backup is still running. Deleting this ${subject} continues in the background.`
+          : `Deleting this ${subject} continues in the background.`,
+  })
 }
 
 /**
@@ -1079,7 +1193,8 @@ export const cancelResourceDeletionEffect = Effect.fn(
   const deletion = yield* requestResourceKeepRowEffect(
     input.relayId,
     input.kind,
-    input.resourceId
+    input.resourceId,
+    input.user
   )
   yield* startAttempt(deletion, "person")
   publishDeletionChange(deletion)
@@ -1157,14 +1272,25 @@ function publishDeleted(input: DeletionInput): void {
   })
 }
 
+// Who its Relay is told asked, as a step is sent: whoever its row names
+// by then, as the one who asked for the deletion or to keep the resource.
+// Read again until MySQL answers: a step mustn't end, unsent, for that.
+const asker = (input: DeletionInput) =>
+  loadResourceDeletionEffect(input.deletionId).pipe(
+    Effect.retry({ schedule: whileMySqlIsAway }),
+    Effect.map((deletion) => (deletion ? askedAs(deletion) : undefined))
+  )
+
+// How its Relay is told who asked for a deletion, however long after.
+function askedAs(deletion: ResourceDeletion): string {
+  return relaySubject({
+    credentialId: deletion.requestedThrough,
+    user: { id: deletion.requestedBy },
+  })
+}
+
 function noun(kind: ResourceDeletionKind): string {
-  return kind === "instance"
-    ? "game server"
-    : kind === "database"
-      ? "database"
-      : kind === "app"
-        ? "App"
-        : "volume"
+  return kind === "volume" ? kind : instanceNouns[instanceKind(kind)]
 }
 
 function asDeletionError(error: { readonly message: string }) {

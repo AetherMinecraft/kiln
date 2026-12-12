@@ -2,14 +2,14 @@ import { Effect } from "effect"
 
 import {
   getBackupCatalogRecordEffect,
-  getBackupForTaskEffect,
+  getRestoreForTaskEffect,
 } from "@/effect/backups"
+import { PermissionDeniedError } from "@/effect/errors"
 import { kilnInstallationId } from "@/effect/installation"
 import { promiseEffect } from "@/effect/promise"
 import {
   isPlatformAdmin,
   listUserGrants,
-  requireRelayPermission,
 } from "@/lib/access-control"
 import type { AuthenticatedUser } from "@/lib/auth-session"
 import { hasBackupPermission } from "@/lib/backup-access"
@@ -29,25 +29,30 @@ import {
   type LaneLock,
   type LockPolicy,
 } from "@/operations/lanes"
-import { operation, signedIn } from "@/operations/operation"
 import {
-  createAppBackupsHandler,
-  resolveUnfinishedRestoreHandler,
-} from "@/server/app-backups.server"
+  asking,
+  operation,
+  signedIn,
+  type OperationArgs,
+} from "@/operations/operation"
+import { resolveUnfinishedRestoreHandler } from "@/server/app-backups.server"
+import {
+  createBackupRunHandler,
+  requireRunTargetPermission,
+  type BackupRunInput,
+} from "@/server/backup-runs.server"
 import { requireBackupTargetPermission } from "@/server/backup-target-access.server"
 import {
   cancelBackupHandler,
   copyBackupToDestinationHandler,
-  createDatabaseBackupHandler,
-  createInstanceBackupHandler,
-  createPlatformBackupHandler,
-  createResourceBackupHandler,
   deleteBackupHandler,
   getBackupDownloadUrlHandler,
   renameBackupHandler,
   syncBackupRunsHandler,
   updateBackupExcludesHandler,
   updateBackupLimitsHandler,
+  backupRestoreDestination,
+  requireRestoreAuthority,
   restoreDatabaseBackupHandler,
   restoreInstanceBackupHandler,
   restoreResourceBackupHandler,
@@ -60,11 +65,7 @@ import type {
   BackupRemovalInput,
   BackupRestoreInput,
   CopyBackupInput,
-  DatabaseBackupInput,
   RenameBackupInput,
-  InstanceBackupInput,
-  PlatformBackupInput,
-  ResourceBackupInput,
 } from "@/server/backups"
 
 // Backups and restores as operations (docs/hearth-operations.md). Each holds
@@ -84,197 +85,91 @@ const destinations = (
   )
 
 const permitted = (
-  user: AuthenticatedUser | null,
+  args: Pick<OperationArgs<unknown>, "subject" | "user">,
   check: (person: AuthenticatedUser) => Promise<void>
 ) =>
-  signedIn(user).pipe(
-    Effect.tap((person) => promiseEffect(() => check(person)))
+  asking(args).pipe(
+    Effect.tap(({ person }) => promiseEffect(() => check(person)))
   )
 
-export const backUpInstance = operation<InstanceBackupInput>()({
-  name: "backup.instance.create",
-  doing: "Backing up this game server",
-  authorize: ({ input, user }) =>
-    permitted(user, (person) =>
-      requireRelayPermission({
-        instanceId: input.instanceId,
-        permission: "backup.create",
-        relayId: input.relayId,
-        user: person,
-      })
-    ),
+// Several things chosen together, each a backup of its own. Each is held
+// as backing it up alone holds it, and the person must be allowed every
+// one: a run takes all of them or none.
+export const backUpTargets = operation<BackupRunInput>()({
+  name: "backup.run.create",
+  doing: "Backing up what was chosen",
+  authorize: (args) =>
+    permitted(args, async (person) => {
+      for (const target of args.input.targets) {
+        await requireRunTargetPermission(person, target, "backup.create")
+      }
+    }),
   locks: ({ input }) => [
-    shared(
-      backupTargetKey(input.relayId, { id: input.instanceId, kind: "instance" })
-    ),
+    ...[
+      ...new Set(
+        input.targets.map((target) =>
+          backupTargetKey(target.relayId, target)
+        )
+      ),
+    ].map((key) => shared(key)),
     ...destinations(input.storageIds),
   ],
-  run: ({ context, input }) =>
-    promiseEffect(() =>
-      createInstanceBackupHandler(context, input)
-    ),
-  audit: ({ input }) => ({
-    id: input.instanceId,
-    kind: "instance",
-    relayId: input.relayId,
-  }),
+  run: ({ context: { person, subject }, input }) =>
+    promiseEffect(() => createBackupRunHandler(person, input, subject)),
+  // One target is what it backed up; of several, the first stands for them.
+  audit: ({ input }) => {
+    const [first] = input.targets
+    return first
+      ? { id: first.id, kind: first.kind, relayId: first.relayId }
+      : null
+  },
 })
 
-export const backUpDatabase = operation<DatabaseBackupInput>()({
-  name: "backup.database.create",
-  doing: "Backing up this database",
-  authorize: ({ input, user }) =>
-    permitted(user, (person) =>
-      requireRelayPermission({
-        databaseId: input.databaseId,
-        permission: "backup.create",
-        relayId: input.relayId,
-        user: person,
-      })
-    ),
-  locks: ({ input }) => [
-    shared(
-      backupTargetKey(input.relayId, { id: input.databaseId, kind: "database" })
-    ),
-    ...destinations(input.storageIds),
-  ],
-  run: ({ context, input }) =>
-    promiseEffect(() =>
-      createDatabaseBackupHandler(context, input)
-    ),
-  audit: ({ input }) => ({
-    id: input.databaseId,
-    kind: "database",
-    relayId: input.relayId,
-  }),
-})
-
-// An App's folder or a volume.
-export const backUpResource = operation<ResourceBackupInput>()({
-  name: "backup.resource.create",
-  doing: (input) =>
-    input.target.kind === "app"
-      ? "Backing up this App's folder"
-      : "Backing up this volume",
-  authorize: ({ input, user }) =>
-    permitted(user, (person) =>
-      requireBackupTargetPermission(
-        person,
-        input.relayId,
-        input.target,
-        "backup.create"
-      )
-    ),
-  locks: ({ input }) => [
-    shared(backupTargetKey(input.relayId, input.target)),
-    ...destinations(input.storageIds),
-  ],
-  run: ({ context, input }) =>
-    promiseEffect(() =>
-      createResourceBackupHandler(context, input)
-    ),
-  audit: ({ input }) => ({
-    id: input.target.id,
-    kind: input.target.kind,
-    relayId: input.relayId,
-  }),
-})
-
-// An App's folder and the volumes it owns, together, to the destinations
-// chosen for them.
-export const backUpApp = operation<{
-  appId: string
-  consistency: "live" | "stopped"
-  name: string
-  relayId: string
-  storageIds: Array<string | null>
-}>()({
-  name: "backup.app.create",
-  doing: "Backing up this App",
-  authorize: ({ input, user }) =>
-    permitted(user, (person) =>
-      requireBackupTargetPermission(
-        person,
-        input.relayId,
-        { id: input.appId, kind: "app" },
-        "backup.create"
-      )
-    ),
-  locks: ({ input }) => [
-    shared(backupTargetKey(input.relayId, { id: input.appId, kind: "app" })),
-    ...destinations(input.storageIds),
-  ],
-  run: ({ context, input }) =>
-    promiseEffect(() =>
-      createAppBackupsHandler(context, input)
-    ),
-  audit: ({ input }) => ({
-    id: input.appId,
-    kind: "app",
-    relayId: input.relayId,
-  }),
-})
-
-export const backUpPlatform = operation<PlatformBackupInput>()({
-  name: "backup.platform.create",
-  doing: "Backing up Kiln",
-  authorize: ({ user }) =>
-    signedIn(user).pipe(
-      Effect.filterOrFail(
-        isPlatformAdmin,
-        () => new Error("Platform backups require administrator access")
-      )
-    ),
-  locks: ({ input }) => [
-    shared(backupTargetKey(input.relayId, { id: "", kind: "platform" })),
-    ...destinations(input.storageIds),
-  ],
-  run: ({ context, input }) =>
-    promiseEffect(() =>
-      createPlatformBackupHandler(context, input)
-    ),
-  audit: ({ input }) => ({
-    id: "platform",
-    kind: "platform",
-    relayId: input.relayId,
-  }),
-})
-
-// A restore replaces its target's data, so it holds the target whole, and
-// the backup it restores, so that isn't deleted under it. Its safety backup,
+// A restore replaces the data of the resource it goes into, the backup's
+// own or another of its kind, so it holds that resource whole, and the
+// backup it restores, so that isn't deleted under it. Its safety backup,
 // taken first and kept on the Relay, is reserved within it.
 const restoreOperation = <A>(
   name: string,
   doing: string,
   handler: (
     user: AuthenticatedUser,
-    data: BackupRestoreInput
+    data: BackupRestoreInput,
+    subject: string
   ) => Promise<A>
 ) =>
   operation<BackupRestoreInput>()({
     name,
     doing,
-    authorize: ({ input, user }) =>
-      signedIn(user).pipe(
-        Effect.flatMap((person) =>
+    authorize: (args) =>
+      asking(args).pipe(
+        Effect.flatMap(({ person, subject }) =>
           Effect.gen(function* () {
+            const { input } = args
             const backup = yield* getBackupCatalogRecordEffect(input.backupId)
             // The run says why one that's gone can't be restored.
-            if (!backup) return { backup: null, user: person }
-            yield* promiseEffect(() => requireBackupAction(person, backup))
-            return { backup, user: person }
+            if (!backup) return { backup: null, subject, user: person }
+            const destination = backupRestoreDestination(backup, input.targetId)
+            const relayId = input.relayId ?? backup.relayId
+            yield* promiseEffect(() =>
+              requireRestoreAuthority(person, backup, destination, relayId)
+            )
+            return { backup, destination, relayId, subject, user: person }
           })
         )
       ),
-    locks: ({ context: { backup } }) => (backup ? restoreLocks(backup) : []),
+    locks: ({ context }) =>
+      context.backup
+        ? restoreLocks(context.backup, context.destination, context.relayId)
+        : [],
     run: ({ context, input }) =>
-      promiseEffect(() => handler(context.user, input)),
-    audit: ({ context: { backup } }) =>
-      backup
+      promiseEffect(() => handler(context.user, input, context.subject)),
+    audit: ({ context }) =>
+      context.backup
         ? {
-            id: backup.targetId,
-            kind: backup.targetKind,
-            relayId: backup.relayId,
+            id: context.destination.id,
+            kind: context.destination.kind,
+            relayId: context.relayId,
           }
         : null,
   })
@@ -291,7 +186,7 @@ export const restoreDatabase = restoreOperation(
 )
 export const restoreResource = restoreOperation(
   "backup.resource.restore",
-  "Restoring this App's folder or volume",
+  "Restoring this volume",
   restoreResourceBackupHandler
 )
 
@@ -304,49 +199,53 @@ export const resolveRestore = operation<{
 }>()({
   name: "backup.restore.resolve",
   doing: "Finishing a restore",
-  authorize: ({ input, user }) =>
-    signedIn(user).pipe(
-      Effect.flatMap((person) =>
+  // The handler checks the person may restore what the Relay's journal
+  // says the restore went into; it's held as the restore held it.
+  authorize: (args) =>
+    asking(args).pipe(
+      Effect.flatMap(({ person, subject }) =>
         Effect.gen(function* () {
-          const backup = yield* getBackupForTaskEffect(input.taskId)
+          const { input } = args
+          const restore = yield* getRestoreForTaskEffect(input.taskId)
           // The run says why one it doesn't know can't be resolved.
-          if (backup) {
-            yield* promiseEffect(() => requireBackupAction(person, backup))
+          if (restore) {
+            yield* promiseEffect(() =>
+              requireRestoreAuthority(
+                person,
+                restore.backup,
+                restore.target,
+                restore.backup.relayId
+              )
+            )
           }
-          return { backup, user: person }
+          return { restore, subject, user: person }
         })
       )
     ),
-  locks: ({ context: { backup } }) => (backup ? restoreLocks(backup) : []),
+  locks: ({ context: { restore } }) =>
+    restore
+      ? restoreLocks(restore.backup, restore.target, restore.backup.relayId)
+      : [],
   run: ({ context, input }) =>
-    promiseEffect(() => resolveUnfinishedRestoreHandler(context.user, input)),
-  audit: ({ context: { backup }, input }) => ({
-    id: backup?.targetId ?? input.taskId,
-    kind: backup?.targetKind ?? "restore",
+    promiseEffect(() =>
+      resolveUnfinishedRestoreHandler(context.user, input, context.subject)
+    ),
+  audit: ({ context: { restore }, input }) => ({
+    id: restore?.target.id ?? input.taskId,
+    kind: restore?.target.kind ?? "restore",
     relayId: input.relayId,
   }),
 })
 
-function restoreLocks(backup: BackupCatalogRecord): Array<LaneLock> {
+function restoreLocks(
+  backup: BackupCatalogRecord,
+  destination: BackupTarget,
+  relayId: string
+): Array<LaneLock> {
   return [
-    exclusive(
-      backupTargetKey(backup.relayId, {
-        id: backup.targetId,
-        kind: backup.targetKind,
-      })
-    ),
+    exclusive(backupTargetKey(relayId, destination)),
     shared(backupKey(backup.id)),
   ]
-}
-
-async function requireBackupAction(
-  user: AuthenticatedUser,
-  backup: BackupCatalogRecord
-): Promise<void> {
-  const grants = isPlatformAdmin(user) ? [] : await listUserGrants(user.id)
-  if (!hasBackupPermission(user, grants, backup, "backup.restore")) {
-    throw new Error("You do not have permission to restore this backup")
-  }
 }
 
 // A change to one backup, holding it as `lock` says: whole to delete it, a
@@ -363,15 +262,20 @@ const backupOperation = <
   readonly denied: (input: Input) => string
   readonly lock: LockPolicy
   readonly alsoLocks?: (input: Input) => Array<LaneLock>
-  readonly handler: (user: AuthenticatedUser, input: Input) => Promise<A>
+  readonly handler: (
+    user: AuthenticatedUser,
+    input: Input,
+    subject: string
+  ) => Promise<A>
 }) =>
   operation<Input>()({
     name: definition.name,
     doing: definition.doing,
-    authorize: ({ input, user }) =>
-      signedIn(user).pipe(
-        Effect.flatMap((person) =>
+    authorize: (args) =>
+      asking(args).pipe(
+        Effect.flatMap(({ person, subject }) =>
           Effect.gen(function* () {
+            const { input } = args
             const backup = yield* getBackupCatalogRecordEffect(input.backupId)
             if (backup) {
               yield* promiseEffect(async () => {
@@ -386,11 +290,13 @@ const backupOperation = <
                     definition.action(input)
                   )
                 ) {
-                  throw new Error(definition.denied(input))
+                  throw new PermissionDeniedError({
+                    message: definition.denied(input),
+                  })
                 }
               })
             }
-            return { relayId: backup?.relayId ?? null, user: person }
+            return { relayId: backup?.relayId ?? null, subject, user: person }
           })
         )
       ),
@@ -399,7 +305,9 @@ const backupOperation = <
       ...(definition.alsoLocks?.(input) ?? []),
     ],
     run: ({ context, input }) =>
-      promiseEffect(() => definition.handler(context.user, input)),
+      promiseEffect(() =>
+        definition.handler(context.user, input, context.subject)
+      ),
     audit: ({ context, input }) => ({
       id: input.backupId,
       kind: "backup",
@@ -413,7 +321,8 @@ export const cancelBackup = backupOperation({
   lock: { part: "task" },
   action: () => "backup.create",
   denied: () => "You do not have permission to cancel this backup",
-  handler: (user, input: BackupIdInput) => cancelBackupHandler(user, input),
+  handler: (user, input: BackupIdInput, subject) =>
+    cancelBackupHandler(user, input, subject),
 })
 
 export const removeBackup = backupOperation({
@@ -454,8 +363,8 @@ export const downloadBackup = backupOperation({
   action: () => "backup.download",
   denied: () => "You do not have permission to download this backup",
   lock: "shared",
-  handler: (user, input: BackupDownloadInput) =>
-    getBackupDownloadUrlHandler(user, input),
+  handler: (user, input: BackupDownloadInput, subject) =>
+    getBackupDownloadUrlHandler(user, input, subject),
 })
 
 // What a target's backups keep and leave out, and where they go.
@@ -521,7 +430,8 @@ export const changeBackupExcludes = operation<BackupExcludesInput>()({
 export const syncBackups = operation<void>()({
   name: "backup.sync",
   doing: "Syncing backups",
-  authorize: ({ user }) => signedIn(user),
+  authorize: (args) => asking(args),
   locks: () => [],
-  run: ({ context: user }) => promiseEffect(() => syncBackupRunsHandler(user)),
+  run: ({ context: { person, subject } }) =>
+    promiseEffect(() => syncBackupRunsHandler(person, subject)),
 })

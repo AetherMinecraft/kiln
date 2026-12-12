@@ -13,6 +13,7 @@
  * workers. See docs/relay-operations.md for the keys each operation takes.
  * The lane rules themselves are shared with Hearth's (`@workspace/operations`).
  */
+import type { ResourceType } from "@workspace/contracts"
 import {
   OperationLanes as Lanes,
   type LaneLock,
@@ -30,6 +31,7 @@ export {
 } from "@workspace/operations"
 
 export const laneKeys = {
+  storage: "relay:storage",
   app: (id: string) => `app:${id}`,
   appFiles: (id: string) => `app:${id}/files`,
   appLifecycle: (id: string) => `app:${id}/lifecycle`,
@@ -59,8 +61,6 @@ export const laneKeys = {
    * change against the others and applying it happen together.
    */
   allocations: "relay:allocations",
-  /** The Relay's own Tailscale settings, which every stack runs under. */
-  tailscale: "relay:tailscale",
   /**
    * Kiln's own services, when the Relay hosts them: Hearth, its database,
    * and its cache. See platform.ts.
@@ -78,6 +78,8 @@ export const laneKeys = {
   desktop: "relay:desktop",
   /** Downloading the desktop image, which nobody attaching should wait for. */
   desktopImage: "relay:desktop-image",
+  /** The installation's settings as the Relay keeps them. */
+  settings: "relay:settings",
 } as const
 
 /**
@@ -91,7 +93,7 @@ export type LaneRefusal = (
 
 /** What the lanes know of resources frozen for their deletion. */
 export interface FrozenResources {
-  has(kind: "app" | "database" | "instance", id: string): boolean
+  has(kind: ResourceType, id: string): boolean
   refusal(label: string, locks: ReadonlyArray<LaneLock>): string | null
 }
 
@@ -140,7 +142,7 @@ export class OperationLanes extends Lanes {
    * Whether a resource is frozen for its deletion, for work that touches it
    * from inside another operation, such as connecting an App to a database.
    */
-  isFrozen(kind: "app" | "database" | "instance", id: string): boolean {
+  isFrozen(kind: ResourceType, id: string): boolean {
     return this.#frozen?.has(kind, id) ?? false
   }
 }

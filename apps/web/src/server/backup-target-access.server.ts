@@ -4,10 +4,14 @@ import {
   type BackupTargetKind,
 } from "@workspace/contracts"
 
+import {
+  PermissionDeniedError,
+  ResourceNotFoundError,
+  StateConflictError,
+} from "@/effect/errors"
 import { isPlatformAdmin, listUserGrants } from "@/lib/access-control"
 import type { AuthenticatedUser } from "@/lib/auth-session"
 import {
-  backupTargetApp,
   grantsAllowBackup,
   type BackupAction,
 } from "@/lib/backup-target-permissions"
@@ -27,7 +31,6 @@ const actionVerbs: Record<BackupAction, string> = {
 }
 
 const kindNames: Record<BackupTargetKind, string> = {
-  app: "this App",
   database: "this database",
   instance: "this game server",
   platform: "Kiln",
@@ -44,45 +47,59 @@ export async function requireBackupTargetPermission(
   if (isPlatformAdmin(user)) return
   const grants = await listUserGrants(user.id, relayId)
   if (!grantsAllowBackup(grants, { ...target, relayId }, action)) {
-    throw new Error(
-      `You do not have permission to ${actionVerbs[action]} ${kindNames[target.kind]}`
-    )
+    throw new PermissionDeniedError({
+      message: `You do not have permission to ${actionVerbs[action]} ${kindNames[target.kind]}`,
+    })
   }
 }
 
 /**
- * The Apps that use an App's folder or a volume, as its Relay says: the App
- * itself, or a volume's owner and every App whose configuration or
- * containers mount it. Fails while the Relay can't tell, rather than
- * answering too few.
+ * The Apps that use a volume, as its Relay says: every App whose
+ * configuration or containers mount it. Fails while the Relay can't tell,
+ * rather than answering too few.
  */
 export async function backupTargetUsers(
   relay: PersistedRelay,
-  target: BackupTarget & { kind: "app" | "volume" },
+  target: BackupTarget & { kind: "volume" },
   userId: string
 ): Promise<Array<string>> {
-  if (target.kind === "app") return [target.id]
+  const users = (await volumeUsersOf(relay, userId))(target.id)
+  if (!users)
+    throw ResourceNotFoundError.make({
+      message: "Volume not found on this Relay",
+      resource: "volume",
+    })
+  return users
+}
+
+/**
+ * Who uses each of a Relay's volumes, asked of it once: the Apps whose
+ * configuration or containers mount one, or null for a volume it doesn't
+ * have. Asking of one it has fails while the Relay can't tell, rather than
+ * answering too few.
+ */
+export async function volumeUsersOf(
+  relay: PersistedRelay,
+  userId: string
+): Promise<(volumeId: string) => Array<string> | null> {
   const { protection, volumes } = relayVolumesSchema.parse(
     await relayRpc(relay, "relay.volumes.read", {}, 30_000, userId)
   )
-  const volume = volumes.find((candidate) => candidate.id === target.id)
-  if (!volume) throw new Error("Volume not found on this Relay")
-  if (!protection.ready) {
-    throw new Error(
-      `The Relay doesn't know yet which Apps use this volume${protection.reason ? `: ${protection.reason}` : ""}`
-    )
+  return (volumeId) => {
+    const volume = volumes.find((candidate) => candidate.id === volumeId)
+    if (!volume) return null
+    if (!protection.ready) {
+      throw new StateConflictError({
+        message: `The Relay doesn't know yet which Apps use this volume${protection.reason ? `: ${protection.reason}` : ""}`,
+      })
+    }
+    return [...new Set(volume.users.map((user) => user.appId))]
   }
-  return [
-    ...new Set([
-      ...(volume.owner ? [volume.owner.appId] : []),
-      ...volume.users.map((user) => user.appId),
-    ]),
-  ]
 }
 
 /**
  * Refuses unless the user holds `permission` on every App: each App a
- * stopped backup stops and starts again takes `app.manage`, as starting and
+ * stopped backup stops and starts again takes `instance.power.stop`, as
  * stopping it does; each App using what a restore replaces takes the
  * permission that writes its files.
  */
@@ -90,7 +107,7 @@ export async function requireAppsPermission(
   user: AuthenticatedUser,
   relayId: string,
   appIds: ReadonlyArray<string>,
-  permission: "app.files.write" | "app.manage",
+  permission: "instance.files.write" | "instance.power.stop",
   reason: string
 ): Promise<void> {
   if (isPlatformAdmin(user) || appIds.length === 0) return
@@ -105,7 +122,7 @@ export async function requireAppsPermission(
             (grant.resourceType === "app" && grant.resourceId === appId))
       )
   )
-  if (denied) throw new Error(reason)
+  if (denied) throw new PermissionDeniedError({ message: reason })
 }
 
 /**
@@ -115,18 +132,14 @@ export async function requireAppsPermission(
 export async function requireBackupTargetRestore(
   user: AuthenticatedUser,
   relay: PersistedRelay,
-  target: BackupTarget & { kind: "app" | "volume" }
+  target: BackupTarget & { kind: "volume" }
 ): Promise<void> {
   await requireBackupTargetPermission(user, relay.id, target, "backup.restore")
-  const owner = backupTargetApp(target)
-  const users = (await backupTargetUsers(relay, target, user.id)).filter(
-    (appId) => appId !== owner
-  )
   await requireAppsPermission(
     user,
     relay.id,
-    users,
-    "app.files.write",
+    await backupTargetUsers(relay, target, user.id),
+    "instance.files.write",
     "Restoring this volume replaces files every App that uses it reads; you need permission to change each App's files"
   )
 }

@@ -5,7 +5,7 @@ import {
   webRouteRecoveryLabels,
 } from "./web-route-labels.js"
 
-const instanceId = "a".repeat(40)
+const instanceId = "a".repeat(12)
 
 /** Recovers routes from one container's labels on an empty Relay. */
 function recoverFromLabels(labels: Record<string, string>) {
@@ -16,15 +16,15 @@ function recoverFromLabels(labels: Record<string, string>) {
 }
 
 describe("Relay web route recovery labels", () => {
-  it("recovers a route's www, HTTP, primary, and redirect options", () => {
+  it("recovers a route's www, HTTP, redirect and Kiln file options", () => {
     const routes = [
       {
         hostname: "donutsmp.com",
         httpsRedirect: false,
         id: "b00d4423",
+        kilnFile: true as const,
         name: "",
         path: null,
-        primary: true,
         redirect: null,
         stripPrefix: true,
         targetPort: 8_080,
@@ -36,7 +36,6 @@ describe("Relay web route recovery labels", () => {
         id: "decafbad",
         name: "Old name",
         path: "/shop",
-        primary: false,
         redirect: {
           permanent: false,
           preservePath: false,
@@ -72,7 +71,6 @@ describe("Relay web route recovery labels", () => {
         path: "/map",
         stripPrefix: true,
         httpsRedirect: true,
-        primary: false,
         redirect: null,
         www: "none" as const,
         targetPort: 8_080,
@@ -84,7 +82,6 @@ describe("Relay web route recovery labels", () => {
         path: "/admin",
         stripPrefix: false,
         httpsRedirect: true,
-        primary: false,
         redirect: null,
         www: "none" as const,
         targetPort: 3_000,
@@ -102,7 +99,6 @@ describe("Relay web route recovery labels", () => {
         path: null,
         stripPrefix: true,
         httpsRedirect: true,
-        primary: false,
         redirect: null,
         www: "none" as const,
         targetPort: 8_080,

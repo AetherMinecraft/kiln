@@ -10,8 +10,10 @@ import {
 } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
+import { setImmediate as yieldToEventLoop } from "node:timers/promises"
 import { assert, describe, it } from "@effect/vitest"
-import { Effect, Exit, type Scope } from "effect"
+import { Effect, Exit, Fiber, type Scope } from "effect"
+import { TestClock } from "effect/testing"
 import ZipStream from "zip-stream"
 
 import type {
@@ -20,7 +22,11 @@ import type {
   BackupTaskInput,
   RelayBackupTask,
 } from "@workspace/contracts"
-import { brickRecipeSchema } from "@workspace/contracts"
+import {
+  brickRecipeFromV1,
+  brickRecipeSchema,
+  brickRecipeV1Schema,
+} from "@workspace/contracts"
 
 import {
   recoverInterruptedRestores,
@@ -35,73 +41,92 @@ import { testInstance, testRelayConfig } from "./test/fixtures.js"
 import { OperationLanes } from "./operation-lanes.js"
 
 describe("Relay archive restores", () => {
-  it.effect("restores a verified archive through a staged directory swap", () =>
-    withRelay("kiln-backup-restore-", ({ config, root }) =>
-      Effect.gen(function* () {
-        yield* Effect.promise(() =>
-          writeFile(resolve(root, "server.txt"), "old")
-        )
-        const subdomain = `${"a".repeat(60)}.${"b".repeat(59)}`
-        const instance = testInstance({
-          brickSource: "https://kiln.test/bricks/paper.yml",
-          brickSnapshotSha256: yield* Effect.promise(() =>
-            new BrickCatalog(
-              config.brickCatalogUrl,
-              config.dataDirectory
-            ).saveSnapshot(testBrickRecipe())
-          ),
-          tailscale: { enabled: true, subdomain },
-        })
-        const manager = yield* backupManager(config, async () => instance)
-        const input = backupInput(6)
-        const created = archiveResult(yield* runTask(manager, input))
-        yield* Effect.sync(() =>
-          rmSync(brickSnapshotDirectory(config.dataDirectory), {
-            force: true,
-            recursive: true,
+  // A server keeps the recipe it was made from, named by a checksum of how
+  // it is stored. One made while recipes were kiln.brick/v1 has a v1 file.
+  it.effect.each([
+    {
+      recipe: "its recipe",
+      record: (config: RelayConfig) =>
+        new BrickCatalog(
+          config.brickCatalogUrl,
+          config.dataDirectory
+        ).saveSnapshot(testBrickRecipe()),
+      restored: testBrickRecipe(),
+    },
+    {
+      recipe: "a kiln.brick/v1 recipe, under the checksum the server names",
+      record: async (config: RelayConfig) => {
+        const content = JSON.stringify(testBrickRecipeV1())
+        const checksum = sha256(Buffer.from(content))
+        const directory = brickSnapshotDirectory(config.dataDirectory)
+        await mkdir(directory, { recursive: true })
+        await writeFile(resolve(directory, `${checksum}.json`), content)
+        return checksum
+      },
+      restored: brickRecipeFromV1(testBrickRecipeV1()),
+    },
+  ])(
+    "restores a verified archive, and $recipe",
+    ({ record, restored: recipe }) =>
+      withRelay("kiln-backup-restore-", ({ config, root }) =>
+        Effect.gen(function* () {
+          yield* Effect.promise(() =>
+            writeFile(resolve(root, "server.txt"), "old")
+          )
+          const instance = testInstance({
+            brickSource: "https://kiln.test/bricks/paper.yml",
+            brickSnapshotSha256: yield* Effect.promise(() => record(config)),
           })
-        )
-        yield* Effect.promise(() =>
-          Promise.all([
-            writeFile(resolve(root, "server.txt"), "new"),
-            writeFile(resolve(root, "extra.txt"), "remove"),
-          ])
-        )
+          const manager = yield* backupManager(config, async () => instance)
+          const input = backupInput(6)
+          const created = archiveResult(yield* runTask(manager, input))
+          yield* Effect.sync(() =>
+            rmSync(brickSnapshotDirectory(config.dataDirectory), {
+              force: true,
+              recursive: true,
+            })
+          )
+          yield* Effect.promise(() =>
+            Promise.all([
+              writeFile(resolve(root, "server.txt"), "new"),
+              writeFile(resolve(root, "extra.txt"), "remove"),
+            ])
+          )
 
-        const restored = yield* runTask(manager, {
-          backupId: input.backupId,
-          kind: "restore",
-          source: {
-            bytes: created.bytes,
-            checksumSha256: created.checksumSha256,
-            kind: "local",
-          },
-          target: { id: "instance-1", kind: "instance" },
-          taskId: "20000000-0000-4000-8000-000000000006",
+          const restored = yield* runTask(manager, {
+            backupId: input.backupId,
+            kind: "restore",
+            source: {
+              bytes: created.bytes,
+              checksumSha256: created.checksumSha256,
+              kind: "local",
+            },
+            target: { id: "instance-1", kind: "instance" },
+            taskId: "20000000-0000-4000-8000-000000000006",
+          })
+
+          assert.strictEqual(restored.status, "succeeded")
+          assert.deepStrictEqual(restored.result, { warnings: [] })
+          assert.strictEqual(
+            yield* Effect.promise(() =>
+              readFile(resolve(root, "server.txt"), "utf8")
+            ),
+            "old"
+          )
+          const entries = yield* Effect.promise(() => readdir(root))
+          assert.notInclude(entries, "extra.txt")
+          assert.notInclude(entries, ".kiln-backup")
+          assert.deepStrictEqual(
+            yield* Effect.promise(() =>
+              new BrickCatalog(
+                config.brickCatalogUrl,
+                config.dataDirectory
+              ).recipe(instance.brickSource ?? "", instance.brickSnapshotSha256)
+            ),
+            recipe
+          )
         })
-
-        assert.strictEqual(restored.status, "succeeded")
-        assert.deepStrictEqual(restored.result, { warnings: [] })
-        assert.strictEqual(
-          yield* Effect.promise(() =>
-            readFile(resolve(root, "server.txt"), "utf8")
-          ),
-          "old"
-        )
-        const entries = yield* Effect.promise(() => readdir(root))
-        assert.notInclude(entries, "extra.txt")
-        assert.notInclude(entries, ".kiln-backup")
-        assert.deepStrictEqual(
-          yield* Effect.promise(() =>
-            new BrickCatalog(
-              config.brickCatalogUrl,
-              config.dataDirectory
-            ).recipe(instance.brickSource ?? "", instance.brickSnapshotSha256)
-          ),
-          testBrickRecipe()
-        )
-      })
-    )
+      )
   )
 
   it.effect("finishes a journaled directory swap after Relay restart", () =>
@@ -197,6 +222,38 @@ describe("Relay archive restores", () => {
   )
 })
 
+describe("Relay backup exports", () => {
+  // The Relay makes its backup worker in one fiber, which then ends, and
+  // runs it in another. A timer started as it's made ends with the first.
+  it.effect(
+    "sweeps a download that expires while the Relay runs, not only as it starts",
+    () =>
+      withRelay("kiln-backup-export-sweep-", ({ config }) =>
+        Effect.gen(function* () {
+          const manager = yield* Fiber.join(
+            yield* Effect.forkChild(backupManager(config))
+          )
+          const worker = yield* Effect.forkChild(manager.run())
+          const exports = resolve(config.dataDirectory, "exports")
+          const download = resolve(exports, "download.zip")
+          yield* Effect.promise(async () => {
+            await writeFile(download, "archive")
+            await writeFile(resolve(exports, ".download.zip.expires"), "1")
+          })
+
+          yield* TestClock.adjust("1 hour")
+          // The sweep's file work takes turns of the event loop, not time.
+          while (existsSync(download)) {
+            yield* Effect.promise(() => yieldToEventLoop())
+          }
+          yield* Fiber.interrupt(worker)
+
+          assert.isFalse(existsSync(download))
+        })
+      )
+  )
+})
+
 function withRelay<A, E>(
   prefix: string,
   body: (context: {
@@ -231,6 +288,7 @@ function backupManager(
 ) {
   return BackupManager.make({
     config,
+    hostDataDirectory: async () => config.dataDirectory,
     findInstance,
     isInstanceStopped: async () => true,
     lanes,
@@ -261,6 +319,31 @@ function sha256(contents: Buffer): string {
 
 function testBrickRecipe() {
   return brickRecipeSchema.parse({
+    format: "kiln.brick/v2",
+    kind: "game-server",
+    type: "minecraft",
+    metadata: {
+      author: "Kiln",
+      id: "paper",
+      name: "Paper",
+      summary: "Paper test recipe",
+    },
+    deploy: {
+      type: "image",
+      image: "example.test/paper:latest",
+      runtime: "Paper",
+      memory: "4G",
+      pids: 128,
+      volumes: ["/server"],
+      ports: [{ name: "game", port: 25_565 }],
+    },
+    "game-server": { game: "Minecraft", srv: true },
+  })
+}
+
+// The same recipe as a Relay stored it before recipes covered every kind.
+function testBrickRecipeV1() {
+  return brickRecipeV1Schema.parse({
     format: "kiln.brick/v1",
     metadata: {
       author: "Kiln",

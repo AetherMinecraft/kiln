@@ -13,6 +13,7 @@ import {
   rm,
   rmdir,
   stat,
+  unlink,
   writeFile,
 } from "node:fs/promises"
 import {
@@ -64,7 +65,6 @@ import type {
   RelayFileSearchPageInput,
   RelayFileTree,
   RelayIconReadResult,
-  RelayLatestLog,
   RelaySaveFileInput,
 } from "@workspace/contracts"
 import {
@@ -93,7 +93,6 @@ import type { FilesystemCapacity } from "./relay-capacity.js"
 
 const MAX_FILE_BYTES = 2 * 1024 * 1024
 const MAX_FINGERPRINT_BYTES = 8 * 1024 * 1024
-const MAX_LOG_SHARE_BYTES = 10 * 1024 * 1024
 const MAX_TREE_ITEMS = 5_000
 const MAX_TREE_DEPTH = 10
 const MAX_ARCHIVE_ITEMS = 50_000
@@ -712,7 +711,19 @@ export class FilesystemDriver {
           "Archived logs are read-only"
         )
       }
-      const path = yield* this.#existingFile(instance, requestedPath)
+      // A file that isn't there yet is created, unless whoever saves it
+      // expects one they read.
+      const path = yield* this.#existingFile(instance, requestedPath).pipe(
+        Effect.catchIf(
+          (error) =>
+            error.code === "not_found" &&
+            input.expectedModifiedAt === undefined,
+          () => Effect.succeed(null)
+        )
+      )
+      if (path === null) {
+        return yield* this.#createFile(instance, requestedPath, input)
+      }
       const metadata = yield* filesystemOperation("write.stat", () =>
         stat(path)
       )
@@ -789,43 +800,6 @@ export class FilesystemDriver {
       ),
       Effect.withSpan("relay.files.write")
     )
-  }
-
-  latestLog(instance: FileRoot) {
-    return Effect.gen({ self: this }, function* () {
-      const requestedPath = "logs/latest.log" as const
-      const path = yield* this.#existingFile(instance, requestedPath)
-      const metadata = yield* filesystemOperation("latestLog.stat", () =>
-        stat(path)
-      )
-      if (metadata.size > MAX_LOG_SHARE_BYTES) {
-        return yield* filesystemFailure(
-          "log_too_large",
-          "latestLog",
-          `latest.log exceeds the ${MAX_LOG_SHARE_BYTES} byte sharing limit`
-        )
-      }
-      const source = yield* filesystemOperation("latestLog.read", () =>
-        readFile(path)
-      )
-      const content = yield* Effect.try({
-        try: () => new TextDecoder("utf-8", { fatal: true }).decode(source),
-        catch: (cause) =>
-          makeFilesystemError(
-            "unsupported_file",
-            "latestLog.decode",
-            "latest.log is not valid UTF-8 text",
-            cause
-          ),
-      })
-
-      return {
-        instanceId: instance.id,
-        path: requestedPath,
-        content,
-        size: source.byteLength,
-      } satisfies RelayLatestLog
-    }).pipe(Effect.withSpan("relay.files.latestLog"))
   }
 
   withDownload<TResult, TError, TRequirements>(
@@ -1071,37 +1045,143 @@ export class FilesystemDriver {
             "A folder cannot be moved into itself"
           )
         }
-        // Moves may target folders that do not exist yet; create them in place.
+        const sourceSegments = input.path
+          .replace(/\/+$/u, "")
+          .split("/")
+          .filter((segment) => segment && segment !== ".")
         yield* Effect.scoped(
-          openParentPath(root, segments.slice(0, -1), "mutation").pipe(
-            Effect.flatMap((parentHandle) => {
-              const destination = resolve(
-                fileDescriptorPath(parentHandle),
-                name
+          Effect.gen(function* () {
+            // It's moved from its folder, opened again from the top without
+            // following links and held open, as a delete is, so a folder
+            // above it replaced since, as by a link, can't lead it out.
+            const sourceParent = yield* openParentPath(
+              root,
+              sourceSegments.slice(0, -1),
+              "mutation",
+              { create: false }
+            )
+            const from = resolve(
+              fileDescriptorPath(sourceParent),
+              sourceSegments.at(-1)!
+            )
+            const now = yield* filesystemOperation("mutation.statSource", () =>
+              lstat(from)
+            )
+            if (now.isSymbolicLink()) {
+              return yield* filesystemFailure(
+                "unsupported_file",
+                "mutation",
+                "Symbolic links cannot be changed with file actions"
               )
-              return requireMissingDestination(destination).pipe(
-                Effect.andThen(
-                  filesystemOperation("mutation.rename", () =>
-                    rename(source.absolute, destination)
-                  )
-                )
-              )
-            })
-          )
+            }
+            // Moves may target folders that do not exist yet; create them in place.
+            const parentHandle = yield* openParentPath(
+              root,
+              segments.slice(0, -1),
+              "mutation"
+            )
+            const destination = resolve(fileDescriptorPath(parentHandle), name)
+            yield* requireMissingDestination(destination)
+            yield* filesystemOperation("mutation.rename", () =>
+              rename(from, destination)
+            )
+          })
         )
+      }
+
+      if (input.operation === "mkdir") {
+        yield* requireLinuxDescriptorAnchoring()
+        const requested = input.path.replace(/\/+$/u, "")
+        yield* validateRelativePath(requested)
+        const segments = requested
+          .split("/")
+          .filter((segment) => segment && segment !== ".")
+        if (segments.length === 0) {
+          return yield* filesystemFailure(
+            "invalid_path",
+            "mutation",
+            "Invalid relative path"
+          )
+        }
+        yield* Effect.scoped(openParentPath(root, segments, "mutation"))
       }
 
       if (input.operation === "delete") {
         const paths = distinctMutationPaths(input.paths)
-        yield* Effect.forEach(
+        const entries = yield* Effect.forEach(
           paths,
-          (path) =>
-            existingMutationEntry(root, path).pipe(
-              Effect.flatMap((entry) =>
-                filesystemOperation("mutation.delete", () =>
-                  rm(entry.absolute, { recursive: true })
+          (path) => existingMutationEntry(root, path),
+          { concurrency: 4 }
+        )
+        const whole = input.recursive ?? true
+        if (!whole) {
+          yield* Effect.forEach(
+            entries.filter((entry) => entry.kind === "directory"),
+            (entry) =>
+              Effect.acquireUseRelease(
+                filesystemOperation("mutation.inspect", () =>
+                  opendir(entry.absolute)
+                ),
+                (folder) =>
+                  filesystemOperation("mutation.inspect", () =>
+                    folder.read()
+                  ).pipe(
+                    Effect.flatMap((first) =>
+                      first === null
+                        ? Effect.void
+                        : Effect.fail(folderNotEmpty())
+                    )
+                  ),
+                (folder) => closeDirectoryEffect(folder).pipe(Effect.ignore)
+              ),
+            { concurrency: 4, discard: true }
+          )
+        }
+        // Delete through freshly opened, link-free parents.
+        yield* requireLinuxDescriptorAnchoring()
+        yield* Effect.forEach(
+          paths.map((path, index) => [path, entries[index]!] as const),
+          ([path, entry]) =>
+            Effect.scoped(
+              Effect.gen(function* () {
+                const segments = path
+                  .split("/")
+                  .filter((segment) => segment && segment !== ".")
+                const parent = yield* openParentPath(
+                  root,
+                  segments.slice(0, -1),
+                  "mutation",
+                  { create: false }
                 )
-              )
+                const target = resolve(
+                  fileDescriptorPath(parent),
+                  segments.at(-1)!
+                )
+                const now = yield* filesystemOperation(
+                  "mutation.statSource",
+                  () => lstat(target)
+                )
+                if (now.isSymbolicLink()) {
+                  return yield* filesystemFailure(
+                    "unsupported_file",
+                    "mutation",
+                    "Symbolic links cannot be changed with file actions"
+                  )
+                }
+                if (whole) {
+                  return yield* filesystemOperation("mutation.delete", () =>
+                    rm(target, { recursive: true })
+                  )
+                }
+                if (entry.kind === "file") {
+                  return yield* filesystemOperation("mutation.delete", () =>
+                    unlink(target)
+                  )
+                }
+                return yield* filesystemOperation("mutation.delete", () =>
+                  rmdir(target)
+                )
+              })
             ),
           { concurrency: 4, discard: true }
         )
@@ -1337,6 +1417,32 @@ export class FilesystemDriver {
       ),
       Effect.withSpan("relay.files.fingerprint")
     )
+  }
+
+  // A new file, with any missing folders, put in place only if nothing took its name meanwhile.
+  #createFile(
+    instance: FileRoot,
+    requestedPath: string,
+    input: RelaySaveFileInput
+  ) {
+    return Effect.gen({ self: this }, function* () {
+      const encoded = yield* prepareFileWrite(
+        requestedPath.toLowerCase(),
+        Buffer.alloc(0),
+        input.content,
+        input.force ?? false
+      )
+      yield* this.upload(
+        instance,
+        requestedPath,
+        (async function* () {
+          yield encoded
+        })(),
+        () => true,
+        null
+      )
+      return yield* this.read(instance, requestedPath)
+    })
   }
 
   #existingFile(instance: FileRoot, requestedPath: string) {
@@ -1729,11 +1835,12 @@ function fileDescriptorPath(file: FileHandle): string {
   return `/proc/self/fd/${file.fd}`
 }
 
-// Opens (creating as needed) each parent directory without following symlinks.
+// Opens each parent directory without following symlinks, creating missing ones unless `create` is false.
 const openParentPath = Effect.fn("relay.files.openParentPath")(function* (
   root: string,
   segments: ReadonlyArray<string>,
-  operation: "mutation" | "upload"
+  operation: "mutation" | "upload",
+  options: { readonly create: boolean } = { create: true }
 ) {
   let parentHandle = yield* Effect.acquireRelease(
     filesystemOperation(`${operation}.openRoot`, () =>
@@ -1748,6 +1855,13 @@ const openParentPath = Effect.fn("relay.files.openParentPath")(function* (
   for (const segment of segments) {
     const child = resolve(fileDescriptorPath(parentHandle), segment)
     const existing = yield* optionalFileMetadata(child)
+    if (!existing && !options.create) {
+      return yield* filesystemFailure(
+        "not_found",
+        operation,
+        "A parent path does not exist"
+      )
+    }
     if (!existing) {
       yield* filesystemOperation(`${operation}.createParent`, () =>
         mkdir(child, { mode: 0o755 })
@@ -1831,12 +1945,7 @@ const uploadIntoParent = Effect.fn("relay.files.uploadIntoParent")(function* <
     (file) =>
       Effect.gen(function* () {
         yield* Stream.fromAsyncIterable(source, (cause) =>
-          makeFilesystemError(
-            "read_failed",
-            "upload.read",
-            errorMessage(cause),
-            cause
-          )
+          systemFilesystemFailure("read_failed", "upload.read", cause)
         ).pipe(
           Stream.runForEach((chunk) =>
             Effect.gen(function* () {
@@ -1991,12 +2100,7 @@ function optionalFileMetadata(path: string) {
       isMissingFile(cause)
         ? Effect.succeed(null)
         : Effect.fail(
-            makeFilesystemError(
-              "io_error",
-              "upload.statTarget",
-              errorMessage(cause),
-              cause
-            )
+            systemFilesystemFailure("io_error", "upload.statTarget", cause)
           )
     )
   )
@@ -2027,6 +2131,14 @@ function systemFilesystemError(operation: string, cause: unknown) {
       cause
     )
   }
+  if (code === "ENOENT") {
+    return makeFilesystemError(
+      "not_found",
+      operation,
+      "Nothing is at this path",
+      cause
+    )
+  }
   if (code === "EROFS") {
     return makeFilesystemError(
       "read_only",
@@ -2035,7 +2147,7 @@ function systemFilesystemError(operation: string, cause: unknown) {
       cause
     )
   }
-  return makeFilesystemError("io_error", operation, errorMessage(cause), cause)
+  return systemFilesystemFailure("io_error", operation, cause)
 }
 
 interface MutationEntry {
@@ -2907,7 +3019,7 @@ function archiveExtractionCause(
   if (cause instanceof RelayFilesystemError) return cause
   if (signal.aborted) return archiveExtractionCancelled()
   return isFilesystemIoError(cause)
-    ? archiveExtractionError("io_error", errorMessage(cause), cause)
+    ? systemFilesystemFailure("io_error", "mutation.unarchive", cause)
     : archiveExtractionError(
         "invalid_archive",
         "The archive could not be extracted",
@@ -2995,14 +3107,8 @@ function prepareFileWrite(
         : converted.success
     },
     catch: (cause) =>
-      makeFilesystemError(
-        "invalid_snbt",
-        "write.nbt",
-        cause instanceof Error
-          ? cause.message
-          : "The edited SNBT could not be encoded",
-        cause
-      ),
+      // The encoder's diagnostic, not words written for whoever asked.
+      systemFilesystemFailure("invalid_snbt", "write.nbt", cause),
   })
 }
 
@@ -3037,6 +3143,8 @@ function filesystemFailure(code: string, operation: string, reason: string) {
   return Effect.fail(makeFilesystemError(code, operation, reason))
 }
 
+// A refusal in words the Relay wrote for whoever asked, which Hearth may
+// pass on.
 function makeFilesystemError(
   code: string,
   operation: string,
@@ -3047,7 +3155,24 @@ function makeFilesystemError(
     code,
     operation,
     reason,
+    refusal: true,
     ...(cause === undefined ? {} : { cause }),
+  })
+}
+
+// A failure carrying the system's or a library's own text, which can name
+// the Relay's paths: Hearth reports it rather than passing it on.
+function systemFilesystemFailure(
+  code: string,
+  operation: string,
+  cause: unknown
+) {
+  return RelayFilesystemError.make({
+    code,
+    operation,
+    reason: errorMessage(cause),
+    refusal: false,
+    cause,
   })
 }
 
@@ -3070,6 +3195,14 @@ function isAlreadyExists(cause: unknown): boolean {
     typeof cause === "object" &&
     "code" in cause &&
     cause.code === "EEXIST"
+  )
+}
+
+function folderNotEmpty() {
+  return makeFilesystemError(
+    "directory_not_empty",
+    "mutation.delete",
+    "A folder to delete isn't empty; delete it with --recursive"
   )
 }
 

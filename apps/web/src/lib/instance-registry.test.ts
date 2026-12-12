@@ -1,15 +1,14 @@
 import { assert, layer } from "@effect/vitest"
 import { Effect } from "effect"
-import { SqlClient } from "effect/sql"
 import * as TestClock from "effect/testing/TestClock"
 
+import { InstanceDirectory } from "@/effect/instance-ids"
 import {
   registerPreparedInstanceEffect,
-  recordCreatedInstanceEffect,
   reservePreparedInstanceEffect,
   syncInstanceRegistryEffect,
+  updateInstanceDirectoryEffect,
 } from "@/lib/instance-registry"
-import { databaseTableName } from "@/lib/database-config"
 import type { DirectoryInstance } from "@/lib/instance-directory"
 import { TestDatabase, describeMysql, resetDatabase } from "@/test/database"
 import { insertRelay, selectRows } from "@/test/seed"
@@ -23,7 +22,6 @@ const server = (
   implementation: "Paper",
   version: "1.21",
   connectAddress: "play.example.test:25565",
-  tailscale: { enabled: false },
 })
 
 interface InstanceRow {
@@ -97,24 +95,53 @@ describeMysql("instance registry", () => {
     )
 
     it.effect(
+      "keeps a server its Relay no longer has, and drops a placeholder no Relay reported",
+      () =>
+        Effect.gen(function* () {
+          yield* seedRelay
+          yield* syncInstanceRegistryEffect("relay-one", [
+            server({ id: "survival", name: "Survival" }),
+          ])
+          yield* reservePreparedInstanceEffect(
+            "relay-one",
+            { id: "never-made" },
+            "user-one"
+          )
+          yield* TestClock.adjust("1 day")
+
+          // As from a Relay restored on a new machine, after Hearth started.
+          yield* syncInstanceRegistryEffect("relay-one", [])
+
+          assert.deepEqual(
+            Object.values(yield* instances).map((kept) => kept.sourceName),
+            ["Survival"]
+          )
+        })
+    )
+
+    it.effect(
       "gives a server to the person who created it even if a snapshot recorded it first",
       () =>
         Effect.gen(function* () {
           yield* resetDatabase
           yield* insertRelay("relay-race", { created_by: "relay-owner" })
-          const created = server({ id: "cli-server", name: "From the CLI" })
+          const created = server({ id: "new-server", name: "Creative" })
           // A snapshot read after the create lands first: the Relay's owner
           // holds it until Hearth records who made it.
           yield* syncInstanceRegistryEffect("relay-race", [created])
           assert.strictEqual(
-            (yield* instances)["cli-server"]?.ownerId,
+            (yield* instances)["new-server"]?.ownerId,
             "relay-owner"
           )
 
-          yield* recordCreatedInstanceEffect("relay-race", created, "user-one")
+          yield* registerPreparedInstanceEffect(
+            "relay-race",
+            created,
+            "user-one"
+          )
 
           assert.strictEqual(
-            (yield* instances)["cli-server"]?.ownerId,
+            (yield* instances)["new-server"]?.ownerId,
             "user-one"
           )
           // The stand-in's sessions on it end: their Relay hears of it.
@@ -127,32 +154,38 @@ describeMysql("instance registry", () => {
               subject_id,
               scope_id,
             ]),
-            [["relay-owner", "cli-server"]]
+            [["relay-owner", "new-server"]]
           )
         })
     )
 
-    it.effect(
-      "keeps an owner the server was transferred to before its creator was recorded",
-      () =>
-        Effect.gen(function* () {
-          yield* resetDatabase
-          yield* insertRelay("relay-race", { created_by: "relay-owner" })
-          const created = server({ id: "cli-server", name: "From the CLI" })
-          yield* syncInstanceRegistryEffect("relay-race", [created])
-          const sql = yield* SqlClient.SqlClient
-          // As a transfer writes it.
-          yield* sql`UPDATE ${sql(databaseTableName("instance"))} SET owner_id = 'recipient', owner_provisional = 0 WHERE instance_id = 'cli-server'`
+    // A Relay is paired while Hearth runs, with game servers already on
+    // it. What it reports must be found by its ID from then on, not from
+    // Hearth's next start, and still never under an ID another Relay holds.
+    it.effect("places the game servers a Relay reports while Hearth runs", () =>
+      Effect.gen(function* () {
+        yield* resetDatabase
+        const here = "1".repeat(12)
+        const there = "2".repeat(12)
+        const id = "a".repeat(12)
+        yield* insertRelay(here)
+        yield* insertRelay(there)
+        const directory = yield* InstanceDirectory
 
-          yield* recordCreatedInstanceEffect("relay-race", created, "user-one")
-          // A retried record changes nothing either.
-          yield* recordCreatedInstanceEffect("relay-race", created, "user-one")
-
-          assert.strictEqual(
-            (yield* instances)["cli-server"]?.ownerId,
-            "recipient"
-          )
+        yield* updateInstanceDirectoryEffect(here, [
+          server({ id, name: "Survival" }),
+        ])
+        assert.deepStrictEqual(yield* directory.locate(id), {
+          id,
+          kind: "server",
+          relayId: here,
         })
+
+        yield* updateInstanceDirectoryEffect(there, [
+          server({ id, name: "Impostor" }),
+        ])
+        assert.strictEqual((yield* directory.locate(id)).relayId, here)
+      })
     )
   })
 })

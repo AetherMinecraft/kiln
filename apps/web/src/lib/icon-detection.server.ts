@@ -2,15 +2,16 @@ import {
   appFileRootId,
   type IconImageContentType,
   primaryWebRoute,
-  relayAppWebRouteStateSchema,
   relayIconMaxBytes,
+  relayInstanceWebRouteStateSchema,
   relayIconReadResultSchema,
-  relayIconReadV1Feature,
   sniffIconImage,
+  scopeType,
 } from "@workspace/contracts"
 import { logException } from "@workspace/telemetry"
 import { Cause, Clock, Effect, Fiber, Schedule } from "effect"
 
+import { loadPrimaryAddressEffect } from "@/effect/primary-addresses"
 import {
   listDetectionsEffect,
   listLinkedIconsEffect,
@@ -22,7 +23,12 @@ import {
 import { listAppRecordsEffect } from "@/effect/managed-apps"
 import { promiseEffect } from "@/effect/promise"
 import { forkAppWorker } from "@/effect/runtime"
-import { exclusive, partKey, resourceKey } from "@/operations/lanes"
+import {
+  exclusive,
+  instanceGroupKey,
+  partKey,
+  resourceKey,
+} from "@/operations/lanes"
 import { inLanes } from "@/operations/operation"
 import { fetchPublicHttps } from "@/lib/public-https.server"
 import {
@@ -33,7 +39,7 @@ import {
 } from "@/lib/icons"
 import { publishRealtimeChange } from "@/lib/realtime-source.server"
 import {
-  relayConnectionFeatures,
+  relayConnected,
   relayConnectionInstances,
   relayRpc,
 } from "@/lib/relay-connection"
@@ -78,16 +84,12 @@ declare global {
 export function publishIconChange(subject: IconSubject): void {
   publishRealtimeChange({
     audience:
-      subject.kind === "user"
+      subject.kind === "user" || subject.kind === "group"
         ? { kind: "authenticated" }
         : { kind: "relays", relayIds: [subject.relayId] },
     topics: ["icons"],
     type: "hearth.invalidate",
   })
-}
-
-export function readsIcons(relayId: string): boolean {
-  return relayConnectionFeatures(relayId).has(relayIconReadV1Feature)
 }
 
 /**
@@ -106,10 +108,8 @@ export const readRelayIconEffect = Effect.fn("Icons.readRelay")(function* (
       },
   subject?: string
 ) {
-  if (!readsIcons(relay.id)) {
-    return yield* Effect.fail(
-      new Error("Update this Relay to read icons from its files")
-    )
+  if (!relayConnected(relay.id)) {
+    return yield* Effect.fail(new Error("The Relay is offline"))
   }
   const result = relayIconReadResultSchema.parse(
     yield* promiseEffect(() =>
@@ -245,13 +245,22 @@ const detectAppIconEffect = Effect.fn("Icons.detectApp")(function* (
     relayId: relay.id,
     id: appId,
   }
-  const state = relayAppWebRouteStateSchema.parse(
+  const state = relayInstanceWebRouteStateSchema.parse(
     yield* promiseEffect(() =>
-      relayRpc(relay, "app.network.routes.read", { appId }, relayReadTimeoutMs)
+      relayRpc(
+        relay,
+        "instance.network.routes.read",
+        { id: appId, kind: "app" },
+        relayReadTimeoutMs
+      )
     )
   )
+  const chosen = yield* loadPrimaryAddressEffect({ id: appId, type: "app" })
   // The primary route first; a redirect serves another site, not the app.
-  const primary = primaryWebRoute(state.routes)
+  const primary = primaryWebRoute(
+    state.routes,
+    chosen?.kind === "route" ? chosen.ref : null
+  )
   const serving = state.routes.filter(
     (route) => !route.redirect && route !== primary
   )
@@ -290,12 +299,10 @@ export function iconLaneKey(subject: IconSubject): string {
   if (subject.kind === "user") {
     return partKey(`user-icon:${subject.id}`, "picture")
   }
+  if (subject.kind === "group")
+    return partKey(instanceGroupKey(subject.id), "icon")
   return partKey(
-    resourceKey(
-      subject.kind === "server" ? "instance" : subject.kind,
-      subject.relayId,
-      subject.id
-    ),
+    resourceKey(scopeType(subject.kind), subject.relayId, subject.id),
     "icon"
   )
 }
@@ -434,7 +441,12 @@ export const removeCustomIconEffect = Effect.fn("Icons.removeCustom")(
   function* (relay: PersistedRelay | null, subject: IconSubject) {
     yield* Effect.annotateCurrentSpan("kiln.icon.kind", subject.kind)
     const removed = yield* removeIconsEffect(subject, "custom")
-    if (removed && relay && subject.kind === "server" && readsIcons(relay.id)) {
+    if (
+      removed &&
+      relay &&
+      subject.kind === "server" &&
+      relayConnected(relay.id)
+    ) {
       yield* detectServerIconEffect(relay, subject.id, null).pipe(
         Effect.catchCause((cause) =>
           Effect.logDebug(
@@ -522,7 +534,7 @@ const detectRelayIconsEffect = Effect.fn("Icons.detectRelay")(function* (
 export function startIconDetection(): void {
   const sweep = Effect.gen(function* () {
     for (const relay of yield* listPersistedRelaysEffect()) {
-      if (!relay.enabled || !readsIcons(relay.id)) continue
+      if (!relay.enabled || !relayConnected(relay.id)) continue
       yield* detectRelayIconsEffect(relay).pipe(
         Effect.catchCause((cause) =>
           logException(Cause.squash(cause), {

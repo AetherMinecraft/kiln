@@ -4,8 +4,8 @@ import { sortFn_basic } from "@tanstack/react-table"
 import type { RelayVolume } from "@workspace/contracts"
 import {
   Archive,
+  ArrowRightLeft,
   EllipsisVertical,
-  FileCode2,
   HardDrive,
   LoaderCircle,
   Lock,
@@ -54,7 +54,6 @@ import {
   VOLUME_ACTIONS_WIDTH,
   VolumeAction,
   VolumeActionGap,
-  VolumeActionLink,
   VolumeDeleteAction,
   VolumeFilesButton,
   VolumeSize,
@@ -82,6 +81,7 @@ import { volumeDeletionsQueryOptions } from "@/lib/resource-deletion-queries"
 
 type VolumeDialog =
   | { kind: "back-up"; volume: RelayVolume }
+  | { kind: "copy"; volume: RelayVolume }
   | { kind: "delete"; volume: RelayVolume }
   | { kind: "rename"; volume: RelayVolume }
   | null
@@ -111,6 +111,15 @@ const ResourceBackupDialog = React.lazy(() =>
   }))
 )
 
+const loadMigrationDialog = () =>
+  import("@/components/resource-migration-dialog")
+const warmMigrationDialog = () => void loadMigrationDialog()
+const ResourceMigrationDialog = React.lazy(() =>
+  loadMigrationDialog().then((module) => ({
+    default: module.ResourceMigrationDialog,
+  }))
+)
+
 const volumeColumnHelper = createDataTableColumnHelper<RelayVolume>()
 
 const volumeSearchFields = [
@@ -122,10 +131,10 @@ const volumeSearchFields = [
 // those Apps' Compose files declare, and the Relay's own data volume. Only
 // those Kiln made can be renamed or deleted here.
 export function RelayVolumesPage() {
-  const { relay, routeId } = useRelayWorkspace()
+  const { relay } = useRelayWorkspace()
   const canManage = useRelayPermission(relay.id, "relay.configure")
   // A stopped backup stops and starts the Apps that use the volume.
-  const canManageApps = useRelayPermission(relay.id, "app.manage")
+  const canStopApps = useRelayPermission(relay.id, "instance.power.stop")
   const [searchStore] = React.useState(() => createDataTableSearchStore())
   const [dialog, setDialog] = React.useState<VolumeDialog>(null)
   // The App whose volumes are shown, those it owns or uses, or null for all.
@@ -151,7 +160,6 @@ export function RelayVolumesPage() {
           canManage={canManage}
           relayId={relay.id}
           relayName={relay.name}
-          routeId={routeId}
           searchStore={searchStore}
           onDialog={setDialog}
         />
@@ -171,15 +179,30 @@ export function RelayVolumesPage() {
             onClose={closeDialog}
           />
         ) : null}
+        {dialog?.kind === "copy" && dialog.volume.id ? (
+          <ResourceMigrationDialog
+            open
+            initialMode="duplicate"
+            resource={{
+              id: dialog.volume.id,
+              kind: "volume",
+              name: dialog.volume.name,
+              relayId: relay.id,
+            }}
+            onOpenChange={(open) => {
+              if (!open) closeDialog()
+            }}
+          />
+        ) : null}
         {dialog?.kind === "back-up" && dialog.volume.id ? (
           <ResourceBackupDialog
-            description="A full archive of the volume, read through Docker with each file’s owner and mode."
+            description="Everything in the volume, with each file’s owner and mode."
             open
             relayId={relay.id}
             stoppedUnavailable={
-              canManageApps
+              canStopApps
                 ? null
-                : "Stopping it takes permission to manage the Apps that use it"
+                : "Stopping it takes permission to stop the Apps that use it"
             }
             target={{ id: dialog.volume.id, kind: "volume" }}
             title={`Back up ${dialog.volume.name}`}
@@ -287,15 +310,10 @@ const VolumesToolbar = React.memo(function VolumesToolbar({
   onAppFilterChange: (appId: string | null) => void
 }) {
   const queryClient = useQueryClient()
-  // Older Relays can't make volumes; the table says to update them.
-  const { data: supported = true } = useQuery({
-    ...relayVolumesQueryOptions(relayId),
-    select: selectSupported,
-  })
   return (
     <DataTableToolbar
       actions={
-        canManage && supported ? (
+        canManage ? (
           <NewVolumeButton relayId={relayId}>
             <Button aria-label="New volume" onPointerEnter={warmVolumeDialogs}>
               <Plus />
@@ -332,29 +350,21 @@ const VolumesToolbar = React.memo(function VolumesToolbar({
   )
 })
 
-function selectSupported(data: { supported: boolean }): boolean {
-  return data.supported
-}
-
 const noApps: ReadonlyArray<string> = []
 
-// The Apps that own or use any volume, to filter the table by.
+// The Apps that use any volume, to filter the table by.
 function selectVolumeApps(data: {
   volumes: ReadonlyArray<RelayVolume>
 }): ReadonlyArray<string> {
   const apps = new Set<string>()
   for (const volume of data.volumes) {
-    if (volume.owner) apps.add(volume.owner.appId)
     for (const user of volume.users) apps.add(user.appId)
   }
   return apps.size ? [...apps].sort() : noApps
 }
 
 function volumeBelongsTo(volume: RelayVolume, appId: string): boolean {
-  return (
-    volume.owner?.appId === appId ||
-    volume.users.some((user) => user.appId === appId)
-  )
+  return volume.users.some((user) => user.appId === appId)
 }
 
 const VolumeAppFilter = React.memo(function VolumeAppFilter({
@@ -425,7 +435,7 @@ function appName(
   appNames: ReadonlyMap<string, string> | undefined,
   appId: string
 ): string {
-  return appNames?.get(appId) ?? `App ${appId.slice(0, 8)}`
+  return appNames?.get(appId) ?? `App ${appId}`
 }
 
 function VolumesTable({
@@ -433,7 +443,6 @@ function VolumesTable({
   canManage,
   relayId,
   relayName,
-  routeId,
   searchStore,
   onDialog,
 }: {
@@ -441,7 +450,6 @@ function VolumesTable({
   canManage: boolean
   relayId: string
   relayName: string
-  routeId: string
   searchStore: DataTableSearchStore
   onDialog: (dialog: VolumeDialog) => void
 }) {
@@ -528,7 +536,7 @@ function VolumesTable({
             canBrowse={canBrowse}
             canManage={canManage}
             protectionPending={protectionPending}
-            routeId={routeId}
+            relayId={relayId}
             volume={row.original}
             onDialog={onDialog}
           />
@@ -566,17 +574,15 @@ function VolumesTable({
     protectionPending,
     relayId,
     relayName,
-    routeId,
   ])
 
-  const supported = volumes.data?.supported !== false
   const emptyState = React.useCallback(
     ({ searchActive: searching }: { searchActive: boolean }) => {
       const searchActive = searching || appFilter !== null
       return (
         <DataTableEmptyState
           action={
-            searchActive || !canManage || !supported ? undefined : (
+            searchActive || !canManage ? undefined : (
               <NewVolumeButton align="center" relayId={relayId}>
                 <Button size="sm" onPointerEnter={warmVolumeDialogs}>
                   <Plus /> New volume
@@ -589,9 +595,7 @@ function VolumesTable({
               ? searching
                 ? "Try a different name."
                 : "This App neither owns nor uses any volume."
-              : supported
-                ? "Volumes keep data across deployments, and Apps on this Relay can share them."
-                : "Update this Relay to manage its volumes from Hearth."
+              : "Volumes keep data across deployments, and Apps on this Relay can share them."
           }
           icon={
             <HardDrive className="size-6 text-muted-foreground/45 light:text-muted-foreground/72" />
@@ -601,14 +605,12 @@ function VolumesTable({
               ? searching
                 ? "No volumes match your search"
                 : "No volumes for this App"
-              : supported
-                ? "No volumes yet"
-                : "Volumes need a newer Relay"
+              : "No volumes yet"
           }
         />
       )
     },
-    [appFilter, canManage, relayId, supported]
+    [appFilter, canManage, relayId]
   )
 
   return (
@@ -684,7 +686,7 @@ const VolumeActions = React.memo(function VolumeActions({
   canBrowse,
   canManage,
   protectionPending,
-  routeId,
+  relayId,
   volume,
   onDialog,
 }: {
@@ -692,7 +694,7 @@ const VolumeActions = React.memo(function VolumeActions({
   canBrowse: boolean
   canManage: boolean
   protectionPending: string | null
-  routeId: string
+  relayId: string
   volume: RelayVolume
   onDialog: (dialog: VolumeDialog) => void
 }) {
@@ -700,20 +702,16 @@ const VolumeActions = React.memo(function VolumeActions({
   const kiln = volume.kind === "kiln"
   const deleteBlocked = own
     ? "The Relay keeps its data here"
-    : !kiln
-      ? "Its App's Compose file declares it; deleting the App deletes it"
-      : protectionPending !== null
-        ? `The Relay doesn't know yet which Apps use it${protectionPending ? `: ${protectionPending}` : ""}`
-        : volume.users.some((user) => user.configured)
-          ? "An App's configuration mounts it; remove it there first"
-          : volume.mounts.length > 0
-            ? "Remove what mounts it first"
-            : null
+    : protectionPending !== null
+      ? `The Relay doesn't know yet which Apps use it${protectionPending ? `: ${protectionPending}` : ""}`
+      : volume.users.some((user) => user.configured)
+        ? "An App's configuration or Compose file names it; remove it there first"
+        : volume.mounts.length > 0
+          ? "Remove what mounts it first"
+          : null
   return (
     <DataTableActionGroup>
-      {volume.owner ? (
-        <VolumeComposeAction appId={volume.owner.appId} name={volume.name} />
-      ) : canManage && kiln ? (
+      {canManage && kiln ? (
         <VolumeAction
           label={`Rename ${volume.name}`}
           tooltip="Rename"
@@ -732,7 +730,7 @@ const VolumeActions = React.memo(function VolumeActions({
             ? {
                 params: {
                   _splat: `${volume.mountpoint.replace(/^\/+/u, "")}/`,
-                  relayId: routeId,
+                  relayId,
                 },
                 to: "/relay/$relayId/files/$",
               }
@@ -751,6 +749,19 @@ const VolumeActions = React.memo(function VolumeActions({
       ) : (
         <VolumeActionGap />
       )}
+      {/* Copying one is backing it up and restoring it into a new one. */}
+      {canBackUp && canManage ? (
+        <VolumeAction
+          label={`Move or duplicate ${volume.name}`}
+          tooltip="Move or duplicate"
+          onClick={() => onDialog({ kind: "copy", volume })}
+          onWarm={warmMigrationDialog}
+        >
+          <ArrowRightLeft />
+        </VolumeAction>
+      ) : (
+        <VolumeActionGap />
+      )}
       {canManage ? (
         <VolumeDeleteAction
           blocked={deleteBlocked}
@@ -765,28 +776,6 @@ const VolumeActions = React.memo(function VolumeActions({
     </DataTableActionGroup>
   )
 })
-
-// A Compose file's volume changes there, on its App.
-function VolumeComposeAction({ appId, name }: { appId: string; name: string }) {
-  const selectName = React.useCallback(
-    (apps: ReadonlyArray<{ id: string; name: string }>) =>
-      apps.find((app) => app.id === appId)?.name,
-    [appId]
-  )
-  const { data: owner } = useQuery({
-    ...appDirectoryQueryOptions(),
-    select: selectName,
-  })
-  return (
-    <VolumeActionLink
-      label={`Open the App that defines ${name}`}
-      link={{ params: { appId }, to: "/app/$appId/info" }}
-      tooltip={`Defined in ${owner ?? "its App"}'s Compose file`}
-    >
-      <FileCode2 />
-    </VolumeActionLink>
-  )
-}
 
 const VolumeIdentifiers = React.memo(function VolumeIdentifiers({
   relayId,

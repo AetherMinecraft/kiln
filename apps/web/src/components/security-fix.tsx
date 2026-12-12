@@ -20,8 +20,9 @@ import {
   securityImageVersionsQueryOptions,
   securityQueryKeys,
 } from "@/lib/security-queries"
-import { deployAppImageUpdate } from "@/server/app-image-updates"
-import { deployApp, updateAppConfig } from "@/server/apps"
+import { deployInstanceUpdate } from "@/server/instance-updates"
+import { deployInstanceAgain } from "@/lib/instance-actions"
+import { updateAppConfig } from "@/server/apps"
 import { updateRelayHostPackages } from "@/server/relay-host"
 import { scanSecurityNow } from "@/server/security"
 
@@ -329,8 +330,8 @@ function DeployUpdate({
   const { use } = props
   const { isPending, mutate } = useMutation({
     mutationFn: () =>
-      deployAppImageUpdate({
-        data: { appId: use.resourceId, relayId: use.relayId },
+      deployInstanceUpdate({
+        data: { instanceId: use.resourceId, kind: "app", relayId: use.relayId },
       }),
     onError: failedToast,
     onSuccess: () => deployingToast(use.name),
@@ -391,7 +392,11 @@ function ChangeVersion({
     mutationFn: async (image: string) => {
       const target = { appId: use.resourceId, relayId: use.relayId }
       await updateAppConfig({ data: { ...target, config: { image } } })
-      await deployApp({ data: target })
+      await deployInstanceAgain({
+        id: target.appId,
+        kind: "app",
+        relayId: target.relayId,
+      })
       return image
     },
     onError: failedToast,

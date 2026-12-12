@@ -1,6 +1,14 @@
+import { instanceKind, type ResourceType } from "@workspace/contracts"
 import { Effect } from "effect"
 
-import { setInstanceDomainOptOutEffect } from "@/effect/domains"
+import { deleteInstanceDeploymentsEffect } from "@/effect/app-deployments"
+import {
+  instanceGroupOfEffect,
+  publishGroupChange,
+  removeInstanceGroupMemberEffect,
+} from "@/effect/instance-groups"
+import { deleteInstanceUpdatesEffect } from "@/effect/instance-updates"
+import { setInstanceDomainOptOutEffect } from "@/effect/addresses"
 import { deleteResourceGitHubSyncsEffect } from "@/effect/github-sync"
 import { removeIconsEffect } from "@/effect/icons"
 import { removeResourceFavoritesEffect } from "@/effect/instance-favorites"
@@ -15,12 +23,11 @@ import { reportAppError } from "@/effect/runtime"
 import { deleteResourceAccessEffect } from "@/lib/access-control"
 import { removeDeletedInstanceEffect } from "@/lib/instance-registry"
 import { invalidateRelayCache, relayCachePolicy } from "@/lib/relay-client"
-import { deleteInstanceDomainEffect } from "@/server/domains.server"
 
 /** A game server, App, or database the Relay no longer has. */
 export interface DeletedResource {
   id: string
-  kind: "app" | "database" | "instance"
+  kind: ResourceType
   relayId: string
 }
 
@@ -39,22 +46,18 @@ export const cleanUpDeletedResourceEffect = Effect.fn(
   "resources.delete.cleanUp"
 )(function* (resource: DeletedResource, subject: string) {
   const { id, kind, relayId } = resource
-  if (kind === "instance") {
-    // Only once the server is gone: its names stay held while it might
-    // survive. Deletes Cloudflare refuses are left to the DNS worker.
-    yield* deleteInstanceDomainEffect(relayId, id)
-  }
-  if (kind !== "database") {
-    yield* promiseEffect(async () => {
-      const { deleteResourceWebHostnamesBestEffort } =
-        await import("@/server/web-hostname-access.server")
-      await deleteResourceWebHostnamesBestEffort({
-        relayId,
-        resourceId: id,
-        resourceType: kind,
-      })
+  // Only once it is gone: its names stay held while it might survive, a
+  // public database's included. Deletes Cloudflare refuses are left to the
+  // DNS worker.
+  yield* promiseEffect(async () => {
+    const { deleteResourceAddressesBestEffort } =
+      await import("@/server/web-hostname-access.server")
+    await deleteResourceAddressesBestEffort({
+      relayId,
+      resourceId: id,
+      resourceType: kind,
     })
-  }
+  })
   if (kind === "instance") {
     yield* cleanupStep(
       "relay.snapshot.invalidate",
@@ -82,10 +85,18 @@ export const cleanUpDeletedResourceEffect = Effect.fn(
   }
   yield* removeResourceFavoritesEffect({
     id,
-    kind: kind === "instance" ? "server" : kind,
+    kind: instanceKind(kind),
     relayId,
   })
-  yield* removeIconsEffect({ kind: kind === "instance" ? "server" : kind, relayId, id })
+  yield* removeIconsEffect({ kind: instanceKind(kind), relayId, id })
+  yield* deleteInstanceDeploymentsEffect(instanceKind(kind), id)
+  // What it decided about its updates, and what Kiln found.
+  yield* deleteInstanceUpdatesEffect(id)
+  // Its place in a group, and the group when it was the last in it. The
+  // rest of the group, on any Relay, hears it left.
+  const group = yield* instanceGroupOfEffect(id)
+  yield* removeInstanceGroupMemberEffect(id)
+  if (group) publishGroupChange(group)
   // The Relay has removed it, so its directory record goes too. Live
   // snapshots never remove records on their own.
   yield* kind === "instance"

@@ -1,3 +1,4 @@
+import type { ResourceKind } from "@workspace/contracts"
 import * as React from "react"
 import { ArrowLeft, Globe2, ShieldCheck, Triangle, Users } from "lucide-react"
 
@@ -8,7 +9,7 @@ import {
 } from "@workspace/ui/components/tooltip"
 import { cn } from "@workspace/ui/lib/utils"
 
-import { CloudflareLogo, TailscaleLogo } from "@/components/brand-logos"
+import { CloudflareLogo } from "@/components/brand-logos"
 import { HearthMark } from "@/components/hearth-mark"
 import type { IdentityStatusPresentation } from "@/components/identity-name"
 import { nodeStyle } from "@/components/infra-map-canvas"
@@ -29,7 +30,7 @@ import {
 // and flags arrive as props. Hearth feeds them live (overview-map-live.tsx);
 // the marketing site's demo feeds them a made-up fleet.
 
-export type OverviewKind = "server" | "app" | "database"
+export type OverviewKind = ResourceKind
 
 export interface OverviewRelay {
   id: string
@@ -54,15 +55,11 @@ export interface OverviewInstance {
   relayId: string
   name: string
   meta: string
-  routeId: string
-  /** A game server on a tailnet. */
-  tailscale?: boolean
 }
 
 /** What a Relay or instance leans on outside Kiln, shown as logos. */
 export interface OverviewServices {
   cloudflare: boolean
-  tailscale: boolean
 }
 
 /** A Relay's machine, in percent of each. */
@@ -407,25 +404,18 @@ function Title({
   )
 }
 
-/** Cloudflare and Tailscale logos, when something uses them. */
+/** Cloudflare's logo, when something uses it. */
 function ServiceMarks({
   services,
 }: {
   services: OverviewServices | undefined
 }) {
-  if (!services?.cloudflare && !services?.tailscale) return null
+  if (!services?.cloudflare) return null
   return (
     <span className="flex items-center gap-2">
-      {services.cloudflare ? (
-        <Mark label="Cloudflare">
-          <CloudflareLogo className="size-3.5" />
-        </Mark>
-      ) : null}
-      {services.tailscale ? (
-        <Mark label="Tailscale">
-          <TailscaleLogo className="size-3 text-foreground/85" />
-        </Mark>
-      ) : null}
+      <Mark label="Cloudflare">
+        <CloudflareLogo className="size-3.5" />
+      </Mark>
     </span>
   )
 }

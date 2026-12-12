@@ -11,7 +11,6 @@ import { createWebSocketStream, WebSocket } from "ws"
 import {
   relayAuthChallengeTranscript,
   relayControlDialPath,
-  relayControlDialV1Feature,
   relayControlProtocol,
   relayDialCloseCodes,
   relayTunnelPath,
@@ -23,6 +22,7 @@ import type { RelayAuthChallenge, RelayDialBinding } from "@workspace/contracts"
 vi.mock("@/lib/relay-registry", () => ({
   listPersistedRelays: vi.fn(async () => []),
   loadPersistedRelay: vi.fn(),
+  loadPersistedRelayByFingerprint: vi.fn(async () => null),
   loadRelayCredentials: vi.fn(),
 }))
 vi.mock("@/lib/sftp-authorization", () => ({
@@ -84,6 +84,7 @@ beforeEach(async () => {
   vi.mocked(loadRelayCredentials).mockResolvedValue({
     caCertificatePem: null,
     clientId,
+    relayFingerprint: null,
     clientPrivateKeyPem: clientKeys.privateKey
       .export({ format: "pem", type: "pkcs8" })
       .toString(),
@@ -320,7 +321,6 @@ function ready() {
   return {
     actions: [],
     clientId,
-    features: [relayControlDialV1Feature],
     protocol: relayControlProtocol,
     relayBuild: "test",
     role: "full_access",

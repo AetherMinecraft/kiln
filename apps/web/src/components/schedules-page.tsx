@@ -12,7 +12,6 @@ import {
   ArrowDown,
   ArrowUp,
   Check,
-  ChevronDown,
   CirclePause,
   CirclePlay,
   CircleCheck,
@@ -47,14 +46,18 @@ import type {
   ScheduleAction,
   ScheduleTarget,
 } from "@workspace/contracts/schedules"
-import type { InstanceInventory } from "@workspace/contracts"
+import {
+  instanceKind,
+  scopeType,
+  type InstanceInventory,
+} from "@workspace/contracts"
 import {
   normalizeScheduleCron,
   scheduleActionAppliesToTarget,
   scheduleActionNeedsNamedTarget,
   scheduleActionsForSave,
   scheduleActionSupportsTarget,
-  scheduleCronAliases,
+  scheduleTargetKey,
   validateScheduleCron,
 } from "@workspace/contracts/schedules"
 import { Badge } from "@workspace/ui/components/badge"
@@ -118,25 +121,27 @@ import {
 } from "@/components/kiln/kiln-presentation"
 import {
   ServerKindIcon,
+  VolumeKindIcon,
   instanceKindIcons,
 } from "@/components/instance-kind-icon"
 import { statusColumnWidth } from "@/components/instance-name-presentation"
 import { RelativeTime } from "@/components/relative-time"
 import { StatusIndicator } from "@/components/status-indicator"
-import {
-  BackupConfigurationDialog,
-  type BackupConfigurationTarget,
-} from "@/components/backup-configuration-dialog"
 import { BackupIcon } from "@/components/backup-icon"
 import {
   DrawerPopover,
   DrawerPopoverContent,
   DrawerPopoverTrigger,
 } from "@/components/drawer-popover"
+import { InstancePickerContent } from "@/components/instance-picker"
+import { TargetPicker, targetPickerItem } from "@/components/target-picker"
+import { ScheduleBackupStep } from "@/components/schedule-backup-step"
 import {
-  InstancePickerContent,
-  type InstancePickerItem,
-} from "@/components/instance-picker"
+  schedulePickerTarget,
+  scheduleTargetNames,
+  withVolumeOptions,
+  type ScheduleOption,
+} from "@/components/schedule-targets"
 import {
   useScheduleScope,
   type ScheduleScope,
@@ -151,9 +156,28 @@ import {
   type DataTableSearchStore,
 } from "@/lib/data-table-search"
 import type { DataTableSource } from "@/lib/data-table-source"
-import type { InstancePickerKind } from "@/lib/instance-picker-filters"
+import type {
+  AnyInstancePickerItem,
+  InstancePickerKind,
+} from "@/lib/instance-picker-filters"
 import { notALoginField } from "@/lib/not-a-login-field"
-import { scheduleBackupDestination } from "@/lib/schedule-backup-configuration"
+import {
+  appVolumes as readAppVolumes,
+  type AppVolumes,
+} from "@/lib/schedule-backup-step"
+import { targetPickerGroups } from "@/lib/target-picker-groups"
+import {
+  schedulePresetCron,
+  schedulePresetFromCron,
+  schedulePresetLabel,
+  schedulePresetShortLabel,
+  scheduleMonthDays,
+  scheduleWeekdayLabel,
+  timeZoneObservesDaylightSaving,
+  timeZoneShortName,
+  useBrowserTimeZone,
+  type SchedulePresetKind,
+} from "@/lib/schedule-timing"
 import {
   removeScheduleFromCache,
   schedulesCollectionOptions,
@@ -166,23 +190,24 @@ import {
   queryKeys,
   relaySnapshotQueryOptions,
   scheduleOptionsQueryOptions,
+  scheduleVolumeOptionsQueryOptions,
   schedulesQueryOptions,
+  instanceGroupsQueryOptions,
 } from "@/lib/query-options"
 import { instanceInventoryQueryOptions } from "@/lib/instance-inventory"
 import { getBackupStorage } from "@/server/backup-storage"
 import type { GitHubSyncRunView } from "@/server/github-sync.server"
+import type { getInstanceGroups } from "@/server/instance-groups"
 import { getRelaySnapshot } from "@/server/relay"
 import {
   createSchedule,
   deleteSchedule,
-  getScheduleOptions,
   getSchedules,
   runScheduleNow,
   updateSchedule,
 } from "@/server/schedules"
 
 type Schedule = Awaited<ReturnType<typeof getSchedules>>[number]
-type ScheduleOption = Awaited<ReturnType<typeof getScheduleOptions>>[number]
 type RelaySnapshot = Awaited<ReturnType<typeof getRelaySnapshot>>
 type BackupStorage = Awaited<ReturnType<typeof getBackupStorage>>[number]
 type EditorMode = { kind: "create" } | { kind: "edit"; schedule: Schedule }
@@ -195,7 +220,7 @@ const relativeFormatter = new Intl.RelativeTimeFormat("en-US", {
   style: "short",
 })
 const timestampFormatters = new Map<string, Intl.DateTimeFormat>()
-const fullTimestampFormatters = new Map<string, Intl.DateTimeFormat>()
+let fullTimestampFormatter: Intl.DateTimeFormat | undefined
 const relativeClockListeners = new Set<() => void>()
 let relativeClockSnapshot = Date.now()
 let relativeClockTimer: ReturnType<typeof setInterval> | null = null
@@ -242,7 +267,7 @@ export const SchedulesPage = React.memo(function SchedulesPage() {
   )
   const canCreate = options.some((option) => option.canCreate)
   const optionMap = React.useMemo(
-    () => new Map(options.map((option) => [targetKey(option), option])),
+    () => new Map(options.map((option) => [scheduleTargetKey(option), option])),
     [options]
   )
   const scopedSchedules = React.useMemo(
@@ -626,11 +651,14 @@ function scheduleTableItem(
   scope: ScheduleScope | null
 ): ScheduleTableItem {
   const targets = schedule.targets.map((target) =>
-    scheduleHistoryTarget(target, optionMap.get(targetKey(target))?.relayName)
+    scheduleHistoryTarget(
+      target,
+      optionMap.get(scheduleTargetKey(target))?.relayName
+    )
   )
   return {
     canDelete: schedule.targets.every(
-      (target) => optionMap.get(targetKey(target))?.canDelete
+      (target) => optionMap.get(scheduleTargetKey(target))?.canDelete
     ),
     canDuplicate: canOperateSchedule(schedule, optionMap, "canCreate"),
     canEdit: canOperateSchedule(schedule, optionMap, "canUpdate"),
@@ -640,7 +668,7 @@ function scheduleTableItem(
     targetCounts: historyTargetCounts(targets),
     targets,
     targetsAvailable: schedule.targets.every(
-      (target) => optionMap.get(targetKey(target))?.available
+      (target) => optionMap.get(scheduleTargetKey(target))?.available
     ),
   }
 }
@@ -898,29 +926,36 @@ const ScheduleTiming = React.memo(function ScheduleTiming({
 }: {
   schedule: Schedule
 }) {
-  const alias = cronAliasLabel(schedule.cron)
+  const timeZone = useBrowserTimeZone()
+  const label = React.useMemo(() => {
+    const preset = schedulePresetFromCron(schedule.cron, timeZone, Date.now())
+    return preset
+      ? {
+          long: schedulePresetLabel(preset),
+          short: schedulePresetShortLabel(preset),
+        }
+      : null
+  }, [schedule.cron, timeZone])
   const nextRun = scheduleNextRun(schedule)
   return (
     <span className="flex min-w-0 flex-col items-start">
-      {alias ? (
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <span
-              tabIndex={0}
-              className="max-w-full cursor-default truncate rounded-sm text-xs font-medium text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
-            >
-              {alias}
-            </span>
-          </TooltipTrigger>
-          <TooltipContent side="bottom" className="font-mono">
-            {schedule.cron}
-          </TooltipContent>
-        </Tooltip>
-      ) : (
-        <span className="max-w-full truncate font-mono text-xs text-foreground">
-          {schedule.cron}
-        </span>
-      )}
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <span
+            tabIndex={0}
+            className={cn(
+              "max-w-full cursor-default truncate rounded-sm text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
+              label ? "font-medium" : "font-mono"
+            )}
+          >
+            {label?.short ?? schedule.cron}
+          </span>
+        </TooltipTrigger>
+        <TooltipContent side="bottom">
+          {label ? <p>{label.long}</p> : null}
+          <p className="font-mono">{schedule.cron} UTC</p>
+        </TooltipContent>
+      </Tooltip>
       {nextRun ? (
         <Tooltip>
           <TooltipTrigger asChild>
@@ -934,7 +969,7 @@ const ScheduleTiming = React.memo(function ScheduleTiming({
             </time>
           </TooltipTrigger>
           <TooltipContent side="bottom">
-            {fullTimestampLabel(nextRun, schedule.timezone)}
+            {fullTimestampLabel(nextRun)}
           </TooltipContent>
         </Tooltip>
       ) : (
@@ -1010,7 +1045,7 @@ const ScheduleLastRun = React.memo(function ScheduleLastRun({
         </button>
       </TooltipTrigger>
       <TooltipContent side="bottom">
-        {fullTimestampLabel(finishedAt, schedule.timezone)}
+        {fullTimestampLabel(finishedAt)}
       </TooltipContent>
     </Tooltip>
   )
@@ -1018,15 +1053,18 @@ const ScheduleLastRun = React.memo(function ScheduleLastRun({
 
 const latestRunResultClassName = {
   Failed: "text-destructive",
+  Interrupted: "text-destructive",
   Success: "text-emerald-700 dark:text-emerald-300",
 } as const satisfies Record<ReturnType<typeof latestRunResult>, string>
 
 const latestRunResultDotClassName = {
   Failed: "bg-destructive",
+  Interrupted: "bg-destructive",
   Success: "bg-emerald-500 dark:bg-emerald-400",
 } as const satisfies Record<ReturnType<typeof latestRunResult>, string>
 
 function latestRunResult(run: ScheduleRunWithRelay) {
+  if (run.status === "interrupted") return "Interrupted" as const
   const attempts = [
     ...run.sequenceAttempts,
     ...run.targetRuns.flatMap((targetRun) => targetRun.attempts),
@@ -1171,7 +1209,6 @@ export const ScheduleHistoryPage = React.memo(function ScheduleHistoryPage() {
 type ScheduleHistoryRun = Schedule["runs"][number] & {
   definitionActions: Schedule["actions"]
   scheduleName: string
-  timezone: string
 }
 
 function scheduleHistoryRuns(
@@ -1195,7 +1232,6 @@ function scheduleHistoryRuns(
         ...run,
         definitionActions: schedule.actions,
         scheduleName: schedule.name,
-        timezone: schedule.timezone,
       })
     }
   }
@@ -1205,7 +1241,7 @@ function scheduleHistoryRuns(
 /** A schedule or sync target, by the kind the instance picker uses. */
 interface HistoryTarget {
   id: string
-  kind: InstancePickerKind
+  kind: InstancePickerKind | "volume"
   name: string
   /** A schedule's Relay target: Kiln, backed up on that Relay. */
   platform?: boolean
@@ -1292,11 +1328,12 @@ function historyEntryBase(
 function historyTargetCounts(
   targets: ReadonlyArray<HistoryTarget>
 ): InstanceKindCountValues {
-  const counts = { apps: 0, databases: 0, instances: 0, relays: 0 }
+  const counts = { apps: 0, databases: 0, instances: 0, relays: 0, volumes: 0 }
   for (const target of targets) {
     if (target.kind === "server") counts.instances += 1
     else if (target.kind === "app") counts.apps += 1
     else if (target.kind === "database") counts.databases += 1
+    else if (target.kind === "volume") counts.volumes += 1
     else counts.relays += 1
   }
   return counts
@@ -1308,7 +1345,7 @@ function scheduleHistoryTarget(
 ): HistoryTarget {
   return {
     id: target.kind === "relay" ? target.relayId : target.id,
-    kind: target.kind === "instance" ? "server" : target.kind,
+    kind: target.kind === "volume" ? target.kind : instanceKind(target.kind),
     name: target.kind === "relay" ? "Kiln" : target.name,
     platform: target.kind === "relay",
     relayId: target.relayId,
@@ -1580,12 +1617,13 @@ const HistoryRowOpen = React.memo(function HistoryRowOpen({
   entry: AutomationHistoryEntry
   onOpen: (entry: AutomationHistoryEntry) => void
 }) {
+  const timeZone = useBrowserTimeZone()
   return (
     <button
       type="button"
       aria-label={
         entry.kind === "schedule"
-          ? `View ${entry.name} run from ${timestampLabel(new Date(entry.startedAt), entry.run.timezone)} details`
+          ? `View ${entry.name} run from ${timestampLabel(new Date(entry.startedAt), timeZone)} details`
           : `View the sync from ${entry.name}`
       }
       className="absolute inset-0 outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-inset"
@@ -1649,7 +1687,7 @@ const HistoryRelay = React.memo(function HistoryRelay({
     >
       <InstanceCard
         instance={{ id: relayId, kind: "relay", relayId }}
-        meta={relayId.slice(0, 8)}
+        meta={relayId}
         metaClassName="font-mono"
         name={relayName}
         nameClassName="transition-colors group-hover/relay-link:text-primary-ink"
@@ -1777,7 +1815,7 @@ const HistoryTargetPicker = React.memo(function HistoryTargetPicker({
     [relayName, servers, targets]
   )
   const select = React.useCallback(
-    (item: InstancePickerItem) => {
+    (item: AnyInstancePickerItem) => {
       onNavigate()
       void navigate({ href: historyTargetHref(item.identity) })
     },
@@ -1800,7 +1838,17 @@ function historyTargetPickerItem(
   target: HistoryTarget,
   servers: ReadonlyMap<string, HistoryTargetServer> | undefined,
   runRelayName: string
-): InstancePickerItem {
+): AnyInstancePickerItem {
+  if (target.kind === "volume") {
+    return targetPickerItem({
+      id: target.id,
+      key: `${target.kind}:${target.relayId}:${target.id}`,
+      kind: "volume",
+      name: target.name,
+      relayId: target.relayId,
+      relayName: target.relayName ?? runRelayName,
+    })
+  }
   const server =
     target.kind === "server"
       ? servers?.get(`${target.relayId}:${target.id}`)
@@ -1846,16 +1894,23 @@ function historyTargetPickerItem(
   }
 }
 
-// Each workspace route takes a full ID and redirects to its short form. A
-// game server's Relay-qualified ID names it even where short IDs collide.
-function historyTargetHref(identity: InstancePickerItem["identity"]) {
+// Each workspace route takes the instance's ID. A volume has no page of its
+// own: its Relay's Volumes lists it.
+function historyTargetHref(identity: AnyInstancePickerItem["identity"]) {
+  if (identity.kind === "volume") {
+    return `/relay/${encodeURIComponent(identity.relayId)}/volumes`
+  }
+  if (identity.kind === "group") return "/automations/history"
   if (identity.kind === "server") {
-    return `/server/${encodeURIComponent(`${identity.relayId}-${identity.id}`)}`
+    return `/server/${encodeURIComponent(identity.id)}`
   }
   if (identity.kind === "database") {
     return `/db/${encodeURIComponent(identity.id)}`
   }
   if (identity.kind === "app") return `/app/${encodeURIComponent(identity.id)}`
+  if (identity.kind === "tunnel") {
+    return `/tunnel/${encodeURIComponent(identity.id)}`
+  }
   if (identity.platform) return "/kiln/info"
   return `/relay/${encodeURIComponent(identity.relayId)}`
 }
@@ -1932,7 +1987,7 @@ const ScheduleRunDialog = React.memo(function ScheduleRunDialog({
                 />
                 <RunMetadataItem
                   label="Started"
-                  value={timestampLabel(new Date(run.startedAt), run.timezone)}
+                  value={timestampLabel(new Date(run.startedAt))}
                   detail={<RelativeTimeText date={new Date(run.startedAt)} />}
                 />
                 <RunMetadataItem
@@ -1962,20 +2017,14 @@ const ScheduleRunDialog = React.memo(function ScheduleRunDialog({
                   />
                   <RunMetadataRow
                     label="Scheduled for"
-                    value={fullTimestampLabel(
-                      new Date(run.scheduledAt),
-                      run.timezone
-                    )}
+                    value={fullTimestampLabel(new Date(run.scheduledAt))}
                   />
                   <RunMetadataRow
                     label="Completed"
                     value={
                       run.status === "running"
                         ? "Not completed"
-                        : fullTimestampLabel(
-                            new Date(run.finishedAt),
-                            run.timezone
-                          )
+                        : fullTimestampLabel(new Date(run.finishedAt))
                     }
                   />
                   <RunMetadataRow
@@ -2005,7 +2054,6 @@ const ScheduleRunDialog = React.memo(function ScheduleRunDialog({
                     <ActionAttemptAudit
                       actionsById={actionsById}
                       attempts={run.sequenceAttempts}
-                      timezone={run.timezone}
                     />
                   </div>
                 </section>
@@ -2039,7 +2087,6 @@ const ScheduleRunDialog = React.memo(function ScheduleRunDialog({
                         key={targetRun.id}
                         actionsById={actionsById}
                         run={targetRun}
-                        timezone={run.timezone}
                       />
                     ))}
                   </div>
@@ -2105,11 +2152,9 @@ function RunMetadataRow({
 function TargetRunAudit({
   actionsById,
   run,
-  timezone,
 }: {
   actionsById: ReadonlyMap<string, ScheduleAction>
   run: ScheduleHistoryRun["targetRuns"][number]
-  timezone: string
 }) {
   return (
     <article className="overflow-hidden rounded-lg border bg-background/35">
@@ -2121,7 +2166,12 @@ function TargetRunAudit({
         <div className="min-w-0 flex-1">
           <p className="truncate text-xs font-semibold">{run.target.name}</p>
           <p className="type-meta truncate font-mono text-muted-foreground">
-            {run.target.kind === "app" ? "App" : run.target.kind} · {run.target.id}
+            {run.target.kind === "app"
+              ? "App"
+              : run.target.kind === "relay"
+                ? "Kiln"
+                : run.target.kind}{" "}
+            · {run.target.id}
           </p>
         </div>
         <span className="type-meta text-muted-foreground">
@@ -2139,11 +2189,7 @@ function TargetRunAudit({
           No actions were attempted.
         </p>
       ) : (
-        <ActionAttemptAudit
-          actionsById={actionsById}
-          attempts={run.attempts}
-          timezone={timezone}
-        />
+        <ActionAttemptAudit actionsById={actionsById} attempts={run.attempts} />
       )}
     </article>
   )
@@ -2152,11 +2198,9 @@ function TargetRunAudit({
 function ActionAttemptAudit({
   actionsById,
   attempts,
-  timezone,
 }: {
   actionsById: ReadonlyMap<string, ScheduleAction>
   attempts: ReadonlyArray<ScheduleHistoryRun["sequenceAttempts"][number]>
-  timezone: string
 }) {
   return (
     <ol className="divide-y divide-border/70">
@@ -2182,7 +2226,7 @@ function ActionAttemptAudit({
                 {actionAuditSummary(action, attempt.actionId)}
               </p>
               <p className="type-meta mt-1 text-muted-foreground">
-                {timestampLabel(new Date(attempt.startedAt), timezone)} ·{" "}
+                {timestampLabel(new Date(attempt.startedAt))} ·{" "}
                 {durationLabel(attempt.finishedAt - attempt.startedAt)}
               </p>
               {attempt.error ? (
@@ -2269,38 +2313,60 @@ function ScheduleEditorDialog({
   const queryClient = useQueryClient()
   const existing = mode.kind === "edit" ? mode.schedule : null
   const permissionKey = mode.kind === "create" ? "canCreate" : "canUpdate"
+  // Volumes are their Relays' to list, asked for only while editing.
+  const { data: volumeOptions } = useQuery({
+    ...scheduleVolumeOptionsQueryOptions(),
+    notifyOnChangeProps: ["data"],
+  })
   const editorOptions = React.useMemo(() => {
-    const referenced = new Set(existing?.targets.map(targetKey) ?? [])
-    return options.filter(
-      (option) => option.available || referenced.has(targetKey(option))
+    const referenced = new Set(existing?.targets.map(scheduleTargetKey) ?? [])
+    return withVolumeOptions(options, volumeOptions).filter(
+      (option) => option.available || referenced.has(scheduleTargetKey(option))
     )
-  }, [existing, options])
+  }, [existing, options, volumeOptions])
+  const appVolumes = React.useMemo(
+    () => readAppVolumes(volumeOptions),
+    [volumeOptions]
+  )
+  const timeZone = useBrowserTimeZone()
   const [name, setName] = React.useState(existing?.name ?? "")
+  // A new schedule runs daily at the viewer's midnight.
   const [cron, setCron] = React.useState(() =>
-    normalizeScheduleCron(existing?.cron ?? "daily")
+    existing
+      ? normalizeScheduleCron(existing.cron)
+      : (schedulePresetCron(
+          { kind: "daily", minutes: 0 },
+          timeZone,
+          Date.now()
+        ) ?? "0 0 * * *")
   )
   const [enabled, setEnabled] = React.useState(existing?.enabled ?? true)
   const [continueOnFailure, setContinueOnFailure] = React.useState(
     existing?.continueOnFailure ?? false
   )
   const [selectedTargets, setSelectedTargets] = React.useState(() => {
-    if (existing) return new Set(existing.targets.map(targetKey))
+    if (existing) return new Set(existing.targets.map(scheduleTargetKey))
     const selectable = editorOptions.filter((option) => option[permissionKey])
     const onlyTarget = selectable.length === 1 ? selectable[0] : undefined
-    return new Set(onlyTarget ? [targetKey(onlyTarget)] : [])
+    return new Set(onlyTarget ? [scheduleTargetKey(onlyTarget)] : [])
   })
   const [actions, setActions] = React.useState<Array<ScheduleActionDraft>>(
     existing?.actions ?? []
   )
-  const cronSummary = React.useMemo(() => cronDescription(cron), [cron])
+  const cronSummary = React.useMemo(
+    () => cronDescription(cron, timeZone),
+    [cron, timeZone]
+  )
   const selectedOptions = React.useMemo(
     () =>
-      editorOptions.filter((option) => selectedTargets.has(targetKey(option))),
+      editorOptions.filter((option) =>
+        selectedTargets.has(scheduleTargetKey(option))
+      ),
     [editorOptions, selectedTargets]
   )
   const completeActions = React.useMemo(() => {
     const selectedTargetKeys = new Set(
-      selectedOptions.map((option) => targetKey(option))
+      selectedOptions.map((option) => scheduleTargetKey(option))
     )
     const complete: Array<ScheduleAction> = []
     for (const action of actions) {
@@ -2350,21 +2416,13 @@ function ScheduleEditorDialog({
         cron,
         enabled,
         name,
-        targets: selectedOptions.map(
-          ({
-            canCreate: _,
-            canDelete: __,
-            canExecute: ___,
-            canUpdate: ____,
-            available: _____,
-            permittedActions: ______,
-            relayName: _______,
-            ...target
-          }) => target
-        ),
-        // Kept for persisted schedule compatibility. Relays evaluate cron in
-        // their own local timezone.
-        timezone: existing?.timezone ?? "UTC",
+        // Only what names it: Hearth takes no other keys of a target.
+        targets: selectedOptions.map(({ id, kind, name, relayId }) => ({
+          id,
+          kind,
+          name,
+          relayId,
+        })),
       }
       return existing
         ? updateSchedule({
@@ -2374,6 +2432,13 @@ function ScheduleEditorDialog({
     },
     onSuccess: (schedule) => {
       upsertScheduleCache(queryClient, schedule)
+      // A volume is among the schedule options only once a schedule names
+      // it, and the options say what may be run or edited.
+      if (schedule?.targets.some((target) => target.kind === "volume")) {
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.schedules.options,
+        })
+      }
       showToast({
         message: existing ? "Schedule updated" : "Schedule created",
         type: "success",
@@ -2452,6 +2517,7 @@ function ScheduleEditorDialog({
           <ScheduleEditorFields
             actionSelectionValid={actionSelectionValid}
             actions={actions}
+            appVolumes={appVolumes}
             continueOnFailure={continueOnFailure}
             cron={cron}
             cronSummary={cronSummary}
@@ -2522,6 +2588,7 @@ function ScheduleEditorDialog({
 const ScheduleEditorFields = React.memo(function ScheduleEditorFields({
   actionSelectionValid,
   actions,
+  appVolumes,
   continueOnFailure,
   cron,
   cronSummary,
@@ -2544,6 +2611,7 @@ const ScheduleEditorFields = React.memo(function ScheduleEditorFields({
 }: {
   actionSelectionValid: boolean
   actions: ReadonlyArray<ScheduleActionDraft>
+  appVolumes: AppVolumes
   continueOnFailure: boolean
   cron: string
   cronSummary: string | null
@@ -2582,10 +2650,8 @@ const ScheduleEditorFields = React.memo(function ScheduleEditorFields({
         title="Targets"
       >
         <ScheduleTargetSelector
-          hideHeader
           options={options}
           permissionKey={permissionKey}
-          selectedOptionsCount={selectedOptionsCount}
           selectedTargets={selectedTargets}
           onToggle={onTargetToggle}
         />
@@ -2629,6 +2695,7 @@ const ScheduleEditorFields = React.memo(function ScheduleEditorFields({
       >
         <ScheduleActionsEditor
           actions={actions}
+          appVolumes={appVolumes}
           hideHeader
           permissionKey={permissionKey}
           selectedOptions={selectedOptions}
@@ -2661,6 +2728,72 @@ function ScheduleActionValidationMessage({
   ) : null
 }
 
+type TimingDraft = {
+  day: number
+  kind: SchedulePresetKind | "custom"
+  minute: number
+  minutes: number
+  weekday: number
+}
+
+function timingDraft(cron: string, timeZone: string): TimingDraft {
+  const preset = schedulePresetFromCron(cron, timeZone, Date.now())
+  return {
+    day: preset?.kind === "monthly" ? preset.day : 1,
+    kind: preset?.kind ?? "custom",
+    minute: preset?.kind === "hourly" ? preset.minute : 0,
+    minutes: preset && preset.kind !== "hourly" ? preset.minutes : 0,
+    weekday: preset?.kind === "weekly" ? preset.weekday : 1,
+  }
+}
+
+/** The UTC cron a draft's preset saves, or null for a custom cron. */
+function timingDraftCron(draft: TimingDraft, timeZone: string) {
+  const now = Date.now()
+  switch (draft.kind) {
+    case "custom":
+      return null
+    case "hourly":
+      return schedulePresetCron(
+        { kind: "hourly", minute: draft.minute },
+        timeZone,
+        now
+      )
+    case "daily":
+      return schedulePresetCron(
+        { kind: "daily", minutes: draft.minutes },
+        timeZone,
+        now
+      )
+    case "weekly":
+      return schedulePresetCron(
+        { kind: "weekly", minutes: draft.minutes, weekday: draft.weekday },
+        timeZone,
+        now
+      )
+    case "monthly":
+      return schedulePresetCron(
+        { day: draft.day, kind: "monthly", minutes: draft.minutes },
+        timeZone,
+        now
+      )
+  }
+}
+
+const weekdays = [1, 2, 3, 4, 5, 6, 0] as const
+const monthDays = Array.from({ length: scheduleMonthDays }, (_, index) =>
+  String(index + 1)
+)
+
+function timeInputValue(minutes: number) {
+  return `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`
+}
+
+function timeInputMinutes(value: string) {
+  const match = /^(\d{2}):(\d{2})/u.exec(value)
+  return match ? Number(match[1]) * 60 + Number(match[2]) : null
+}
+
 const ScheduleDetailsFields = React.memo(function ScheduleDetailsFields({
   cron,
   cronSummary,
@@ -2674,7 +2807,28 @@ const ScheduleDetailsFields = React.memo(function ScheduleDetailsFields({
   onCronChange: React.Dispatch<React.SetStateAction<string>>
   onNameChange: React.Dispatch<React.SetStateAction<string>>
 }) {
-  const [timing, setTiming] = React.useState(() => cronPreset(cron))
+  const timeZone = useBrowserTimeZone()
+  const [timing, setTiming] = React.useState(() => timingDraft(cron, timeZone))
+  // A monthly day can land outside days 1–28 in UTC, which cron can't run.
+  const [outOfRange, setOutOfRange] = React.useState(false)
+  const changeTiming = (next: TimingDraft) => {
+    setTiming(next)
+    const nextCron = timingDraftCron(next, timeZone)
+    setOutOfRange(next.kind !== "custom" && nextCron === null)
+    if (next.kind !== "custom") onCronChange(nextCron ?? "")
+  }
+  const zoneName = React.useMemo(
+    () => timeZoneShortName(timeZone, Date.now()),
+    [timeZone]
+  )
+  const showsDaylightSaving = React.useMemo(
+    () => timeZoneObservesDaylightSaving(timeZone, Date.now()),
+    [timeZone]
+  )
+  const showsTime =
+    timing.kind === "daily" ||
+    timing.kind === "weekly" ||
+    timing.kind === "monthly"
   return (
     <div className="space-y-2.5">
       <div className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_12rem]">
@@ -2691,14 +2845,13 @@ const ScheduleDetailsFields = React.memo(function ScheduleDetailsFields({
         </Field>
         <Field label="Timing">
           <Select
-            value={timing}
-            onValueChange={(value) => {
-              setTiming(value)
-              if (value === "custom") return
-              onCronChange(
-                scheduleCronAliases[value as keyof typeof scheduleCronAliases]
-              )
-            }}
+            value={timing.kind}
+            onValueChange={(value) =>
+              changeTiming({
+                ...timing,
+                kind: value as TimingDraft["kind"],
+              })
+            }
           >
             <SelectTrigger className="w-full">
               <SelectValue />
@@ -2713,16 +2866,76 @@ const ScheduleDetailsFields = React.memo(function ScheduleDetailsFields({
           </Select>
         </Field>
       </div>
+      {showsTime ? (
+        <div className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_12rem]">
+          {timing.kind === "weekly" ? (
+            <Field label="Day">
+              <Select
+                value={String(timing.weekday)}
+                onValueChange={(value) =>
+                  changeTiming({ ...timing, weekday: Number(value) })
+                }
+              >
+                <SelectTrigger className="w-full">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {weekdays.map((weekday) => (
+                    <SelectItem key={weekday} value={String(weekday)}>
+                      {scheduleWeekdayLabel(weekday)}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </Field>
+          ) : timing.kind === "monthly" ? (
+            <Field label="Day of the month">
+              <Select
+                value={String(timing.day)}
+                onValueChange={(value) =>
+                  changeTiming({ ...timing, day: Number(value) })
+                }
+              >
+                <SelectTrigger className="w-full">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {monthDays.map((day) => (
+                    <SelectItem key={day} value={day}>
+                      {day}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </Field>
+          ) : (
+            <div className="hidden sm:block" />
+          )}
+          <Field label={`Time (${zoneName})`}>
+            <Input
+              aria-label={`Time, ${zoneName}`}
+              type="time"
+              required
+              value={timeInputValue(timing.minutes)}
+              onChange={(event) => {
+                const minutes = timeInputMinutes(event.target.value)
+                if (minutes !== null) changeTiming({ ...timing, minutes })
+              }}
+            />
+          </Field>
+        </div>
+      ) : null}
       <div className="grid gap-2 sm:grid-cols-[minmax(12rem,0.8fr)_minmax(0,1.2fr)] sm:items-end">
-        <Field label="Cron">
+        <Field label="Cron (UTC)">
           <Input
-            aria-label="Cron expression"
+            aria-label="Cron expression, in UTC"
             className="font-mono"
             value={cron}
             maxLength={120}
             placeholder="0 0 * * *"
             onChange={(event) => {
-              setTiming("custom")
+              setTiming({ ...timing, kind: "custom" })
+              setOutOfRange(false)
               onCronChange(event.target.value)
             }}
           />
@@ -2731,113 +2944,75 @@ const ScheduleDetailsFields = React.memo(function ScheduleDetailsFields({
           className={`flex min-h-8 items-center rounded-lg border px-3 py-1 text-xs leading-5 ${cronSummary !== null ? "bg-muted/25 text-foreground" : "border-destructive/35 bg-destructive/5 text-destructive light:bg-destructive/10"}`}
           role={cronSummary === null ? "alert" : undefined}
         >
-          {cronSummary ?? "Enter a valid five-part cron expression."}
+          {outOfRange
+            ? "In UTC that falls outside days 1–28. Pick another day or time."
+            : (cronSummary ?? "Enter a valid five-part cron expression.")}
         </div>
       </div>
+      {showsDaylightSaving && showsTime ? (
+        <p className="type-meta text-muted-foreground">
+          Schedules run on UTC, so this local time moves an hour when daylight
+          saving starts or ends.
+        </p>
+      ) : null}
     </div>
   )
 })
 
+// The same picker New Backup draws. A schedule names an App itself, backed
+// up as whatever volumes it uses when it runs, so a group's App is one of
+// its members here rather than standing for its volumes.
 const ScheduleTargetSelector = React.memo(function ScheduleTargetSelector({
-  hideHeader = false,
   options,
   permissionKey,
-  selectedOptionsCount,
   selectedTargets,
   onToggle,
 }: {
-  hideHeader?: boolean
   options: ReadonlyArray<ScheduleOption>
   permissionKey: "canCreate" | "canUpdate"
-  selectedOptionsCount: number
   selectedTargets: ReadonlySet<string>
   onToggle: (keys: ReadonlyArray<string>, checked: boolean) => void
 }) {
-  const [open, setOpen] = React.useState(false)
-  const pickerItems = React.useMemo(
-    () =>
-      options.map((option): InstancePickerItem => {
-        const key = targetKey(option)
-        return {
-          ...scheduleTargetPickerItem(option),
-          // Unavailable targets stay removable so stale schedules can be fixed.
-          disabled:
-            (!option[permissionKey] || !option.available) &&
-            !(selectedTargets.has(key) && !option.available),
-        }
-      }),
-    [options, permissionKey, selectedTargets]
+  const { data: instanceGroups } = useQuery({
+    ...instanceGroupsQueryOptions(),
+    notifyOnChangeProps: ["data"],
+  })
+  const targets = React.useMemo(
+    () => options.map((option) => schedulePickerTarget(option, permissionKey)),
+    [options, permissionKey]
   )
-  const selectedNames = React.useMemo(() => {
-    const names: Array<string> = []
-    for (const option of options) {
-      if (selectedTargets.has(targetKey(option)))
-        names.push(option.kind === "relay" ? "Kiln" : option.name)
-    }
-    return names
-  }, [options, selectedTargets])
-  const selectTarget = React.useCallback(
-    (item: InstancePickerItem) => {
-      onToggle([item.key], !selectedTargets.has(item.key))
-    },
-    [onToggle, selectedTargets]
+  // A group is a row that ticks its members: the schedule keeps them, each
+  // a target of its own, and never the group.
+  const groups = React.useMemo(
+    () =>
+      targetPickerGroups({
+        app: "target",
+        groups: instanceGroups ?? noInstanceGroups,
+        keyOf: (kind, relayId, id) => scheduleTargetKey({ id, kind, relayId }),
+        targets: targets.filter(
+          (target) => !target.disabled && !target.unavailable
+        ),
+      }),
+    [instanceGroups, targets]
   )
   return (
-    <div>
-      {hideHeader ? null : (
-        <div className="flex items-end justify-between gap-4">
-          <div>
-            <h3 className="text-sm font-semibold">Targets</h3>
-            <p className="mt-0.5 text-xs text-muted-foreground">
-              Select every game server, database, or Kiln this schedule applies
-              to.
-            </p>
-          </div>
-          <span className="type-code text-muted-foreground">
-            {selectedOptionsCount} selected
-          </span>
-        </div>
-      )}
-      <DrawerPopover open={open} onOpenChange={setOpen}>
-        <DrawerPopoverTrigger asChild>
-          <Button
-            type="button"
-            variant="outline"
-            role="combobox"
-            aria-expanded={open}
-            className={`${hideHeader ? "" : "mt-3"} h-auto min-h-10 w-full justify-between gap-3 px-3 py-2 font-normal`}
-          >
-            <span className="min-w-0 truncate text-left">
-              {selectedNames.length === 0
-                ? "Select game servers, Apps, databases, or Relays"
-                : selectedNames.slice(0, 3).join(", ")}
-              {selectedNames.length > 3 ? ` +${selectedNames.length - 3}` : ""}
-            </span>
-            <ChevronDown className="size-4 shrink-0 text-muted-foreground" />
-          </Button>
-        </DrawerPopoverTrigger>
-        <DrawerPopoverContent
-          title="Targets"
-          align="start"
-          className="z-[70] w-[min(34rem,calc(100vw-2rem))] overflow-hidden p-0"
-        >
-          <InstancePickerContent
-            multiple
-            ariaLabel="Targets"
-            emptyMessage="No accessible schedule targets found."
-            items={pickerItems}
-            selectedKeys={selectedTargets}
-            onSelect={selectTarget}
-            onSelectMany={onToggle}
-          />
-        </DrawerPopoverContent>
-      </DrawerPopover>
-    </div>
+    <TargetPicker
+      ariaLabel="Targets"
+      emptyMessage="No accessible schedule targets found."
+      groups={groups}
+      placeholder="Choose game servers, Apps, databases, volumes, or Kiln"
+      selectedKeys={selectedTargets}
+      targets={targets}
+      onToggle={onToggle}
+    />
   )
 })
 
+const noInstanceGroups: Awaited<ReturnType<typeof getInstanceGroups>> = []
+
 const ScheduleActionsEditor = React.memo(function ScheduleActionsEditor({
   actions,
+  appVolumes,
   hideHeader = false,
   permissionKey,
   selectedOptions,
@@ -2848,6 +3023,7 @@ const ScheduleActionsEditor = React.memo(function ScheduleActionsEditor({
   onReorder,
 }: {
   actions: ReadonlyArray<ScheduleActionDraft>
+  appVolumes: AppVolumes
   hideHeader?: boolean
   permissionKey: "canCreate" | "canUpdate"
   selectedOptions: ReadonlyArray<ScheduleOption>
@@ -2914,6 +3090,7 @@ const ScheduleActionsEditor = React.memo(function ScheduleActionsEditor({
               <ActionEditor
                 key={action.id}
                 action={action}
+                appVolumes={appVolumes}
                 dragging={draggedActionId === action.id}
                 index={index}
                 permissionKey={permissionKey}
@@ -2990,6 +3167,7 @@ function Field({
 
 const ActionEditor = React.memo(function ActionEditor({
   action,
+  appVolumes,
   dragging,
   index,
   permissionKey,
@@ -3004,6 +3182,7 @@ const ActionEditor = React.memo(function ActionEditor({
   onRemove,
 }: {
   action: ScheduleActionDraft
+  appVolumes: AppVolumes
   dragging: boolean
   index: number
   permissionKey: "canCreate" | "canUpdate"
@@ -3017,7 +3196,6 @@ const ActionEditor = React.memo(function ActionEditor({
   onMove: (actionId: string, direction: -1 | 1) => void
   onRemove: (actionId: string) => void
 }) {
-  const [backupConfigOpen, setBackupConfigOpen] = React.useState(false)
   const {
     actionTargetKeys,
     commandApps,
@@ -3050,9 +3228,11 @@ const ActionEditor = React.memo(function ActionEditor({
       action.targetKeys ??
         eligible
           .filter((target) => !scheduleActionNeedsNamedTarget(action, target))
-          .map((target) => targetKey(target))
+          .map((target) => scheduleTargetKey(target))
     )
-    const selected = eligible.filter((target) => keys.has(targetKey(target)))
+    const selected = eligible.filter((target) =>
+      keys.has(scheduleTargetKey(target))
+    )
     const restricted = selectedOptions.filter(
       (target) =>
         scheduleActionSupportsTarget(action, target) &&
@@ -3063,7 +3243,8 @@ const ActionEditor = React.memo(function ActionEditor({
     // it was saved before commands reached databases. They show as chosen so
     // they can be removed, and can't be chosen again.
     const namedRestricted = restricted.filter(
-      (target) => action.targetKeys?.includes(targetKey(target)) === true
+      (target) =>
+        action.targetKeys?.includes(scheduleTargetKey(target)) === true
     )
     return {
       actionTargetKeys: keys,
@@ -3080,15 +3261,9 @@ const ActionEditor = React.memo(function ActionEditor({
       ),
     }
   }, [action, permissionKey, selectedOptions])
-  const backsUpAppsOnly =
-    action.type === "backup" &&
-    selectedActionTargets.length > 0 &&
-    selectedActionTargets.every((target) => target.kind === "app")
   const changeAction = React.useCallback(
     (next: ScheduleActionDraft) =>
-      onChange(
-        namingNewTargets(action, next, selectedOptions, permissionKey)
-      ),
+      onChange(namingNewTargets(action, next, selectedOptions, permissionKey)),
     [action, onChange, permissionKey, selectedOptions]
   )
   const appServiceOptions = useAppServices(commandApps)
@@ -3098,7 +3273,7 @@ const ActionEditor = React.memo(function ActionEditor({
     if (action.type !== "console_command") return
     const defaults: Record<string, string> = {}
     for (const target of commandApps) {
-      const key = targetKey(target)
+      const key = scheduleTargetKey(target)
       const services = appServiceOptions.get(key)
       if (!action.services?.[key] && services?.length === 1) {
         defaults[key] = services[0]!
@@ -3174,19 +3349,14 @@ const ActionEditor = React.memo(function ActionEditor({
               }
             />
           ) : action.type === "backup" ? (
-            <Button
-              aria-label="Configure Backup"
-              className="size-8 max-w-full min-w-0 justify-center truncate px-0 sm:w-fit sm:justify-start sm:px-2.5"
-              type="button"
-              title={action.name}
-              variant="outline"
-              onClick={() => setBackupConfigOpen(true)}
-            >
-              <SlidersHorizontal className="size-4 shrink-0" />
-              <span className="hidden truncate sm:inline">
-                Configure Backup
-              </span>
-            </Button>
+            <ScheduleBackupStep
+              action={action}
+              appVolumes={appVolumes}
+              permissionKey={permissionKey}
+              storage={storage}
+              targets={selectedOptions}
+              onChange={onChange}
+            />
           ) : action.type === "power" ? (
             <Select
               value={action.action}
@@ -3220,27 +3390,31 @@ const ActionEditor = React.memo(function ActionEditor({
                 restrictedTargets={restrictedTargets}
                 unsupportedTargets={unsupportedTargets}
               />
-              <ScheduleActionTargetsButton
-                action={action}
-                eligibleTargets={eligibleTargets}
-                targets={selectedOptions}
-                selectedTargets={selectedActionTargets}
-                onToggle={(targetKeyValues, checked) => {
-                  if (action.type === null) return
-                  const eligibleKeys = new Set(eligibleTargets.map(targetKey))
-                  const next = new Set([
-                    ...actionTargetKeys,
-                    ...namedRestrictedTargets.map(targetKey),
-                  ])
-                  for (const targetKeyValue of targetKeyValues) {
-                    // Only targets this person may run it on can be added.
-                    if (checked && eligibleKeys.has(targetKeyValue))
-                      next.add(targetKeyValue)
-                    else if (!checked) next.delete(targetKeyValue)
-                  }
-                  onChange({ ...action, targetKeys: [...next] })
-                }}
-              />
+              {action.type === "backup" ? null : (
+                <ScheduleActionTargetsButton
+                  action={action}
+                  eligibleTargets={eligibleTargets}
+                  targets={selectedOptions}
+                  selectedTargets={selectedActionTargets}
+                  onToggle={(targetKeyValues, checked) => {
+                    if (action.type === null) return
+                    const eligibleKeys = new Set(
+                      eligibleTargets.map(scheduleTargetKey)
+                    )
+                    const next = new Set([
+                      ...actionTargetKeys,
+                      ...namedRestrictedTargets.map(scheduleTargetKey),
+                    ])
+                    for (const targetKeyValue of targetKeyValues) {
+                      // Only targets this person may run it on can be added.
+                      if (checked && eligibleKeys.has(targetKeyValue))
+                        next.add(targetKeyValue)
+                      else if (!checked) next.delete(targetKeyValue)
+                    }
+                    onChange({ ...action, targetKeys: [...next] })
+                  }}
+                />
+              )}
               <Separator
                 className="mx-1 data-vertical:h-4 data-vertical:self-center"
                 orientation="vertical"
@@ -3270,60 +3444,6 @@ const ActionEditor = React.memo(function ActionEditor({
           />
         </div>
       </div>
-      {action.type === "backup" ? (
-        <BackupConfigurationDialog
-          allowIncremental
-          // A step that backs up only Apps takes them live or stopped, each
-          // App's folder and owned volumes together; Hearth checks stopping
-          // them as it saves.
-          consistencyChoice={
-            backsUpAppsOnly
-              ? {
-                  stoppedDescription:
-                    "Stops each App once for its folder and every volume it owns",
-                  stoppedUnavailable: null,
-                }
-              : undefined
-          }
-          {...(backsUpAppsOnly
-            ? {
-                description:
-                  "Relay runs this job in its single durable queue. Each App's folder and every volume it owns are backed up together.",
-              }
-            : {})}
-          initialConsistency={action.consistency ?? "live"}
-          initialDestinationKeys={
-            action.destination.kind === "storage"
-              ? [action.destination.storageId]
-              : ["local"]
-          }
-          initialMode={action.mode}
-          initialName={action.name}
-          onOpenChange={setBackupConfigOpen}
-          onSubmit={(configuration) => {
-            const { consistency: _consistency, ...rest } = action
-            onChange({
-              ...rest,
-              ...(backsUpAppsOnly && configuration.consistency === "stopped"
-                ? { consistency: "stopped" as const }
-                : {}),
-              destination: scheduleBackupDestination(
-                configuration.destinationKeys[0]
-              ),
-              mode: backsUpAppsOnly ? "full" : configuration.mode,
-              name: configuration.name,
-            })
-            setBackupConfigOpen(false)
-          }}
-          open={backupConfigOpen}
-          showTarget={false}
-          singleDestination
-          storage={storage}
-          submitLabel="Save backup"
-          targets={selectedOptions.filter(isBackupOption).map(scheduleBackupTarget)}
-          title="Configure Backup"
-        />
-      ) : null}
       {action.type !== null && namedRestrictedTargets.length > 0 ? (
         <NamedRestrictedTargetsNote
           action={action}
@@ -3346,23 +3466,17 @@ function NamedRestrictedTargetsNote({
   const shell = (target: ScheduleOption) =>
     action.type === "console_command" &&
     (target.kind === "database" || target.kind === "app")
-  const databases = targets.filter(
-    (target) => shell(target) && target.kind === "database"
-  )
-  const apps = targets.filter((target) => shell(target) && target.kind === "app")
+  const shells = targets.filter(shell)
   const others = targets.filter((target) => !shell(target))
   return (
     <p className="type-meta rounded-md border border-amber-400/30 bg-amber-400/5 px-2.5 py-2 text-pretty text-amber-300 light:text-amber-700">
-      {databases.length > 0
-        ? `Saving runs this command in ${targetList(databases)}'s shell, which needs Relay terminal permission. `
-        : null}
-      {apps.length > 0
-        ? `Saving runs this command in ${targetList(apps)}'s shell, which needs App terminal permission. `
+      {shells.length > 0
+        ? `Saving runs this command in ${scheduleTargetNames(shells)}'s shell, which needs the terminal permission (instance.terminal) there or on its Relay. `
         : null}
       {others.length > 0
-        ? `You don't have permission to run this action on ${targetList(others)}. `
+        ? `You don't have permission to run this action on ${scheduleTargetNames(others)}. `
         : null}
-      Remove {targetList(targets)} from this step to save.
+      Remove {scheduleTargetNames(targets)} from this step to save.
     </p>
   )
 }
@@ -3383,21 +3497,21 @@ const ScheduleActionTargetsButton = React.memo(
   }) {
     const [open, setOpen] = React.useState(false)
     const selectedKeys = React.useMemo(
-      () => new Set(selectedTargets.map(targetKey)),
+      () => new Set(selectedTargets.map(scheduleTargetKey)),
       [selectedTargets]
     )
     // A target it can't run on stays removable while the step names it.
     const items = React.useMemo(() => {
-      const eligibleKeys = new Set(eligibleTargets.map(targetKey))
-      return targets.map((target): InstancePickerItem => ({
-        ...scheduleTargetPickerItem(target),
+      const eligibleKeys = new Set(eligibleTargets.map(scheduleTargetKey))
+      return targets.map((target) => ({
+        ...targetPickerItem(schedulePickerTarget(target)),
         disabled:
-          !eligibleKeys.has(targetKey(target)) &&
-          !selectedKeys.has(targetKey(target)),
+          !eligibleKeys.has(scheduleTargetKey(target)) &&
+          !selectedKeys.has(scheduleTargetKey(target)),
       }))
     }, [eligibleTargets, selectedKeys, targets])
     const toggleTarget = React.useCallback(
-      (item: InstancePickerItem) =>
+      (item: AnyInstancePickerItem) =>
         onToggle([item.key], !selectedKeys.has(item.key)),
       [onToggle, selectedKeys]
     )
@@ -3444,62 +3558,6 @@ const ScheduleActionTargetsButton = React.memo(
     )
   }
 )
-
-// A Relay target is Kiln itself, backed up on that Relay.
-function scheduleTargetPickerItem(option: ScheduleOption): InstancePickerItem {
-  const kind =
-    option.kind === "instance"
-      ? "Game Server"
-      : option.kind === "database"
-        ? "Database"
-        : option.kind === "app"
-          ? "App"
-          : "Kiln"
-  return {
-    identity:
-      option.kind === "instance"
-        ? { id: option.id, kind: "server", relayId: option.relayId }
-        : option.kind === "database" || option.kind === "app"
-          ? { id: option.id, kind: option.kind, relayId: option.relayId }
-          : {
-              id: option.relayId,
-              kind: "relay",
-              platform: true,
-              relayId: option.relayId,
-              source: "fleet",
-            },
-    key: targetKey(option),
-    meta: option.available
-      ? option.kind === "relay"
-        ? `On ${option.relayName}`
-        : `${option.relayName} · ${option.id.slice(0, 8)}`
-      : `Unavailable · ${kind} · ${option.relayName}`,
-    name: option.kind === "relay" ? "Kiln" : option.name,
-    searchText: `${kind} ${option.relayName} ${option.id}`,
-  }
-}
-
-// The targets the backup dialog lists. It names game servers, databases,
-// and Kiln; an App's backups are of its folder and volumes, set live or
-// stopped there instead.
-function isBackupOption(
-  target: ScheduleOption
-): target is ScheduleOption & { kind: Exclude<ScheduleOption["kind"], "app"> } {
-  return target.kind !== "app"
-}
-
-function scheduleBackupTarget(
-  target: ScheduleOption & { kind: Exclude<ScheduleOption["kind"], "app"> }
-): BackupConfigurationTarget {
-  return {
-    id: target.id,
-    key: targetKey(target),
-    kind: target.kind === "relay" ? "platform" : target.kind,
-    name: target.kind === "relay" ? "Kiln" : target.name,
-    relayId: target.relayId,
-    relayName: target.relayName,
-  }
-}
 
 const ActionRowButton = React.memo(function ActionRowButton({
   destructive = false,
@@ -3562,14 +3620,15 @@ function ActionCompatibilityWarning({
       <TooltipContent className="max-w-xs space-y-1 text-pretty" side="top">
         {unsupportedTargets.length > 0 ? (
           <p>
-            This action will be skipped on {targetList(unsupportedTargets)}
+            This action will be skipped on{" "}
+            {scheduleTargetNames(unsupportedTargets)}
             because they do not support it.
           </p>
         ) : null}
         {restrictedTargets.length > 0 ? (
           <p>
             You do not have permission to run this action on{" "}
-            {targetList(restrictedTargets)}.
+            {scheduleTargetNames(restrictedTargets)}.
           </p>
         ) : null}
       </TooltipContent>
@@ -3645,7 +3704,10 @@ const CommandEditorField = React.memo(function CommandEditorField({
   services: Readonly<Record<string, string>> | undefined
   targetKinds: ReadonlyArray<ScheduleTarget["kind"]>
   value: string
-  onChange: (value: string, services: Record<string, string> | undefined) => void
+  onChange: (
+    value: string,
+    services: Record<string, string> | undefined
+  ) => void
 }) {
   const [open, setOpen] = React.useState(false)
   const [draft, setDraft] = React.useState(value)
@@ -3655,7 +3717,7 @@ const CommandEditorField = React.memo(function CommandEditorField({
     setServiceDraft(services)
     setOpen(true)
   }, [services, value])
-  const unchosen = apps.some((app) => !services?.[targetKey(app)])
+  const unchosen = apps.some((app) => !services?.[scheduleTargetKey(app)])
   const consoles = targetKinds.includes("instance")
   const shells = targetKinds.some(
     (kind) => kind === "app" || kind === "database"
@@ -3706,7 +3768,7 @@ const CommandEditorField = React.memo(function CommandEditorField({
             <div className="grid gap-2">
               <p className="text-xs font-medium">Runs in</p>
               {apps.map((app) => {
-                const key = targetKey(app)
+                const key = scheduleTargetKey(app)
                 return (
                   <AppServiceSelect
                     key={key}
@@ -3919,7 +3981,12 @@ function TargetIcon({
   kind: ScheduleTarget["kind"]
   className?: string
 }) {
-  const Icon = kind === "instance" ? ServerKindIcon : instanceKindIcons[kind]
+  const Icon =
+    kind === "instance"
+      ? ServerKindIcon
+      : kind === "volume"
+        ? VolumeKindIcon
+        : instanceKindIcons[kind]
   return <Icon className={className} aria-hidden="true" />
 }
 
@@ -3963,10 +4030,6 @@ function runStatusLabel(status: string) {
   return status
     .replaceAll("_", " ")
     .replace(/^./u, (value) => value.toUpperCase())
-}
-
-function targetKey(target: Pick<ScheduleTarget, "id" | "kind" | "relayId">) {
-  return `${target.relayId}:${target.kind}:${target.id}`
 }
 
 function scheduleOptionsWithInstanceNames(
@@ -4035,7 +4098,7 @@ function canOperateSchedule(
   permission: "canCreate" | "canExecute" | "canUpdate"
 ) {
   return schedule.targets.every((target) => {
-    const option = options.get(targetKey(target))
+    const option = options.get(scheduleTargetKey(target))
     if (!option?.[permission]) return false
     const permittedActions = new Set(option.permittedActions)
     return schedule.actions.every(
@@ -4073,7 +4136,10 @@ function namingNewTargets(
   )
   if (!eligible.some((target) => scheduleActionNeedsNamedTarget(next, target)))
     return next
-  return { ...next, targetKeys: eligible.map((target) => targetKey(target)) }
+  return {
+    ...next,
+    targetKeys: eligible.map((target) => scheduleTargetKey(target)),
+  }
 }
 
 function scheduleActionPermitted(
@@ -4133,7 +4199,7 @@ function createScheduleAction(
     return {
       destination: { kind: "local" },
       id,
-      mode: "full",
+      mode: "incremental",
       name: "scheduled-<schedule>-<timestamp>",
       type,
     }
@@ -4160,7 +4226,7 @@ function useAppServices(
           apps.map((app, index) => {
             const value = results[index]?.data
             return [
-              targetKey(app),
+              scheduleTargetKey(app),
               value?.kind === "app" && value.view === "detail" && value.data
                 ? appServices(value.data)
                 : undefined,
@@ -4232,11 +4298,11 @@ function commandServices(
 ): Record<string, string> | undefined {
   const services = Object.fromEntries(
     targets.flatMap((target) => {
-      const service = action.services?.[targetKey(target)]
+      const service = action.services?.[scheduleTargetKey(target)]
       return target.kind === "app" &&
         service &&
         scheduleActionAppliesToTarget(action, target)
-        ? [[targetKey(target), service]]
+        ? [[scheduleTargetKey(target), service]]
         : []
     })
   )
@@ -4253,7 +4319,7 @@ function commandServicesChosen(
     (target) =>
       target.kind !== "app" ||
       !scheduleActionAppliesToTarget(action, target) ||
-      Boolean(action.services?.[targetKey(target)])
+      Boolean(action.services?.[scheduleTargetKey(target)])
   )
 }
 
@@ -4279,60 +4345,31 @@ function waitDurationLabel(
   return `${action.duration} ${unit}`
 }
 
-function targetList(targets: ReadonlyArray<ScheduleOption>) {
-  const names = [...new Set(targets.map((target) => target.name))]
-  if (names.length < 2) return names[0] ?? "this target"
-  if (names.length === 2) return `${names[0]} and ${names[1]}`
-  return `${names.slice(0, -1).join(", ")}, and ${names.at(-1)}`
-}
-
-function cronPreset(cron: string) {
-  const presets: Partial<
-    Record<string, "daily" | "hourly" | "monthly" | "weekly">
-  > = {
-    daily: "daily",
-    hourly: "hourly",
-    monthly: "monthly",
-    weekly: "weekly",
-    "0 * * * *": "hourly",
-    "0 0 * * *": "daily",
-    "0 0 * * 0": "weekly",
-    "0 0 1 * *": "monthly",
+/**
+ * The cron in words: a preset in the viewer's time zone, or a custom cron in
+ * UTC, where it runs.
+ */
+function cronDescription(cron: string, timeZone: string) {
+  if (!validateScheduleCron(cron)) return null
+  const now = Date.now()
+  const preset = schedulePresetFromCron(cron, timeZone, now)
+  if (preset) {
+    const label = schedulePresetLabel(preset)
+    return preset.kind === "hourly"
+      ? label
+      : `${label} ${timeZoneShortName(timeZone, now)}`
   }
-  return presets[cron.trim().toLowerCase().replace(/\s+/gu, " ")] ?? "custom"
-}
-
-function cronDescription(cron: string) {
   return Result.getOrElse(
-    Result.try(() => {
-      if (!validateScheduleCron(cron, "UTC")) return null
-      const normalizedCron = normalizeScheduleCron(cron)
-      const [minute = "", hour = "", dayOfMonth, month, dayOfWeek] =
-        normalizedCron.split(/\s+/u)
-      if (
-        /^\d+$/u.test(minute) &&
-        /^\d+$/u.test(hour) &&
-        dayOfMonth === "*" &&
-        month === "*" &&
-        dayOfWeek === "*"
-      ) {
-        const hourNumber = Number(hour)
-        const displayHour = hourNumber % 12 || 12
-        return `Every day at ${displayHour}:${minute.padStart(2, "0")} ${hourNumber >= 12 ? "PM" : "AM"}`
-      }
-      return cronstrue.toString(normalizedCron, {
-        throwExceptionOnParseError: true,
-      })
-    }),
+    Result.try(
+      () =>
+        `${stripTrailingPeriod(
+          cronstrue.toString(normalizeScheduleCron(cron), {
+            throwExceptionOnParseError: true,
+          })
+        )} UTC`
+    ),
     () => null
   )
-}
-
-function cronAliasLabel(cron: string) {
-  const preset = cronPreset(cron)
-  return preset === "custom"
-    ? null
-    : `${preset[0]?.toUpperCase()}${preset.slice(1)}`
 }
 
 function scheduleInput(schedule: Schedule) {
@@ -4343,7 +4380,6 @@ function scheduleInput(schedule: Schedule) {
     enabled: schedule.enabled,
     name: schedule.name,
     targets: schedule.targets,
-    timezone: schedule.timezone,
   }
 }
 
@@ -4365,7 +4401,7 @@ function scheduleTargetMatchesScope(
   scope: ScheduleScope
 ) {
   const scopeKind = scope.kind ?? "server"
-  const kind = scopeKind === "server" ? "instance" : scopeKind
+  const kind = scopeType(scopeKind)
   if (!("id" in scope)) return target.kind === kind
   return (
     target.kind === kind &&
@@ -4378,7 +4414,6 @@ function scheduleSearchText(schedule: Schedule) {
   return [
     schedule.name,
     schedule.cron,
-    schedule.timezone,
     ...schedule.actions.flatMap((action) => [
       actionLabel(action.type),
       action.type === "console_command"
@@ -4444,30 +4479,27 @@ function durationLabel(durationMs: number) {
   return `${minutes}m ${seconds}s`
 }
 
-function timestampLabel(date: Date, timeZone: string) {
-  let formatter = timestampFormatters.get(timeZone)
+/** In the browser's time zone, or `timeZone` where the label is rendered on the server too. */
+function timestampLabel(date: Date, timeZone?: string) {
+  let formatter = timestampFormatters.get(timeZone ?? "")
   if (!formatter) {
     formatter = new Intl.DateTimeFormat("en-US", {
       dateStyle: "medium",
       timeStyle: "short",
       timeZone,
     })
-    timestampFormatters.set(timeZone, formatter)
+    timestampFormatters.set(timeZone ?? "", formatter)
   }
   return formatter.format(date)
 }
 
-function fullTimestampLabel(date: Date, timeZone: string) {
-  let formatter = fullTimestampFormatters.get(timeZone)
-  if (!formatter) {
-    formatter = new Intl.DateTimeFormat("en-US", {
-      dateStyle: "full",
-      timeStyle: "long",
-      timeZone,
-    })
-    fullTimestampFormatters.set(timeZone, formatter)
-  }
-  return formatter.format(date)
+/** In the browser's time zone; only shown in tooltips and dialogs. */
+function fullTimestampLabel(date: Date) {
+  fullTimestampFormatter ??= new Intl.DateTimeFormat("en-US", {
+    dateStyle: "full",
+    timeStyle: "long",
+  })
+  return fullTimestampFormatter.format(date)
 }
 
 function scheduleNextRun(schedule: Schedule) {

@@ -1,10 +1,4 @@
-import { relayVolumesV1Feature } from "@workspace/contracts"
-
-import {
-  reconnectRelayConnections,
-  relayConnectionFeatures,
-  relayRpc,
-} from "@/lib/relay-connection"
+import { reconnectRelayConnections, relayRpc } from "@/lib/relay-connection"
 import { ensuringPromise, recoverPromise } from "@/effect/promise"
 import { listPersistedRelays } from "@/lib/relay-registry"
 import { holdVolumeReferences } from "@/lib/volume-reference-gate"
@@ -16,9 +10,11 @@ import { holdVolumeReferences } from "@/lib/volume-reference-gate"
  * delete a Kiln volume until Hearth sends them again. A Relay that can't be
  * told refuses the change, so none can count what Hearth no longer holds.
  * After, every connection starts again, and sends what Hearth holds then.
+ * Each Relay is told it as whoever asked for the change (`subject`).
  */
 export async function holdingRelayVolumeReferences<A>(
-  replace: () => Promise<A>
+  replace: () => Promise<A>,
+  subject?: string
 ): Promise<A> {
   const release = holdVolumeReferences()
   return ensuringPromise(
@@ -26,19 +22,21 @@ export async function holdingRelayVolumeReferences<A>(
       const relays = await listPersistedRelays()
       const unreachable: Array<string> = []
       await Promise.all(
-        relays.map(async (relay) => {
-          const features = relayConnectionFeatures(relay.id)
-          // A Relay from before volumes keeps no configurations to hold.
-          if (features.size > 0 && !features.has(relayVolumesV1Feature)) {
-            return
-          }
-          await recoverPromise(
-            () => relayRpc(relay, "relay.volumes.references.hold", {}, 30_000),
+        relays.map((relay) =>
+          recoverPromise(
+            () =>
+              relayRpc(
+                relay,
+                "relay.volumes.references.hold",
+                {},
+                30_000,
+                subject
+              ),
             () => {
               unreachable.push(relay.name)
             }
           )
-        })
+        )
       )
       if (unreachable.length > 0) {
         const one = unreachable.length === 1

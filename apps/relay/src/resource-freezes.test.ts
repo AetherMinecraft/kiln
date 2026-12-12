@@ -11,9 +11,9 @@ import {
 } from "./operation-plans.js"
 import { relayHarness, type RelayHarness } from "./test/relay.js"
 
-const serverId = "a".repeat(40)
-const otherServerId = "b".repeat(40)
-const appId = "e".repeat(40)
+const serverId = "a".repeat(12)
+const otherServerId = "b".repeat(12)
+const appId = "e".repeat(12)
 const deletion = "11111111-1111-4111-8111-111111111111"
 const otherDeletion = "22222222-2222-4222-8222-222222222222"
 const resolve = (reference: string) => reference
@@ -83,7 +83,11 @@ describe("resources frozen for deletion", () => {
     const start = attempt(
       harness,
       "instance.action",
-      control("instance.action", { action: "start", instanceId: serverId })
+      control("instance.action", {
+        action: "start",
+        id: serverId,
+        kind: "instance",
+      })
     )
     await Effect.runPromise(Deferred.succeed(backupDone, undefined))
     await Effect.runPromise(Fiber.join(backup))
@@ -119,7 +123,8 @@ describe("resources frozen for deletion", () => {
         "instance.action",
         control("instance.action", {
           action: "start",
-          instanceId: otherServerId,
+          id: otherServerId,
+          kind: "instance",
         })
       )
     ).toBe("ran")
@@ -176,7 +181,8 @@ describe("resources frozen for deletion", () => {
             label: "instance.action",
             locks: control("instance.action", {
               action: "start",
-              instanceId: serverId,
+              id: serverId,
+              kind: "instance",
             }),
           },
           Effect.void
@@ -201,10 +207,10 @@ describe("resources frozen for deletion", () => {
     const startApp = () =>
       attempt(
         harness,
-        "app.action",
+        "instance.action",
         controlRequestLocks(
-          "app.action",
-          { action: "start", appId },
+          "instance.action",
+          { action: "start", id: appId, kind: "app" },
           resolve,
           usesVolume
         )!

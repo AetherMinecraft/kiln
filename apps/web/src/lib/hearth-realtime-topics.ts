@@ -18,9 +18,10 @@ export const hearthRealtimeTopics = [
   "file-activity",
   "github-sync",
   "instance-directory",
+  "instance-groups",
   "instance-web-routes",
+  "kiln-settings",
   "notifications",
-  "operations",
   "preferences",
   "relay-health",
   "relay-proxy",
@@ -29,8 +30,9 @@ export const hearthRealtimeTopics = [
   "resource-deletions",
   "schedules",
   "security",
-  "server-migrations",
+  "resource-migrations",
   "tailscale",
+  "updates",
   "web-certificates",
 ] as const
 

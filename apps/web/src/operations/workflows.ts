@@ -4,12 +4,10 @@ import { deliverInvitation } from "@/lib/access-invitation-delivery"
 import { deployAppOperation } from "@/lib/app-deployments.server"
 import { githubSyncRunOperation } from "@/lib/github-sync.server"
 import { deleteResource, keepResource } from "@/lib/resource-deletion.server"
-import {
-  rollBackLegacyServerMigration,
-  serverMigration,
-} from "@/lib/server-migrations.server"
-import { deleteTailscaleNetwork } from "@/lib/tailscale-cleanup.server"
-import { rewriteTailscaleDns } from "@/lib/tailscale-dns.server"
+import { resourceMigration } from "@/lib/resource-migrations.server"
+import { deleteTunnel } from "@/lib/tunnel-deletion.server"
+import { rewriteTailscaleDns } from "@/lib/tunnel-dns.server"
+import { pruneTunnelGateways } from "@/lib/tunnel-gateway-pruning.server"
 
 /**
  * Every workflow Hearth runs, registered with the engine when it starts. An
@@ -22,8 +20,8 @@ export const HearthWorkflows = Layer.mergeAll(
   githubSyncRunOperation.layer,
   deleteResource.layer,
   keepResource.layer,
-  serverMigration.layer,
-  rollBackLegacyServerMigration.layer,
-  deleteTailscaleNetwork.layer,
-  rewriteTailscaleDns.layer
+  resourceMigration.layer,
+  deleteTunnel.layer,
+  rewriteTailscaleDns.layer,
+  pruneTunnelGateways.layer
 )

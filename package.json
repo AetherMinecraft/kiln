@@ -26,8 +26,9 @@
     "doctor": "npx react-doctor@latest"
   },
   "devDependencies": {
-    "effect": "4.1.0",
-    "tsrs": "0.18.0-ts7.1.0-dev.20260929",
+    "@effect/tsgo": "0.74.4",
+    "effect": "4.2.0",
+    "tsrs": "7.1.0-beta.tsrs8",
     "typescript": "^6",
     "vite": "catalog:",
     "vite-plus": "catalog:"

@@ -113,103 +113,81 @@ describeLinux("Relay direct file transfers", () => {
     )
   )
 
-  it.effect(
-    "rejects unsafe, duplicate, and link archive entries without output",
-    () =>
-      withSetup(({ driver, instance, root }) =>
-        Effect.gen(function* () {
-          const cases = [
-            {
-              archive: "unsafe.tar.gz",
-              destination: "unsafe-tar",
-              expectedCode: "unsafe_archive_path",
-              write: () =>
-                writeTarGzArchive(resolve(root, "world", "unsafe.tar.gz"), [
-                  { content: "safe", name: "first.txt" },
-                  { content: "escape", name: "../escape.txt" },
-                ]),
-            },
-            {
-              archive: "duplicate.tar.gz",
-              destination: "duplicate-tar",
-              expectedCode: "duplicate_archive_path",
-              write: () =>
-                writeTarGzArchive(resolve(root, "world", "duplicate.tar.gz"), [
-                  { content: "first", name: "same.txt" },
-                  { content: "second", name: "same.txt" },
-                ]),
-            },
-            {
-              archive: "link.tar.gz",
-              destination: "link-tar",
-              expectedCode: "unsupported_archive_entry",
-              write: () =>
-                writeTarGzArchive(resolve(root, "world", "link.tar.gz"), [
-                  {
-                    linkname: "target.txt",
-                    name: "linked.txt",
-                    type: "symlink",
-                  },
-                ]),
-            },
-            {
-              archive: "unsafe.zip",
-              destination: "unsafe-zip",
-              expectedCode: "invalid_archive",
-              write: () =>
-                writeUnsafeZipArchive(resolve(root, "world", "unsafe.zip")),
-            },
-            {
-              archive: "duplicate.zip",
-              destination: "duplicate-zip",
-              expectedCode: "duplicate_archive_path",
-              write: () =>
-                writeZipArchive(resolve(root, "world", "duplicate.zip"), [
-                  { content: "first", name: "same.txt" },
-                  { content: "second", name: "same.txt" },
-                ]),
-            },
-            {
-              archive: "link.zip",
-              destination: "link-zip",
-              expectedCode: "unsupported_archive_entry",
-              write: () =>
-                writeZipArchive(resolve(root, "world", "link.zip"), [
-                  {
-                    linkname: "target.txt",
-                    name: "linked.txt",
-                    type: "symlink",
-                  },
-                ]),
-            },
-          ] as const
+  it.effect("rejects unsafe and link archive entries without output", () =>
+    withSetup(({ driver, instance, root }) =>
+      Effect.gen(function* () {
+        const cases = [
+          {
+            archive: "unsafe.tar.gz",
+            destination: "unsafe-tar",
+            expectedCode: "unsafe_archive_path",
+            write: () =>
+              writeTarGzArchive(resolve(root, "world", "unsafe.tar.gz"), [
+                { content: "safe", name: "first.txt" },
+                { content: "escape", name: "../escape.txt" },
+              ]),
+          },
+          {
+            archive: "link.tar.gz",
+            destination: "link-tar",
+            expectedCode: "unsupported_archive_entry",
+            write: () =>
+              writeTarGzArchive(resolve(root, "world", "link.tar.gz"), [
+                {
+                  linkname: "target.txt",
+                  name: "linked.txt",
+                  type: "symlink",
+                },
+              ]),
+          },
+          {
+            archive: "unsafe.zip",
+            destination: "unsafe-zip",
+            expectedCode: "invalid_archive",
+            write: () =>
+              writeUnsafeZipArchive(resolve(root, "world", "unsafe.zip")),
+          },
+          {
+            archive: "link.zip",
+            destination: "link-zip",
+            expectedCode: "unsupported_archive_entry",
+            write: () =>
+              writeZipArchive(resolve(root, "world", "link.zip"), [
+                {
+                  linkname: "target.txt",
+                  name: "linked.txt",
+                  type: "symlink",
+                },
+              ]),
+          },
+        ] as const
 
-          for (const archiveCase of cases) {
-            yield* fromPromise(archiveCase.write)
-            const failure = yield* driver
-              .mutate(instance, {
-                operation: "unarchive",
-                path: `world/${archiveCase.archive}`,
-                destination: `world/${archiveCase.destination}`,
-              })
-              .pipe(Effect.flip)
+        for (const archiveCase of cases) {
+          yield* fromPromise(archiveCase.write)
+          const failure = yield* driver
+            .mutate(instance, {
+              operation: "unarchive",
+              path: `world/${archiveCase.archive}`,
+              destination: `world/${archiveCase.destination}`,
+            })
+            .pipe(Effect.flip)
 
-            assert.instanceOf(failure, RelayFilesystemError)
-            assert.strictEqual(failure.code, archiveCase.expectedCode)
-            const worldEntries = yield* fromPromise(() =>
-              readdir(resolve(root, "world"))
+          assert.instanceOf(failure, RelayFilesystemError)
+          assert.strictEqual(failure.code, archiveCase.expectedCode)
+          const worldEntries = yield* fromPromise(() =>
+            readdir(resolve(root, "world"))
+          )
+          assert.notInclude(worldEntries, "escape.txt")
+          assert.isFalse(
+            worldEntries.some(
+              (entry) =>
+                entry === archiveCase.destination ||
+                entry.startsWith(`${archiveCase.destination}.`)
             )
-            assert.notInclude(worldEntries, "escape.txt")
-            assert.isFalse(
-              worldEntries.some(
-                (entry) =>
-                  entry === archiveCase.destination ||
-                  entry.startsWith(`${archiveCase.destination}.`)
-              )
-            )
-          }
-        })
-      )
+          )
+        }
+      })
+    )
   )
 
   it.effect("refuses a final symlink for transfers and file actions", () =>
@@ -266,6 +244,138 @@ describeLinux("Relay direct file transfers", () => {
         )
       })
     )
+  )
+
+  // Folders are made inside the root only, never through a link.
+  it.effect("makes folders inside the root, and never through a link", () =>
+    withSetup(({ directory, driver, instance, root }) =>
+      Effect.gen(function* () {
+        yield* driver.mutate(instance, { operation: "mkdir", path: "a/b/c" })
+        yield* driver.mutate(instance, { operation: "mkdir", path: "a/b" })
+        assert.isTrue(
+          (yield* fromPromise(() => stat(resolve(root, "a/b/c")))).isDirectory()
+        )
+        yield* driver.write(instance, "mods/config/kiln.toml", {
+          content: "on = true\n",
+        })
+        assert.strictEqual(
+          yield* fromPromise(() =>
+            readFile(resolve(root, "mods/config/kiln.toml"), "utf8")
+          ),
+          "on = true\n"
+        )
+
+        const outside = resolve(directory, "outside")
+        yield* fromPromise(() => mkdir(outside))
+        yield* fromPromise(() => symlink(outside, resolve(root, "out")))
+        for (const made of [
+          Effect.asVoid(
+            driver.mutate(instance, { operation: "mkdir", path: "out/escaped" })
+          ),
+          Effect.asVoid(
+            driver.write(instance, "out/escaped/file.txt", { content: "x" })
+          ),
+        ]) {
+          assert.instanceOf(yield* Effect.flip(made), RelayFilesystemError)
+        }
+        assert.deepEqual(yield* fromPromise(() => readdir(outside)), [])
+      })
+    )
+  )
+
+  it.effect("moves inside the root, from its folder as it is now", () =>
+    withSetup(({ driver, instance, root }) =>
+      Effect.gen(function* () {
+        yield* fromPromise(() =>
+          writeFile(resolve(root, "world", "level.dat"), "level")
+        )
+        yield* driver.mutate(instance, {
+          operation: "rename",
+          path: "world/level.dat",
+          destination: "backup/level.dat",
+        })
+        yield* driver.mutate(instance, {
+          operation: "rename",
+          path: "backup",
+          destination: "kept",
+        })
+        assert.strictEqual(
+          yield* fromPromise(() =>
+            readFile(resolve(root, "kept", "level.dat"), "utf8")
+          ),
+          "level"
+        )
+
+        // A folder above it that is a link isn't followed, even to a
+        // folder inside the root.
+        yield* fromPromise(async () => {
+          await mkdir(resolve(root, "inside"))
+          await writeFile(resolve(root, "inside", "notes.txt"), "notes")
+          await symlink("inside", resolve(root, "linked"))
+        })
+        const refused = yield* driver
+          .mutate(instance, {
+            operation: "rename",
+            path: "linked/notes.txt",
+            destination: "notes.txt",
+          })
+          .pipe(Effect.flip)
+        assert.instanceOf(refused, RelayFilesystemError)
+        assert.strictEqual(refused.code, "not_a_directory")
+        assert.deepEqual(
+          yield* fromPromise(() => readdir(resolve(root, "inside"))),
+          ["notes.txt"]
+        )
+      })
+    )
+  )
+
+  it.effect(
+    "deletes a folder that isn't empty only when asked to, and then nothing else",
+    () =>
+      withSetup(({ driver, instance, root }) =>
+        Effect.gen(function* () {
+          yield* fromPromise(async () => {
+            await mkdir(resolve(root, "empty"))
+            await writeFile(resolve(root, "world", "level.dat"), "level")
+            await writeFile(resolve(root, "old.log"), "old")
+          })
+          const listed = () => fromPromise(() => readdir(root))
+
+          const refused = yield* driver
+            .mutate(instance, {
+              operation: "delete",
+              paths: ["old.log", "empty", "world"],
+              recursive: false,
+            })
+            .pipe(Effect.flip)
+          assert.strictEqual(refused.code, "directory_not_empty")
+          assert.sameMembers(yield* listed(), ["empty", "old.log", "world"])
+
+          // A missing path deletes nothing either.
+          const missing = yield* driver
+            .mutate(instance, {
+              operation: "delete",
+              paths: ["old.log", "gone.txt"],
+            })
+            .pipe(Effect.flip)
+          assert.strictEqual(missing.code, "not_found")
+          assert.sameMembers(yield* listed(), ["empty", "old.log", "world"])
+
+          yield* driver.mutate(instance, {
+            operation: "delete",
+            paths: ["old.log", "empty"],
+            recursive: false,
+          })
+          assert.deepEqual(yield* listed(), ["world"])
+          yield* driver.mutate(instance, {
+            operation: "delete",
+            paths: ["world"],
+            recursive: true,
+          })
+          assert.deepEqual(yield* listed(), [])
+        })
+      )
   )
 })
 

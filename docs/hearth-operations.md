@@ -27,8 +27,19 @@ export const addInstanceDomain = operation<CreateInstanceDomainInput>()({
 })
 ```
 
+`doing` can be worked out from what `authorize` found, as an operation
+that learns what it changes only then does (`doing: (input, context) => …`).
+
+What every instance has is one operation for every kind: `instance.power`,
+`instance.deploy`, `instance.limits.update`, `instance.rename` and
+`instance.delete` take an instance's ID, find its kind in the instance
+directory, and ask that kind's verb who may and what the change holds
+(`apps/web/src/lib/instance-verbs`; see
+[Instances](instances.md#how-a-shared-capability-is-built)). Add a verb
+there, not an operation per kind.
+
 A server function or CLI endpoint runs it for the person it signed in, in
-its handler:
+its handler (CLI endpoints: see [CLI API](cli-api.md)):
 
 ```ts
 .handler(async ({ data }) =>
@@ -67,13 +78,30 @@ Every run goes through the same steps, in one `Operations.<name>` span:
      including promise code through `promiseEffect` and the effects it starts
      with `runAppEffect`. Work it only wakes and doesn't wait for, such as
      Relay authorization delivery, starts with `outsideOperation` and takes
-     its own lanes.
+     its own lanes. Work an operation must wait for, but that needs locks
+     its parent doesn't hold, such as a followed App's deployment making
+     the databases its Kiln file adds, starts the same way, as an operation
+     marked `continuation`: it waits only for what holds its locks, never
+     for what waits in line, which may be waiting for its parent in turn.
+     Its locks must not overlap its parent's.
 3. **Run.** Once it starts it finishes, even if the person leaves; one still
    waiting is withdrawn.
 4. **After.** Whatever the outcome, `publish` sends realtime updates. The
    audit event is written off the request's path, best effort: a failed
    audit or publish is logged and never turns a change that went through
    into an error.
+
+Every request it sends a Relay names it (`parent`), and the Relay keeps
+that in the request's audit record. An operation that Activity names
+(`activityForOperation` in `apps/web/src/lib/activity.ts`) is shown there
+by its own audit record once it succeeds, unless its `changed` says from
+its answer that it changed nothing, and its Relay requests aren't
+shown beside it, so it reads the same for every kind whatever requests
+carried it: an App's port change reaches its Relay only as the volumes its
+configuration names, a game server's as its port allocations. Its record
+tells an open Activity page once it's written. To name another, add it
+there. See
+[What Activity shows](relay-operations.md#what-activity-shows).
 
 Errors keep their type for the caller. A refusal is `OperationBusyError`,
 whose message is what the person sees.
@@ -97,12 +125,17 @@ Relay changes sent at most once (`relayCommand`).
   or resumes their workflows, retrying until MySQL answers. Meanwhile a
   person is told after 15 seconds that Hearth is still starting.
 - Most durable operations take no locks. One that only does its own work,
-  such as sending an invitation's email or deleting a Tailscale network,
+  such as sending an invitation's email or deleting a tunnel,
   is kept to one run by its idempotency key, and holding a lock while it
   waits days between retries would only get in the way. Deleting a
   resource holds it whole, so nothing else changes it until the deletion
   ends (see [Restore and deletion safety](backups.md#restore-and-deletion-safety)).
-- An idempotency key makes starting it again return the same operation.
+  Deleting a game server, an App or a database is asked for through
+  `instance.delete`, which takes no lanes of its own: once its kind's verb
+  finds the person may and has confirmed it, it starts the deletion, which
+  takes the instance whole in lanes of its own.
+- An idempotency key makes starting it again return the same operation,
+  for as long as its record is kept: 30 days after it ends.
 - `queueDurableOperation` queues one for Hearth to run when its turn
   comes, for work no one waits on: it's recorded `waiting` and returns its
   ID at once, takes its turn in its lanes as Hearth's own work however long
@@ -161,14 +194,15 @@ don't keep queues, markers or timestamps of their own.
 Whole keys that aren't resources follow the same rule: a backup takes
 `#name` to rename it and `#task` to cancel it, a GitHub sync `#settings` to
 change it and `#files` to write them, a schedule `#settings` to save it,
-which running it now takes shared, a Tailscale network `#settings` to save
-its members, connect it to Tailscale, sync it or rewrite its DNS, a GitHub connection `#installation`
+which running it now takes shared, a tunnel `#settings` to save
+its members, connect to it, connect it to Tailscale, sync it or rewrite its
+DNS and `#gateways` to act on every gateway, a GitHub connection `#installation`
 for what GitHub reports, a Cloudflare connection `#settings` to save it.
 A backup destination's save takes `#settings`, which reserving a backup to
 it takes shared, so each waits for the other. An edit to Hearth's own database holds
 `hearth` shared; importing into it, or restarting or repairing Kiln's
 services, holds it whole. Deleting any of them takes it
-whole, as reinstalling a game server does. An account
+whole, as redeploying a game server or a database does. An account
 (`user:<id>`) and a CLI request (`cli-device:<id>`) stay whole on purpose:
 sign-ins wait for nothing while an administrator changes the account, and a
 request is answered once.
@@ -185,9 +219,10 @@ request is answered once.
 | `user:<id>#cli-credential:<id>`     | One of its linked CLIs, unlinking it                   |
 | `cli-device:<id>`                   | A CLI's request to be linked, by its ID, not its code  |
 | `email:<hash>`                      | Access for an address, before or without an account    |
+| `domain:<hash>`                     | A domain managed outside Kiln: adding or removing it   |
 | `relay:<id>`                        | A Relay; removing or pairing it takes it whole         |
 | `relay:<id>#settings`               | Its name, pausing and connection settings              |
-| `relay:<id>#proxy`, `#tailscale`    | Its proxy, its Tailscale                               |
+| `relay:<id>#proxy`                  | Its proxy                                              |
 | `relay:<id>#connections`            | Its pairing invitations and connected clients          |
 | `relay:<id>#host-files`             | Its host files mount                                   |
 | `relay:<id>#process`                | Restarting it or its host, and starting updates on it  |
@@ -197,19 +232,26 @@ request is answered once.
 | `relay:<id>#version`                | The version Hearth has recorded for a Relay            |
 | `cloudflare-connection:<id>`        | A Cloudflare connection                                |
 | `hearth`                            | Hearth: its update, backups, services and database     |
+| `hearth#settings`                   | Kiln's settings: saving one, sending them to Relays    |
+| `hearth#milestones`                 | The setup milestones its usage telemetry has seen      |
 | `backup:<id>`                       | A backup: changing it, or restoring from it            |
 | `backup-storage:<id>`               | A backup destination; `#settings` saving it            |
 | `<resource>#backup-policy`          | What its backups keep, leave out, and where they go    |
 | `github-sync:<id>`                  | A GitHub sync: changing it, or writing a file for it   |
 | `github-connection:<id>`            | A GitHub connection; what reads through it, shared     |
 | `schedule:<id>`                     | A schedule: deleting it; `#settings` saving or running |
-| `tailscale-network:<id>`            | A Tailscale network; `#settings` its members and DNS   |
+| `tunnel:<id>`                       | A tunnel; `#settings` its members and DNS              |
+| `gateway:<id>`                      | A tunnel's gateway: its power, or deploying it again   |
+| `instance-group:<id>`               | A group of instances: who is in it, and its name       |
+| `instance:<relay>/<id>#group`       | The group it's in: joining or leaving one              |
 | `brick-catalog:<id>`                | A Brick catalog: deleting it; `#visibility` publishing |
 | `brick-library:<user>#contents`     | A person's catalogs and custom Bricks: adding them     |
+| `brick-catalogs#names`              | The names Bricks go by: adding or publishing a catalog |
 | `file-activity:<relay>/<root>#pins` | A file root's pinned files, under their limit          |
 | `user-settings:<id>#notifications`  | A person's notification settings                       |
 | `platform-appearance#default`       | The appearance new people start with                   |
-| `server-migration:<id>`             | A game server's copy; `#task` cancelling it            |
+| `recovery-code`                     | Kiln's recovery code: showing it, and marking it saved |
+| `resource-migration:<id>`           | A game server's copy; `#task` cancelling it            |
 | `instance:<relay>/<id>#migration`   | Copying it, one copy at a time                         |
 
 A game server's move holds it whole until the move ends; a duplicate
@@ -217,11 +259,11 @@ holds it shared and its `#migration`, and its `#power` and `#dns` when it
 stops it. Either holds the copy whole and both Relays shared. Asking for
 the old server's deletion, or removing a copy that didn't finish, queues a
 deletion that runs once the copy ends. See
-[Moving and duplicating game servers](server-migrations.md#how-it-runs).
+[Moving and duplicating](resource-migrations.md#how-it-runs).
 
 A backup or restore holds what its data belongs to: the game server or
-database, or the App for its folder and the volumes it owns, since deleting
-the App takes them with it.
+database, or the volume. A run of several
+(`backup.run.create`) holds each thing chosen.
 
 An App's changes take its parts too: `#config` for its configuration and
 limits, `#name`, `#power`, and `#deploy` for starting a deployment. Its image
@@ -243,7 +285,12 @@ no state of their own; when each App was last asked is what it recorded.
 An App deploys the same way whatever asked: each ask queues the App's
 deployment (`app.deploy`) under the App, or joins the one waiting there, and
 the deployment holds the App's `#deploy` until its Relay says the build
-ended. See [App deployments](app-deployments.md#how-deployments-queue).
+ended. One of an App that follows its
+[Kiln file](app-deployments.md#the-kiln-file) holds its `#config` and `#dns`
+too, and applies the file under them. Its locks follow what was asked, so
+what's asked while one waits is asked again to hold what the waiting one
+does (`asWaiting`), in the step that joins it. See
+[App deployments](app-deployments.md#how-deployments-queue).
 
 A GitHub sync's run holds the sync's `#files`, and its `#settings`, target
 and connection shared. See [GitHub sync](github-sync.md#when-a-sync-runs).
@@ -268,12 +315,6 @@ and connection shared. See [GitHub sync](github-sync.md#when-a-sync-runs).
   `operation.name`. Durable operations add `hearth.operations.duration` and
   `hearth.operations.finished` by `operation.kind`.
 
-## What operators see
-
-The Operations page shows what runs now and what each waiting operation
-waits on, live from the lanes, and the latest 50 durable operations that
-ended. Ended ones are kept for 30 days.
-
 ## Adding an operation
 
 1. Define it with `operation<Input>()({ ... })`, and run it from the
@@ -287,13 +328,27 @@ ended. Ended ones are kept for 30 days.
 4. Run Kiln's promise code from an operation through `promiseEffect`, so
    what it starts stays inside the operation. Pass it the person the
    operation runs for: it mustn't read the request's session itself.
+   Ask a Relay as the operation's `subject` (`asking` gives the person and
+   it), never as the person's ID: one run for a CLI credential names it
+   (`cli/<credential>/<user>`), and the Relay's audit and Hearth's record
+   the change as the CLI's. A durable operation runs as Hearth's own, with
+   nothing of the request that started it, so it keeps what it needs to ask
+   as whoever did: a deletion keeps the credential with who asked, and who
+   kept the resource instead; a deployment keeps how its person asked
+   beside who they are. Its steps name them to the Relay with
+   `relayCommand`'s `subject`, read as each is sent. What Kiln asks for
+   itself, as a push, a poll or an update of its own, names no one; what
+   it does for an App's owner, as applying the Kiln file a deployment
+   follows, runs as an operation of theirs and names them.
 5. Every mutating server function runs an operation.
    `server/auth-coverage.test.ts` checks each `POST` server function reaches
    `runOperationPromise`, `startDurableOperation` or `queueDurableOperation`.
    A read is `GET`, unless its input is too large or too secret for a URL
    (`readsOverPost`); sessions, keystrokes and capability signing change
    nothing an operation orders (`notOperations`). Each exception gives its
-   reason.
+   reason. The same test reads the CLI API's definition: every endpoint
+   that isn't a `GET` must run an operation, unless it's in
+   `cliEndpointsNotOperations`, as console input is.
 
 For a step several features share that must not interleave with itself,
 such as a DNS update, `inLanes(name, doing, locks, effect)` runs it as an

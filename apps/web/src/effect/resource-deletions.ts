@@ -1,6 +1,7 @@
+import type { ResourceType } from "@workspace/contracts"
 import { randomUUID } from "node:crypto"
 
-import { Clock, Data, Effect } from "effect"
+import { Clock, Data, Effect, Predicate } from "effect"
 import type { RowDataPacket } from "mysql2/promise"
 
 import { isDeadlock } from "./database-deadlocks"
@@ -18,7 +19,7 @@ import { databaseTable } from "@/lib/database-config"
 // one row transition, so a retry and a cancel asked at once are decided by
 // whichever commits first, and the other is refused.
 
-export type ResourceDeletionKind = "instance" | "database" | "app" | "volume"
+export type ResourceDeletionKind = ResourceType | "volume"
 
 export type ResourceDeletionStatus =
   | "pending"
@@ -37,6 +38,7 @@ export const unfinishedDeletionStatuses = [
 ] as const satisfies ReadonlyArray<ResourceDeletionStatus>
 
 export interface ResourceDeletion {
+  /** The person who asked, as saved when they did. */
   actor: unknown
   attempt: number
   backupId: string | null
@@ -55,6 +57,8 @@ export interface ResourceDeletion {
   volumeIds: ReadonlyArray<string> | null
   relayId: string
   requestedBy: string
+  /** The CLI credential they asked through, if they did. */
+  requestedThrough: string | null
   resourceId: string
   status: ResourceDeletionStatus
   storageId: string | null
@@ -206,7 +210,76 @@ export const listResourceDeletionsToReconcileEffect = Effect.fnUntraced(
  */
 export const requestResourceDeletionRowEffect = Effect.fn(
   "resourceDeletions.request"
+)(function* (input: DeletionRequest) {
+  const database = yield* Database
+  const now = yield* Clock.currentTimeMillis
+  const request = database.transaction(
+    "resource_deletion_request",
+    (transaction) => requestRowIn(transaction, input, now)
+  )
+  return yield* request.pipe(Effect.catchIf(isDeadlock, () => request))
+})
+
+/**
+ * Asks for the deletion of a volume an App's deletion named, once: the
+ * volume is taken off the App's deletion in the transaction that asks for
+ * its own. Asked again, by a retry of the App's deletion or a step run
+ * twice, it is no longer named and nothing is asked for (null), so a
+ * volume's deletion that failed or was kept since is left to its own
+ * controls, never started again from here.
+ */
+export const requestNamedVolumeDeletionRowEffect = Effect.fn(
+  "resourceDeletions.requestNamedVolume"
 )(function* (input: {
+  /** The App's deletion that named it. */
+  namedBy: string
+  relayId: string
+  user: AuthenticatedUser
+  /** The CLI credential `user` asked through, if they did. */
+  credentialId: string | null
+  volumeId: string
+}) {
+  const database = yield* Database
+  const now = yield* Clock.currentTimeMillis
+  const request = database.transaction(
+    "resource_deletion_request_named_volume",
+    (transaction) =>
+      Effect.gen(function* () {
+        const [parent] = yield* transaction.queryRows<ResourceDeletionRow>(
+          `${select} WHERE id = ? LIMIT 1 FOR UPDATE`,
+          [input.namedBy]
+        )
+        const named = parent ? (toResourceDeletion(parent).volumeIds ?? []) : []
+        if (!named.includes(input.volumeId)) return null
+        yield* transaction.execute(
+          `UPDATE ${databaseTable("resource_deletion")}
+              SET volume_ids = JSON_EXTRACT(?, '$'), updated_at = ?
+            WHERE id = ?`,
+          [
+            JSON.stringify(named.filter((id) => id !== input.volumeId)),
+            now,
+            input.namedBy,
+          ]
+        )
+        return yield* requestRowIn(
+          transaction,
+          {
+            finalBackup: false,
+            kind: "volume",
+            relayId: input.relayId,
+            resourceId: input.volumeId,
+            storageId: null,
+            user: input.user,
+            credentialId: input.credentialId,
+          },
+          now
+        )
+      })
+  )
+  return yield* request.pipe(Effect.catchIf(isDeadlock, () => request))
+})
+
+interface DeletionRequest {
   finalBackup: boolean
   kind: ResourceDeletionKind
   relayId: string
@@ -214,110 +287,122 @@ export const requestResourceDeletionRowEffect = Effect.fn(
   retryOf?: number
   storageId: string | null
   user: AuthenticatedUser
-}) {
-  const database = yield* Database
-  const now = yield* Clock.currentTimeMillis
-  const request = database.transaction(
-    "resource_deletion_request",
-    (transaction) =>
-      Effect.gen(function* () {
-        const id = randomUUID()
-        const actor = JSON.stringify(input.user)
-        // On the resource's existing row, a no-op that locks it.
-        yield* transaction.execute(
-          `INSERT INTO ${databaseTable("resource_deletion")}
-          (id, relay_id, resource_kind, resource_id, final_backup,
-           storage_id, backup_id, status, error, attempt, relay_deleted_at,
-           requested_by, actor, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, NULL, 'pending', NULL, 1, NULL, ?, ?, ?, ?)
-         ON DUPLICATE KEY UPDATE id = id`,
-          [
-            id,
-            input.relayId,
-            input.kind,
-            input.resourceId,
-            input.finalBackup,
-            input.finalBackup ? input.storageId : null,
-            input.user.id,
-            actor,
-            now,
-            now,
-          ]
-        )
-        const [existing] = yield* transaction.queryRows<ResourceDeletionRow>(
-          `${select}
-          WHERE relay_id = ? AND resource_kind = ? AND resource_id = ?
-          LIMIT 1
-          FOR UPDATE`,
-          [input.relayId, input.kind, input.resourceId]
-        )
-        if (!existing) return yield* Effect.die("The deletion was not recorded")
-        if (
-          input.retryOf !== undefined &&
-          (existing.id === id ||
-            existing.status !== "failed" ||
-            Number(existing.attempt) !== input.retryOf)
-        ) {
-          return yield* new ResourceDeletionConflictError({
-            message:
-              "Its deletion changed since you looked, as when someone kept it. Reload to see where it is now.",
-          })
-        }
-        if (existing.id === id) {
-          yield* invalidateSchedulesOf(transaction, existing)
-          return toResourceDeletion(existing)
-        }
-        if (existing.status === "cancelling") {
-          return yield* new ResourceDeletionConflictError({
-            message:
-              "It's still being kept after its last deletion stopped. Try again once that finishes.",
-          })
-        }
-        if (existing.status !== "failed" && existing.status !== "cancelled") {
-          return toResourceDeletion(existing)
-        }
-        let backupId: string | null = null
-        if (
-          existing.status === "failed" &&
-          existing.resource_kind === "instance" &&
-          input.finalBackup &&
-          existing.backup_id
-        ) {
-          const [backup] = yield* transaction.queryRows<
-            RowDataPacket & { status: string }
-          >(
-            `SELECT status FROM ${databaseTable("backup")} WHERE id = ? LIMIT 1`,
-            [existing.backup_id]
-          )
-          if (backup?.status === "available") backupId = existing.backup_id
-        }
-        yield* transaction.execute(
-          `UPDATE ${databaseTable("resource_deletion")}
-            SET attempt = attempt + 1, status = 'pending', error = NULL,
-                final_backup = ?, storage_id = ?, backup_id = ?,
-                requested_by = ?, actor = ?, updated_at = ?
-          WHERE id = ?`,
-          [
-            input.finalBackup,
-            input.finalBackup ? input.storageId : null,
-            backupId,
-            input.user.id,
-            actor,
-            now,
-            existing.id,
-          ]
-        )
-        yield* invalidateSchedulesOf(transaction, existing)
-        const [row] = yield* transaction.queryRows<ResourceDeletionRow>(
-          `${select} WHERE id = ? LIMIT 1`,
-          [existing.id]
-        )
-        if (!row) return yield* Effect.die("The deletion was not recorded")
-        return toResourceDeletion(row)
+  /** The CLI credential `user` asked through, if they did. */
+  credentialId?: string | null
+  /**
+   * The volumes an App's deletion deletes after it, as whoever asked chose.
+   * Kept as first asked: a retry deletes the same.
+   */
+  volumeIds?: ReadonlyArray<string>
+}
+
+const requestRowIn = (
+  transaction: DatabaseTransaction,
+  input: DeletionRequest,
+  now: number
+) =>
+  Effect.gen(function* () {
+    const id = randomUUID()
+    const actor = savedActor(input.user, input.credentialId ?? null)
+    // On the resource's existing row, a no-op that locks it.
+    yield* transaction.execute(
+      `INSERT INTO ${databaseTable("resource_deletion")}
+      (id, relay_id, resource_kind, resource_id, final_backup,
+       storage_id, backup_id, status, error, attempt, relay_deleted_at,
+       volume_ids, requested_by, actor, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, NULL, 'pending', NULL, 1, NULL,
+             JSON_EXTRACT(?, '$'), ?, ?, ?, ?)
+     ON DUPLICATE KEY UPDATE id = id`,
+      [
+        id,
+        input.relayId,
+        input.kind,
+        input.resourceId,
+        input.finalBackup,
+        input.finalBackup ? input.storageId : null,
+        input.volumeIds?.length ? JSON.stringify(input.volumeIds) : null,
+        input.user.id,
+        actor,
+        now,
+        now,
+      ]
+    )
+    const [existing] = yield* transaction.queryRows<ResourceDeletionRow>(
+      `${select}
+      WHERE relay_id = ? AND resource_kind = ? AND resource_id = ?
+      LIMIT 1
+      FOR UPDATE`,
+      [input.relayId, input.kind, input.resourceId]
+    )
+    if (!existing) return yield* Effect.die("The deletion was not recorded")
+    if (
+      input.retryOf !== undefined &&
+      (existing.id === id ||
+        existing.status !== "failed" ||
+        Number(existing.attempt) !== input.retryOf)
+    ) {
+      return yield* new ResourceDeletionConflictError({
+        message:
+          "Its deletion changed since you looked, as when someone kept it. Reload to see where it is now.",
       })
-  )
-  return yield* request.pipe(Effect.catchIf(isDeadlock, () => request))
-})
+    }
+    if (existing.id === id) {
+      yield* invalidateSchedulesOf(transaction, existing)
+      return toResourceDeletion(existing)
+    }
+    if (existing.status === "cancelling") {
+      return yield* new ResourceDeletionConflictError({
+        message:
+          "It's still being kept after its last deletion stopped. Try again once that finishes.",
+      })
+    }
+    if (existing.status !== "failed" && existing.status !== "cancelled") {
+      return toResourceDeletion(existing)
+    }
+    let backupId: string | null = null
+    if (
+      existing.status === "failed" &&
+      existing.resource_kind === "instance" &&
+      input.finalBackup &&
+      existing.backup_id
+    ) {
+      const [backup] = yield* transaction.queryRows<
+        RowDataPacket & { status: string }
+      >(`SELECT status FROM ${databaseTable("backup")} WHERE id = ? LIMIT 1`, [
+        existing.backup_id,
+      ])
+      if (backup?.status === "available") backupId = existing.backup_id
+    }
+    yield* transaction.execute(
+      `UPDATE ${databaseTable("resource_deletion")}
+        SET attempt = attempt + 1, status = 'pending', error = NULL,
+            final_backup = ?, storage_id = ?, backup_id = ?,
+            -- Asked again with volumes named, or none: as asked now,
+            -- unless its Relay was already asked to delete it.
+            volume_ids = IF(? = 1 AND relay_deleting_at IS NULL,
+                            JSON_EXTRACT(?, '$'), volume_ids),
+            requested_by = ?, actor = ?, updated_at = ?
+      WHERE id = ?`,
+      [
+        input.finalBackup,
+        input.finalBackup ? input.storageId : null,
+        backupId,
+        input.volumeIds === undefined ? 0 : 1,
+        input.volumeIds?.length ? JSON.stringify(input.volumeIds) : null,
+        input.user.id,
+        actor,
+        now,
+        existing.id,
+      ]
+    )
+    yield* invalidateSchedulesOf(transaction, existing)
+    const [row] = yield* transaction.queryRows<ResourceDeletionRow>(
+      `${select} WHERE id = ? LIMIT 1`,
+      [existing.id]
+    )
+    if (!row) return yield* Effect.die("The deletion was not recorded")
+    return toResourceDeletion(row)
+  })
 
 /**
  * Records that someone wants to keep a resource whose deletion failed
@@ -328,7 +413,13 @@ export const requestResourceDeletionRowEffect = Effect.fn(
  */
 export const requestResourceKeepRowEffect = Effect.fn(
   "resourceDeletions.requestKeep"
-)(function* (relayId: string, kind: ResourceDeletionKind, resourceId: string) {
+)(function* (
+  relayId: string,
+  kind: ResourceDeletionKind,
+  resourceId: string,
+  /** Who keeps it: the row names them from here, as a retry names who retried. */
+  user: AuthenticatedUser
+) {
   const database = yield* Database
   const now = yield* Clock.currentTimeMillis
   return yield* database.transaction("resource_deletion_keep", (transaction) =>
@@ -336,11 +427,11 @@ export const requestResourceKeepRowEffect = Effect.fn(
       const result = yield* transaction.execute(
         `UPDATE ${databaseTable("resource_deletion")}
             SET status = 'cancelling', attempt = attempt + 1, backup_id = NULL,
-                error = NULL, updated_at = ?
+                error = NULL, requested_by = ?, actor = ?, updated_at = ?
           WHERE relay_id = ? AND resource_kind = ? AND resource_id = ?
             AND status = 'failed' AND relay_deleted_at IS NULL
             AND relay_deleting_at IS NULL`,
-        [now, relayId, kind, resourceId]
+        [user.id, savedActor(user, null), now, relayId, kind, resourceId]
       )
       if (result.affectedRows !== 1) {
         const [current] = yield* transaction.queryRows<ResourceDeletionRow>(
@@ -476,8 +567,9 @@ export const recordRelayDeletedEffect = Effect.fn(
 })
 
 /**
- * Refuses, inside `transaction`, to let anything new point at a game server
- * or database whose deletion was asked for, or that its Relay has deleted.
+ * Refuses, inside `transaction`, to let anything new point at a game server,
+ * database, App or Kiln volume whose deletion was asked for, or that its
+ * Relay has deleted.
  * Each check is a locking read of the resource's deletion key, which under
  * REPEATABLE READ also locks the gap where a missing row would go: a
  * deletion asked for meanwhile waits for this transaction to commit, and its
@@ -503,7 +595,8 @@ export const refuseResourcesBeingDeleted = Effect.fnUntraced(function* (
     if (
       resource.kind !== "instance" &&
       resource.kind !== "database" &&
-      resource.kind !== "app"
+      resource.kind !== "app" &&
+      resource.kind !== "volume"
     )
       continue
     const [deletion] = yield* transaction.queryRows<
@@ -541,16 +634,26 @@ export const finalBackupStateEffect = Effect.fn(
   "resourceDeletions.finalBackupState"
 )(function* (backupId: string) {
   const database = yield* Database
+  // A create that succeeded leaves no error of its own: why its backup
+  // failed is then on a copy, as one Hearth didn't see in its bucket.
   const [row] = yield* database.queryRows<
     RowDataPacket & { status: string; task_error: string | null }
   >(
     "resource_deletion_backup_state",
     `SELECT backup.status,
-            (SELECT task.error
-               FROM ${databaseTable("backup_task")} task
-              WHERE task.backup_id = backup.id AND task.task_kind = 'create'
-              ORDER BY task.created_at DESC, task.id DESC
-              LIMIT 1) AS task_error
+            COALESCE(
+              (SELECT task.error
+                 FROM ${databaseTable("backup_task")} task
+                WHERE task.backup_id = backup.id AND task.task_kind = 'create'
+                ORDER BY task.created_at DESC, task.id DESC
+                LIMIT 1),
+              (SELECT artifact.error
+                 FROM ${databaseTable("backup_artifact")} artifact
+                WHERE artifact.backup_id = backup.id
+                  AND artifact.status = 'failed' AND artifact.error IS NOT NULL
+                ORDER BY artifact.updated_at DESC, artifact.id DESC
+                LIMIT 1)
+            ) AS task_error
        FROM ${databaseTable("backup")} backup
       WHERE backup.id = ?
       LIMIT 1`,
@@ -566,9 +669,32 @@ export const finalBackupStateEffect = Effect.fn(
   return { error: row.task_error, state: "failed" as const }
 })
 
+// Who asked, as `actor` keeps them: the person as they were, and the CLI
+// credential they asked through, or null from a page. A row saved before
+// it kept the credential names none, and was asked for from a page or as
+// its person by the CLI.
+function savedActor(user: AuthenticatedUser, credentialId: string | null) {
+  return JSON.stringify({ ...user, credentialId })
+}
+
+function readActor(saved: unknown): {
+  actor: unknown
+  requestedThrough: string | null
+} {
+  const value = typeof saved === "string" ? JSON.parse(saved) : saved
+  if (!Predicate.isObject(value)) {
+    return { actor: value, requestedThrough: null }
+  }
+  const { credentialId, ...actor } = value as Record<string, unknown>
+  return {
+    actor,
+    requestedThrough: Predicate.isString(credentialId) ? credentialId : null,
+  }
+}
+
 function toResourceDeletion(row: ResourceDeletionRow): ResourceDeletion {
   return {
-    actor: row.actor,
+    ...readActor(row.actor),
     attempt: Number(row.attempt),
     backupId: row.backup_id,
     createdAt: Number(row.created_at),

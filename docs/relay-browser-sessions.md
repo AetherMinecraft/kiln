@@ -77,7 +77,10 @@ challenge that expires in 10 seconds. The browser signs the subprotocol, Relay
 ID, session ID, nonce, challenge expiry, and capability ID. It sends that
 signature with the capability and its public key. The Relay checks the key
 against `keyThumbprint`, verifies the proof, checks the issuer generation and
-revision floors, and admits the socket.
+revision floors, and admits the socket. Consoles speak `kiln-relay-browser.v2`
+and usage `kiln-relay-browser.v1`; a capability is admitted only on its
+operation's subprotocol. The browser sends its subscription right behind the
+auth, and the Relay handles it once the auth is accepted.
 
 A file request signs the capability ID and expiry, the method, root, and
 path, a 32-byte nonce, and `requestedAt`. `requestedAt` must be within 30
@@ -130,8 +133,10 @@ The **issuer generation** applies to a whole pairing. Hearth increments it when
 a Relay is re-paired, disabled, or deleted. It also increments it when a Relay
 reports a lower generation than Hearth last acknowledged, which means the
 Relay's state was rolled back. The Relay refuses capabilities from any other
-generation. Hearth mints v2 capabilities only in a process with a live control
-connection to that Relay, after its generation is in sync. If a pairing's
+generation. Hearth mints capabilities only in a process with a live control
+connection to that Relay, after its generation is in sync. A Relay too old to
+report its generation still connects, so Hearth can update it, but gets no
+capabilities. If a pairing's
 client is updated or revoked on the Relay, every session and transfer from
 that issuer ends.
 
@@ -143,16 +148,24 @@ reconnects only after the next access change.
 If Hearth and the Relay can't reach each other, no revocation gets through,
 but no renewal does either. Open sockets keep their authority for at most 30
 seconds (write) or 60 seconds (read), and file requests stop being admitted
-when their capabilities expire.
+when their capabilities expire: within a minute, or 10 for preview links.
 
 ## Surfaces
 
-| Surface                                     | Channel                      | Actions                                                  |
-| ------------------------------------------- | ---------------------------- | -------------------------------------------------------- |
-| Game server console, commands, completion   | Console socket               | `instance.console.read`, `instance.console.write`        |
-| App, database, Relay, and Kiln service logs | Console socket               | `app.logs.read`, `database.logs.read`, `relay.logs.read` |
-| Game server, App, and database usage        | Resource socket              | `instance.read`, `app.read`, `database.read`             |
-| Files, App data, host files, database dumps | HTTP `/v1/browser/files/...` | `*.files.download`, `*.files.upload`, `database.dump.*`  |
+| Surface                                     | Channel                         | Actions                                                 |
+| ------------------------------------------- | ------------------------------- | ------------------------------------------------------- |
+| Game server console, commands, completion   | Console socket                  | `instance.console.read`, `instance.console.write`       |
+| App, database, Relay, and Kiln service logs | Console socket                  | `instance.logs.read`, `relay.logs.read`                 |
+| Game server, App, and database usage        | Resource socket                 | `instance.read`, `app.read`, `database.read`            |
+| Files, App data, host files, database dumps | HTTP `/v1/browser/files/...`    | `*.files.download`, `*.files.upload`, `database.dump.*` |
+| Audio and video in the Files tab            | HTTP `/v1/browser/previews/...` | `*.files.download`, `database.dump.export`              |
+
+A media player can't sign its requests, so a preview link carries a
+`preview` capability with no proof: it names one file, grants only its
+download action, and is served only as audio or video, inline under a
+sandbox policy. It lasts up to 10 minutes, and revocation floors are kept
+five times that long. Each request checks the person's authorization, and a
+revocation cuts off a preview already playing.
 
 A socket with the same owner as an open one replaces it (1012), so a tab has
 one console and one resource socket per resource; tabs have separate keys.
@@ -197,20 +210,9 @@ falls behind.
 ## One Hearth process
 
 Relay connections, delivery workers, and realtime fan-out live in one
-Hearth process's memory, and v2 issuance needs that process's control
+Hearth process's memory, and issuance needs that process's control
 connection, so Kiln supports one Hearth process. Floors and pending
 deliveries are durable on both sides and survive a restart.
-
-## Version 1 capabilities
-
-Version 1 capabilities are still accepted. They have no login session,
-revision, or generation, Hearth issues them for 60 seconds whatever the action,
-the Relay doesn't cap their lifetime, and they don't renew; only expiry or
-issuer revocation ends one. Hearth issues v2 whenever the caller asks (every
-current caller does) and the Relay reports `browser-capability-v2` plus
-`browser-lease-renewal-v1` (sockets) or `file-request-replay-v1` (files).
-`KILN_BROWSER_CAPABILITY_{CONSOLE,RESOURCES,FILE}_MIN_VERSION=2` stops Hearth
-issuing v1. Don't build on v1; remove it when you touch it.
 
 ## Invariants
 

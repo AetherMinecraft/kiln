@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto"
 import { createWriteStream } from "node:fs"
-import { mkdir, readdir, readFile, stat } from "node:fs/promises"
+import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises"
 import { join } from "node:path"
+import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
 import { createGzip } from "node:zlib"
 
@@ -17,11 +18,13 @@ import { expect, it, vi } from "vite-plus/test"
 vi.mock("./command.js", () => import("./test/docker.js"))
 
 import { BackupManager } from "./backups.js"
+import type { DatabaseDriver } from "./databases.js"
 import { backupArchivePath } from "./backups/destinations/index.js"
 import { TarRestoreFences } from "./backups/tar-restore-journal.js"
 import { DockerEngine } from "./docker-engine.js"
 import { RelayStateStore } from "./effect/state.js"
 import { fakeDocker } from "./test/docker.js"
+import { FakeRestic } from "./test/restic.js"
 import {
   relayHarness,
   TEST_NAMESPACE,
@@ -54,14 +57,41 @@ async function relay() {
 
 const fencesOf = new WeakMap<RelayHarness, TarRestoreFences>()
 
-function backups(harness: RelayHarness, volumes: RelayVolumes) {
+// A database driver whose dump is a few bytes, in place of a database's
+// own client run in its container. `asked` is told as each dump starts.
+function dumping(asked: () => void = () => undefined) {
+  return {
+    backupTarget: async (id: string) => {
+      asked()
+      return { engine: "mysql", id }
+    },
+    process: async () => ({
+      kill: () => undefined,
+      stderr: Readable.from([]),
+      stdout: Readable.from(["-- MySQL dump\n"]),
+      waitFor: async () => 0,
+    }),
+  } as unknown as DatabaseDriver
+}
+
+function backups(
+  harness: RelayHarness,
+  volumes: RelayVolumes,
+  // In place of the Relay's own: Apps whose power a test watches, and a
+  // database driver.
+  instead: {
+    apps?: {
+      isRunning: (id: string) => Promise<boolean>
+      start: (id: string) => Promise<void>
+      stop: (id: string) => Promise<void>
+    }
+    databases?: DatabaseDriver
+  } = {}
+) {
   return Effect.runPromise(
     BackupManager.make({
+      ...(instead.databases ? { databases: instead.databases } : {}),
       apps: {
-        hostFolder: async (id) =>
-          (await harness.apps.list()).some((app) => app.id === id)
-            ? join(await harness.lifecycle.hostDataDirectory(), "apps", id)
-            : null,
         isRunning: async (id) =>
           (await harness.apps.get(id)).containers.some(
             (container) => container.running
@@ -73,8 +103,10 @@ function backups(harness: RelayHarness, volumes: RelayVolumes) {
           await harness.apps.action({ action: "stop", appId: id })
         },
         volumes: (id) => Effect.runPromise(volumes.appVolumeIds(id)),
+        ...instead.apps,
       },
       config: harness.config,
+      hostDataDirectory: async () => harness.config.dataDirectory,
       fences: fencesOf.get(harness)!,
       findInstance: async () => null,
       isInstanceStopped: async () => true,
@@ -346,3 +378,312 @@ async function writeArchive(
     taskId: randomUUID(),
   }
 }
+
+// Stopped together, a volume and the database beside it are of one quiet
+// moment: the database is dumped only once the Apps that use the volume
+// are stopped, and they start again only when both have left. A dump taken
+// as the App runs would not match the files archived while it was stopped.
+it("dumps a database of a stopped batch while the Apps of its volumes are stopped", async () => {
+  const { harness, volumes } = await relay()
+  const volume = kilnVolume()
+  fakeDocker.addContainer({
+    labels: {
+      "kiln.app.id": "a".repeat(12),
+      "kiln.relay.owner": TEST_NAMESPACE,
+      "kiln.resource.kind": "app",
+    },
+    mounts: [{ destination: "/data", source: volume.name, type: "volume" }],
+    name: "site",
+  })
+  let running = true
+  const seen: Array<string> = []
+  const manager = await backups(harness, volumes, {
+    apps: {
+      isRunning: async () => running,
+      start: async () => {
+        running = true
+        seen.push("started")
+      },
+      stop: async () => {
+        running = false
+        seen.push("stopped")
+      },
+    },
+    databases: dumping(() =>
+      seen.push(running ? "dump, running" : "dump, stopped")
+    ),
+  })
+  const batch = { id: randomUUID(), size: 2 }
+  const archive = createInput(
+    { id: volumeId, kind: "volume" },
+    { batch, consistency: "stopped" }
+  )
+  const dump = createInput(
+    { id: "d".repeat(12), kind: "database" },
+    { artifactKind: "database_dump", batch, consistency: "stopped" }
+  )
+
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      yield* manager.enqueue(archive)
+      yield* manager.enqueue(dump)
+      yield* manager.runPending()
+    })
+  )
+
+  expect(seen).toEqual(["stopped", "dump, stopped", "started"])
+  expect(await Effect.runPromise(manager.get(archive.taskId))).toMatchObject({
+    result: { consistency: "stopped" },
+    status: "succeeded",
+  })
+  expect(await Effect.runPromise(manager.get(dump.taskId))).toMatchObject({
+    status: "succeeded",
+  })
+})
+
+// An incremental backup's task for a volume, to a repository kept here.
+function snapshotInput(
+  id: string,
+  options: Partial<BackupCreateTaskInput> = {}
+): BackupTaskInput {
+  return createInput(
+    { id, kind: "volume" },
+    {
+      artifactKind: "restic_snapshot",
+      destination: {
+        kind: "restic",
+        repository: { kind: "local" },
+        repositoryPassword: "repo-secret",
+      },
+      mode: "incremental",
+      ...options,
+    }
+  )
+}
+
+it("backs up a volume incrementally and restores it as it was", async () => {
+  const { harness, volumes } = await relay()
+  const volume = kilnVolume()
+  const before = snapshot(volume)
+  const restic = new FakeRestic(harness.config.dataDirectory)
+  harness.config.resticPath = restic.path
+  const manager = await backups(harness, volumes)
+
+  const created = await runTask(manager, snapshotInput(volumeId))
+  expect(created).toMatchObject({ error: null, status: "succeeded" })
+
+  volume.files.set("pgdata/base/1", "changed")
+  volume.files.set("stray", "written since")
+  volume.symlinks.delete("current")
+  volume.owners.set("", { gid: 0, mode: 0o777, uid: 0 })
+  const restored = await runTask(manager, {
+    backupId: created.backupId,
+    kind: "restore",
+    source: {
+      kind: "restic",
+      repository: { kind: "local" },
+      repositoryPassword: "repo-secret",
+      snapshotId: (created.result as { snapshotId: string }).snapshotId,
+    },
+    target: created.input.target,
+    taskId: randomUUID(),
+  })
+
+  expect(restored).toMatchObject({ error: null, status: "succeeded" })
+  expect(snapshot(volume)).toEqual(before)
+  expect(helpersLeft()).toEqual([])
+})
+
+// The helper has the volume at a folder of its own. A pattern naming that
+// folder would leave out the whole volume, and the backup still succeed.
+it("leaves out only what is in a volume", async () => {
+  const { harness, volumes } = await relay()
+  kilnVolume()
+  const restic = new FakeRestic(harness.config.dataDirectory)
+  harness.config.resticPath = restic.path
+  const manager = await backups(harness, volumes)
+
+  await runTask(
+    manager,
+    snapshotInput(volumeId, { exclude: ["volume", "/cache", "*.log"] })
+  )
+
+  expect(restic.excludes).toEqual(
+    expect.arrayContaining([
+      "/volume/**/volume",
+      "/volume/cache",
+      "/volume/**/*.log",
+    ])
+  )
+  for (const pattern of restic.excludes) {
+    expect(pattern.startsWith("/volume/")).toBe(true)
+  }
+})
+
+// An App, running, whose power and whose volumes' snapshots a test follows.
+async function stoppedSnapshots() {
+  const { harness, volumes } = await relay()
+  const restic = new FakeRestic(harness.config.dataDirectory)
+  harness.config.resticPath = restic.path
+  const seen: Array<string> = []
+  let running = true
+  restic.onBackup = () => {
+    seen.push(running ? "copied, running" : "copied, stopped")
+  }
+  const mounts = [kilnVolume()].map(({ name }) => ({
+    destination: "/data",
+    source: name,
+    type: "volume" as const,
+  }))
+  fakeDocker.addContainer({
+    labels: {
+      "kiln.app.id": "a".repeat(12),
+      "kiln.relay.owner": TEST_NAMESPACE,
+      "kiln.resource.kind": "app",
+    },
+    mounts,
+    name: "site",
+  })
+  const manager = await backups(harness, volumes, {
+    apps: {
+      isRunning: async () => running,
+      start: async () => {
+        running = true
+        seen.push("started")
+      },
+      stop: async () => {
+        running = false
+        seen.push("stopped")
+      },
+    },
+    databases: dumping(() =>
+      seen.push(running ? "dumped, running" : "dumped, stopped")
+    ),
+  })
+  return { harness, manager, restic, seen }
+}
+
+it("starts a stopped volume's App again when its snapshot fails, and keeps none", async () => {
+  const { manager, restic, seen } = await stoppedSnapshots()
+  const follow = restic.onBackup
+  restic.onBackup = (tags) => {
+    follow(tags)
+    if (seen.includes("stopped")) throw new Error("the bucket is gone")
+  }
+
+  const created = await runTask(
+    manager,
+    snapshotInput(volumeId, { consistency: "stopped" })
+  )
+
+  expect(created).toMatchObject({
+    error: expect.stringContaining("the bucket is gone"),
+    status: "failed",
+  })
+  expect(seen.at(-1)).toBe("started")
+  expect(restic.snapshots).toEqual([])
+})
+
+// A Relay that stopped midway runs the whole batch again. What it stored
+// before is of another stopped window than the rest will be.
+it("takes a stopped batch's snapshots again after the Relay restarts", async () => {
+  const { harness, manager, restic, seen } = await stoppedSnapshots()
+  const batch = { id: randomUUID(), size: 2 }
+  const files = snapshotInput(volumeId, { batch, consistency: "stopped" })
+  const dump = createInput(
+    { id: "d".repeat(12), kind: "database" },
+    { artifactKind: "database_dump", batch, consistency: "stopped" }
+  )
+  await writeFile(
+    join(harness.config.dataDirectory, "fake-restic.json"),
+    JSON.stringify([
+      {
+        id: "0ld00000",
+        tags: [`task:${files.taskId}`, `backup:${files.backupId}`],
+        volume: { directories: [], files: [], owners: [], symlinks: [] },
+      },
+    ])
+  )
+
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      yield* manager.enqueue(dump)
+      yield* manager.enqueue(files)
+      yield* manager.runPending()
+    })
+  )
+
+  const ended = await Effect.runPromise(manager.get(files.taskId))
+  expect(ended).toMatchObject({ error: null, status: "succeeded" })
+  // The database waits to be dumped until the volume is stored first.
+  expect(seen[0]).toBe("copied, running")
+  expect(seen[1]).toBe("stopped")
+  expect(seen.slice(2, 4).sort()).toEqual([
+    "copied, stopped",
+    "dumped, stopped",
+  ])
+  expect(seen.slice(4)).toEqual(["started"])
+  expect(restic.snapshots.map(({ id }) => id)).toEqual([
+    (ended!.result as { snapshotId: string }).snapshotId,
+  ])
+})
+
+// A schedule names the volumes its App used when it was last sent. One
+// that is gone by the time it runs is that backup's failure alone: the
+// rest of the batch is still taken, its Apps stopped once and started again.
+it("fails only the backup of a volume that is gone from a stopped batch", async () => {
+  const { harness, volumes } = await relay()
+  const volume = kilnVolume()
+  fakeDocker.addContainer({
+    labels: {
+      "kiln.app.id": "a".repeat(12),
+      "kiln.relay.owner": TEST_NAMESPACE,
+      "kiln.resource.kind": "app",
+    },
+    mounts: [{ destination: "/data", source: volume.name, type: "volume" }],
+    name: "site",
+  })
+  let running = true
+  const seen: Array<string> = []
+  const manager = await backups(harness, volumes, {
+    apps: {
+      isRunning: async () => running,
+      start: async () => {
+        running = true
+        seen.push("started")
+      },
+      stop: async () => {
+        running = false
+        seen.push("stopped")
+      },
+    },
+  })
+  const batch = { id: randomUUID(), size: 2 }
+  const kept = createInput(
+    { id: volumeId, kind: "volume" },
+    { batch, consistency: "stopped" }
+  )
+  const gone = createInput(
+    { id: "9".repeat(40), kind: "volume" },
+    { batch, consistency: "stopped" }
+  )
+
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      // The one that is gone first, so it is the one the batch starts from.
+      yield* manager.enqueue(gone)
+      yield* manager.enqueue(kept)
+      yield* manager.runPending()
+    })
+  )
+
+  expect(await Effect.runPromise(manager.get(gone.taskId))).toMatchObject({
+    error: "The volume no longer exists on this Relay",
+    status: "failed",
+  })
+  expect(await Effect.runPromise(manager.get(kept.taskId))).toMatchObject({
+    result: { consistency: "stopped" },
+    status: "succeeded",
+  })
+  expect(seen).toEqual(["stopped", "started"])
+})

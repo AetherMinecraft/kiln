@@ -77,6 +77,9 @@ export interface FakeContainer {
   labels: Record<string, string>
   env: Record<string, string>
   cmd: Array<string>
+  entrypoint: Array<string>
+  /** Attached to before it started, for what its program prints. */
+  attached: Duplex | null
   tty: boolean
   openStdin: boolean
   restartPolicy: string
@@ -93,6 +96,8 @@ export interface FakeContainer {
   healthCheck: boolean
   state: {
     running: boolean
+    /** Frozen by `docker pause`: still running, its ports still bound. */
+    paused?: boolean
     restarting: boolean
     exitCode: number
     oomKilled: boolean
@@ -237,6 +242,15 @@ export class FakeDocker {
    * stderr; they exit with code 1.
    */
   readonly programFailures = new Map<string, string>()
+  /** Programs a test runs in place of a container's entrypoint, by its name. */
+  readonly entrypoints = new Map<
+    string,
+    (
+      container: FakeContainer
+    ) => Promise<{ exitCode: number; stderr?: string; stdout?: string }>
+  >()
+  /** Whether the kernel has legacy iptables, or only nftables. */
+  legacyIptables = true
   /**
    * Programs whose exec stream Docker breaks with an error frame (as it does
    * for an error it hits after answering) instead of their output; for a
@@ -326,6 +340,8 @@ export class FakeDocker {
     this.#repoDigests.clear()
     this.unhealthyImages.clear()
     this.programFailures.clear()
+    this.entrypoints.clear()
+    this.legacyIptables = true
     this.streamErrors.clear()
     this.tailscale.controlPlaneReachable = true
     this.tailscale.machines.clear()
@@ -404,6 +420,8 @@ export class FakeDocker {
       autoRemove: false,
       volumesFrom: [],
       runOnce: null,
+      entrypoint: [],
+      attached: null,
       logs: [],
       stdin: "",
       processes: [],
@@ -476,11 +494,6 @@ export class FakeDocker {
     container.state.oomKilled = exit.oomKilled ?? false
     container.state.finishedAt = this.#timestamp()
     this.#endExecs(container)
-  }
-
-  /** Simulates Docker or the host restarting the container's process. */
-  restartProcess(containerName: string): void {
-    this.#start(this.#requiredContainer(containerName))
   }
 
   /** Pauses the next matching operation until the test releases it. */
@@ -633,6 +646,15 @@ export class FakeDocker {
           }>
         }
       >
+    }
+    for (const network of Object.values(definition.networks ?? {})) {
+      if (
+        network?.external &&
+        network.name &&
+        !this.networks.has(network.name)
+      ) {
+        throw new Error(`External network ${network.name} not found`)
+      }
     }
     for (const container of this.containers.values()) {
       if (container.labels["com.docker.compose.project"] === project) {
@@ -845,9 +867,14 @@ export class FakeDocker {
         Env: Object.entries(container.env).map(
           ([name, value]) => `${name}=${value}`
         ),
-        ExposedPorts: Object.fromEntries(
-          Object.keys(container.portBindings).map((port) => [port, {}])
-        ),
+        // What its image exposes, and what it publishes.
+        ExposedPorts: {
+          ...(this.imageConfigs.get(this.#imageKey(container.image) ?? "")
+            ?.ExposedPorts as Record<string, object> | undefined),
+          ...Object.fromEntries(
+            Object.keys(container.portBindings).map((port) => [port, {}])
+          ),
+        },
         Hostname: container.hostname,
         Image: container.image,
         Labels: container.labels,
@@ -1013,6 +1040,7 @@ export class FakeDocker {
   #createContainer(input: {
     autoRemove: boolean
     cmd: Array<string>
+    entrypoint: Array<string>
     hostname: string | undefined
     volumesFrom: Array<string>
     env: Record<string, string>
@@ -1061,6 +1089,7 @@ export class FakeDocker {
     })
     container.portBindings = input.portBindings
     container.cmd = input.cmd
+    container.entrypoint = input.entrypoint
     // Docker names a container's host after its ID when it isn't given one.
     container.hostname = input.hostname || container.id.slice(0, 12)
     container.volumesFrom = input.volumesFrom
@@ -1155,6 +1184,14 @@ export class FakeDocker {
   }
 
   #start(container: FakeContainer): void {
+    const program = this.entrypoints.get(container.entrypoint[0] ?? "")
+    if (program) {
+      container.state.running = true
+      container.state.startedAt = this.#timestamp()
+      container.starts += 1
+      setImmediate(() => void this.#runEntrypoint(container, program))
+      return
+    }
     if (container.cmd.some((argument) => TAR_HELPER.test(argument))) {
       container.state.running = true
       container.state.startedAt = this.#timestamp()
@@ -1190,6 +1227,19 @@ export class FakeDocker {
         })
       }
     }
+  }
+
+  async #runEntrypoint(
+    container: FakeContainer,
+    program: (
+      container: FakeContainer
+    ) => Promise<{ exitCode: number; stderr?: string; stdout?: string }>
+  ): Promise<void> {
+    const ran = await program(container)
+    if (ran.stdout) container.attached?.write(frame(1, Buffer.from(ran.stdout)))
+    if (ran.stderr) container.attached?.write(frame(2, Buffer.from(ran.stderr)))
+    container.attached?.end()
+    this.#stop(container, ran.exitCode)
   }
 
   /**
@@ -1248,8 +1298,12 @@ export class FakeDocker {
   }
 
   async #archiveFile(mount: FakeMount, path: string): Promise<Buffer> {
-    const content =
-      mount.type === "bind"
+    const folder =
+      mount.type === "volume" &&
+      this.volumes.get(mount.source)?.directories.has(path)
+    const content = folder
+      ? null
+      : mount.type === "bind"
         ? await readFile(join(mount.source, path))
         : (() => {
             const volume = this.volumes.get(mount.source)
@@ -1266,7 +1320,19 @@ export class FakeDocker {
       pack.on("end", () => resolve(Buffer.concat(chunks)))
       pack.on("error", reject)
     })
-    pack.entry({ name: posix.basename(path), type: "file" }, content)
+    if (content) {
+      pack.entry({ name: posix.basename(path), type: "file" }, content)
+    } else {
+      const owner = this.volumes.get(mount.source)?.owners.get(path)
+      pack.entry({
+        gid: 0,
+        mode: 0o755,
+        uid: 0,
+        ...owner,
+        name: `${posix.basename(path)}/`,
+        type: "directory",
+      })
+    }
     pack.finalize()
     return done
   }
@@ -1520,6 +1586,14 @@ export class FakeDocker {
       return ""
     }
     if (program === "iptables") {
+      if (!this.legacyIptables) {
+        throw new DockerFailure(
+          "iptables v1.8.11 (legacy): can't initialize iptables table `filter': Table does not exist (do you need to insmod?)"
+        )
+      }
+      return iptables(container.firewall, programArguments)
+    }
+    if (program === "iptables-nft") {
       return iptables(container.firewall, programArguments)
     }
     if (program === "tailscale") {
@@ -1787,6 +1861,42 @@ export class FakeDocker {
         Labels: volume.labels,
         Name: volume.name,
       })
+    }
+    // A file's stat under a volume a container mounts, as Docker answers
+    // before archiving a path.
+    if (
+      method === "HEAD" &&
+      (parameters = route(/^\/containers\/([^/]+)\/archive$/u))
+    ) {
+      const target = this.#requiredContainer(parameters[0] ?? "")
+      const path = url.searchParams.get("path") ?? ""
+      const under = target.mounts.find(
+        (entry) =>
+          entry.type === "volume" && path.startsWith(`${entry.destination}/`)
+      )
+      if (!under) return this.#unsupported(`HEAD archive ${path}`)
+      const file = this.volumes
+        .get(under.source)
+        ?.files.get(path.slice(under.destination.length + 1))
+      if (file === undefined) {
+        throw new DockerFailure(`Could not find the file ${path}`, 404)
+      }
+      const stat = Buffer.from(
+        JSON.stringify({
+          linkTarget: "",
+          mode: 0o644,
+          mtime: new Date(0).toISOString(),
+          name: posix.basename(path),
+          size: Buffer.byteLength(file),
+        })
+      ).toString("base64")
+      return {
+        kind: "stream",
+        write: (response) => {
+          response.writeHead(200, { "X-Docker-Container-Path-Stat": stat })
+          response.end()
+        },
+      }
     }
     if (
       (method === "GET" || method === "PUT") &&
@@ -2387,6 +2497,7 @@ export class FakeDocker {
     return this.#createContainer({
       autoRemove: host.AutoRemove ?? false,
       cmd: body.Cmd ?? [],
+      entrypoint: body.Entrypoint ?? [],
       hostname: body.Hostname,
       volumesFrom: host.VolumesFrom ?? [],
       env: Object.fromEntries(
@@ -2461,6 +2572,14 @@ export class FakeDocker {
         this.#finishRunOnce(container)
       })
       socket.on("error", () => undefined)
+      return
+    }
+    if (container && this.entrypoints.has(container.entrypoint[0] ?? "")) {
+      socket.write(
+        "HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.multiplexed-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n"
+      )
+      socket.on("error", () => undefined)
+      container.attached = socket
       return
     }
     if (!container?.state.running) {
@@ -2719,6 +2838,7 @@ export async function commandLines(
 
 interface CreateBody {
   Cmd?: Array<string> | null
+  Entrypoint?: Array<string> | null
   Env?: Array<string> | null
   Healthcheck?: { Test?: Array<string> }
   Hostname?: string
@@ -2909,7 +3029,9 @@ function containerSummary(container: FakeContainer): Record<string, unknown> {
       )
     }),
     State: container.state.running
-      ? "running"
+      ? container.state.paused
+        ? "paused"
+        : "running"
       : container.state.startedAt === NEVER
         ? "created"
         : "exited",
@@ -2946,7 +3068,8 @@ function unixMilliseconds(value: string): number {
   return Number(seconds) * 1_000 + Number(fraction.padEnd(9, "0").slice(0, 3))
 }
 
-const TAR_HELPER = /(?:^|\/)tar-restore-helper\.(?:mjs|js|ts)$/u
+// The role of the Relay executable a restore helper runs.
+const TAR_HELPER = /^tar-restore-helper$/u
 
 // The restore helper's steps, on a modelled volume; see
 // `../backups/tar-restore-steps.ts`, which they follow.
@@ -2993,13 +3116,16 @@ function fakeTarRestoreStep(
     each((path) => path !== "" && !inStaging(path) && remove(path))
     return
   }
-  if (step !== "install") throw new Error(`Unknown step ${step}`)
-  const prefix = `${staging}/`
+  if (step !== "install" && step !== "unwrap") {
+    throw new Error(`Unknown step ${step}`)
+  }
+  const prefix = step === "unwrap" ? `${staging}/volume/` : `${staging}/`
+  const up = step === "unwrap" ? `${staging}/` : ""
   const move = <V>(map: Map<string, V>) => {
     for (const [path, value] of Array.from(map)) {
       if (!path.startsWith(prefix)) continue
       map.delete(path)
-      map.set(path.slice(prefix.length), value)
+      map.set(`${up}${path.slice(prefix.length)}`, value)
     }
   }
   move(volume.files)
@@ -3009,9 +3135,9 @@ function fakeTarRestoreStep(
   for (const path of Array.from(volume.directories)) {
     if (!path.startsWith(prefix)) continue
     volume.directories.delete(path)
-    volume.directories.add(path.slice(prefix.length))
+    volume.directories.add(`${up}${path.slice(prefix.length)}`)
   }
-  remove(staging)
+  remove(step === "unwrap" ? `${staging}/volume` : staging)
   if (owner) volume.owners.set("", owner)
 }
 

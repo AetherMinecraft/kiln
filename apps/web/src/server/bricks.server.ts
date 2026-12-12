@@ -4,6 +4,7 @@ import {
   relayInstanceSchema,
   relaySnapshotSchema,
 } from "@workspace/contracts"
+import { ResourceNotFoundError, StateConflictError } from "@/effect/errors"
 import type { z } from "zod"
 
 import { runAppEffect } from "@/effect/runtime"
@@ -35,7 +36,11 @@ export async function getInstanceStartupHandler(
   const instance = snapshot.instances.find(
     (candidate) => candidate.id === data.instanceId
   )
-  if (!instance) throw new Error("Instance not found")
+  if (!instance)
+    throw ResourceNotFoundError.make({
+      message: "Instance not found",
+      resource: "instance",
+    })
   const { brick, brickSource } = await loadInstanceRecipe(relay, instance)
   const variables = hydrateBrickVariables(brick, instance.variables)
   return {
@@ -52,7 +57,7 @@ export async function loadInstanceRecipe(
 ) {
   let brickSource = instance.brickSource
   if (!brickSource) {
-    throw new Error("This server has no Brick recipe")
+    throw new StateConflictError({ message: "This server has no Brick recipe" })
   }
   const brick = await hydrateBrickIcon(
     brickSchema.parse(
@@ -84,4 +89,23 @@ export async function requestRelay(
     "relay.json",
     relayJsonEffect(relay, path, (input) => input, init, timeout, subject)
   )
+}
+
+/** A game server as its Relay has it now. */
+export async function requiredRelayInstance(
+  relay: PersistedRelay,
+  instanceId: string
+) {
+  const snapshot = relaySnapshotSchema.parse(
+    await requestRelay(relay, "/v1/snapshot")
+  )
+  const instance = snapshot.instances.find(
+    (candidate) => candidate.id === instanceId
+  )
+  if (!instance)
+    throw ResourceNotFoundError.make({
+      message: "Instance not found",
+      resource: "instance",
+    })
+  return instance
 }

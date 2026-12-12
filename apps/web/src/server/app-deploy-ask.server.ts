@@ -5,6 +5,8 @@ import { resourceOperation } from "@/server/resource-operation.server"
 
 export interface AppDeployAsk {
   appId: string
+  /** A new App's first deploy waits for its Relay to provision it. */
+  awaitProvisioning?: boolean
   /** A redeploy's commit, and the repository it was of. */
   commit?: { sha: string; source: string }
   /** A redeploy's digest, and the image it was of. */
@@ -27,15 +29,20 @@ export const askAppDeploy = resourceOperation({
   id: (input: AppDeployAsk) => input.appId,
   name: "app.deploy.ask",
   doing: "Asking this App to deploy",
-  permission: () => "app.manage",
+  permission: () => "instance.deploy",
   lock: "shared",
-  run: async (user, input) => {
-    const { relay } = await authorizedAppFor(user, input, "app.manage")
+  run: async (user, input, subject) => {
+    const { relay } = await authorizedAppFor(user, input, "instance.deploy")
     const { askAppDeploymentEffect } =
       await import("@/lib/app-deployments.server")
     await runAppEffect(
       "apps.deploy.ask",
-      askAppDeploymentEffect({ ...input, relayId: relay.id, userId: user.id })
+      askAppDeploymentEffect({
+        ...input,
+        relayId: relay.id,
+        subject,
+        userId: user.id,
+      })
     )
     return { queued: true as const }
   },

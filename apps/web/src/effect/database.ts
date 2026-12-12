@@ -6,7 +6,6 @@ import {
   Effect,
   Exit,
   Layer,
-  Redacted,
   Scope,
   ScopedCache,
 } from "effect"
@@ -63,11 +62,15 @@ export function databaseClientConfig(
     port: config.port,
     database: config.database,
     username: config.user,
-    password: Redacted.make(config.password),
+    password: config.password,
     maxConnections,
     // Kiln stores times as UTC epoch milliseconds. better-auth's DATETIME
     // columns hold UTC too; mysql2 reads and writes their JS Dates as UTC.
     poolConfig: { connectTimeout: 2_000, timezone: "Z" },
+    // The client puts its host and database name on every query span, after
+    // which these win. They can name the operator's network or install
+    // namespace, so spans carry fixed values instead.
+    spanAttributes: { "server.address": "database", "db.namespace": "kiln" },
   }
 }
 

@@ -19,10 +19,6 @@ import {
   isAuditedRelayControlOperation,
   relayAuthenticationWindowMs,
   relayBackupFailureCodesV1Feature,
-  relayWebRouteOptionsV1Feature,
-  relayBrowserCapabilityV2Feature,
-  relayBrowserLeaseRenewalV1Feature,
-  relayFileRequestReplayV1Feature,
   relayAuthChallengeTranscript,
   relayAuthResponseTranscript,
   relayControlDeadlineMs,
@@ -32,8 +28,6 @@ import {
   RelayOperationLookupSchema,
   relayControlRequestTimeoutMs,
   relayControlProtocol,
-  relayControlDialV1Feature,
-  relayVolumesV1Feature,
   relayDialCloseCodes,
   relaySnapshotControlDelta,
   relaySnapshotDeltaFeature,
@@ -53,7 +47,11 @@ import type {
   RelaySnapshotDelta,
   RelaySystemUpdate,
 } from "@workspace/contracts"
-import { hearthDatabaseTerminalOutputSchema } from "@workspace/contracts"
+import {
+  backupRepositoryAccessRequestSchema,
+  hearthTerminalOutputSchema,
+} from "@workspace/contracts"
+import { scheduledBucketBackupRequestSchema } from "@workspace/contracts/schedules"
 
 import {
   hearthDialUrl,
@@ -66,6 +64,7 @@ import { RelayUnavailableError } from "@/effect/errors"
 import { loadedKilnInstallationId } from "@/effect/installation"
 import {
   forkAppEffect,
+  forkAppWorker,
   forkAppEffectInTrace,
   logAppEvent,
   reportAppError,
@@ -77,9 +76,14 @@ import type { RelayConnectionCredentials } from "@/lib/relay-registry"
 import { resolveSftpAuthorization } from "@/lib/sftp-authorization"
 import { relayControlFailureError } from "@/lib/relay-control-errors"
 import { publishRealtimeChange } from "@/lib/realtime-source.server"
+import { CurrentOperation } from "@/operations/current"
+import { shownInActivity } from "@/lib/activity"
+import { publishActivity } from "@/lib/activity-realtime.server"
 import { relayPausedError } from "@/lib/relay-availability"
 import {
   countHearthRefusal,
+  recordRelayConnectionDrop,
+  recordRelayConnectionRestored,
   recordRelayRequest,
   type RelayConnectionCapacity,
 } from "@/lib/relay-metrics"
@@ -154,11 +158,9 @@ export interface RelayRequestFrame {
   readonly journal?: RelayJournal | undefined
   /**
    * The Hearth operation it's a step of, and which step, for the Relay's
-   * traces and audit.
+   * traces and audit. Left out, it's the operation it's sent in, if any.
    */
-  readonly parent?:
-    | { readonly operationId: string; readonly step: string }
-    | undefined
+  readonly parent?: RelayControlRequest["parent"]
 }
 
 /**
@@ -216,7 +218,7 @@ export async function relayRpc(
         operationId,
         ...(Result.isSuccess(result)
           ? { outcome: "succeeded" }
-          : auditFailure(result.failure)),
+          : hearthAudit.relayChangeFailure(result.failure)),
       })
     )
   }
@@ -232,12 +234,10 @@ function connectionFor(relay: RelayEndpoint): RelayConnection {
   // instanceof lets old and new module generations continuously evict each
   // other while long-lived requests are still active.
   if (connection && !connection.matches(effectiveRelay)) {
-    const previous = connection.endpoint
     connection.close()
+    // The addresses stay out: logs are exported.
     logAppEvent("warning", "Relay's address changed, so Hearth reconnects", {
       "kiln.relay.id": relay.id,
-      "kiln.relay.control.endpoint": `${formatHost(effectiveRelay.hostname)}:${effectiveRelay.port}`,
-      "kiln.relay.control.previous_endpoint": previous,
     })
     connections.delete(relay.id)
     connection = undefined
@@ -270,8 +270,14 @@ function checkRelayChallenge(
   ) {
     throw new Error("Relay challenge isn't for this connection")
   }
+  // A Relay not yet updated to instance IDs names itself by its
+  // fingerprint, and connects only so Hearth can update it.
+  const named =
+    challenge.relayId === relayId ||
+    (credentials.relayFingerprint !== null &&
+      challenge.relayId === credentials.relayFingerprint)
   if (
-    challenge.relayId !== relayId ||
+    !named ||
     !verify(
       null,
       Buffer.from(relayAuthChallengeTranscript(challenge)),
@@ -284,6 +290,22 @@ function checkRelayChallenge(
 }
 
 /**
+ * Which way a control connection the Relay opened came in, as its session's
+ * logs say: through Cloudflare, the request and data centre. Addresses are
+ * left out, since logs are exported.
+ */
+export interface RelayControlIngress {
+  readonly "kiln.relay.control.cf_colo": string | null
+  readonly "kiln.relay.control.cf_ray": string | null
+}
+
+// A connection Hearth opened.
+const hearthOpened: RelayControlIngress = {
+  "kiln.relay.control.cf_colo": null,
+  "kiln.relay.control.cf_ray": null,
+}
+
+/**
  * Takes a control connection a Relay opened to this Hearth, once its
  * challenge for Hearth's `nonce` arrived, unless Hearth keeps the one it
  * has (see `RelayConnection.adopt`).
@@ -292,9 +314,10 @@ export function adoptRelayControlSocket(
   relay: RelayEndpoint,
   socket: WebSocket,
   challenge: RelayAuthChallenge,
-  nonce: string
+  nonce: string,
+  ingress: RelayControlIngress
 ): Promise<void> {
-  return connectionFor(relay).adopt(socket, challenge, nonce)
+  return connectionFor(relay).adopt(socket, challenge, nonce, ingress)
 }
 
 /**
@@ -306,11 +329,6 @@ export function relayConnectionOpener(
 ): RelayControlDirection | null {
   const connection = connections.get(relayId)
   return connection?.state.status === "authenticated" ? connection.opener : null
-}
-
-/** Whether the Relay said it can open the control connection itself. */
-export function relayConnectionDials(relayId: string): boolean {
-  return connections.get(relayId)?.relayDials ?? false
 }
 
 /**
@@ -345,25 +363,29 @@ async function relaySend(
   frame: RelayRequestFrame
 ): Promise<unknown> {
   const connection = connectionFor(relay)
-  const result = await runAppEffect(
+  const { result, sentFor } = await runAppEffect(
     `relay.rpc.${operation}`,
-    connection.request(
-      operation,
-      payload,
-      timeoutMs,
-      subject,
-      frame.operationId,
-      frame
-    ),
+    Effect.all({
+      result: connection.request(
+        operation,
+        payload,
+        timeoutMs,
+        subject,
+        frame.operationId,
+        frame
+      ),
+      sentFor: CurrentOperation,
+    }),
     { signal }
   )
-  if (subject && isAuditedRelayControlOperation(operation)) {
-    publishRealtimeChange({
-      audience: { kind: "relays", relayIds: [relay.id] },
-      scope: { relayId: relay.id },
-      topics: ["activity"],
-      type: "hearth.invalidate",
-    })
+  // A change Activity shows by Hearth's record of it is told of once that
+  // is written, so a page never shows the request alone meanwhile.
+  if (
+    subject &&
+    isAuditedRelayControlOperation(operation) &&
+    !(sentFor && shownInActivity(sentFor.name))
+  ) {
+    publishActivity(relay.id)
   }
   return result
 }
@@ -374,6 +396,19 @@ export function isRelayUpdating(relayId: string): boolean {
     reported?.expired === undefined &&
     reported?.updates.some(isRunningRelayUpdate) === true
   )
+}
+
+/** Whether a Relay reports Hearth's own update running. */
+export function isHearthUpdating(): boolean {
+  for (const reported of relayUpdates.values()) {
+    if (
+      reported.expired === undefined &&
+      reported.updates.some(isRunningHearthUpdate)
+    ) {
+      return true
+    }
+  }
+  return false
 }
 
 /**
@@ -402,6 +437,7 @@ export function relayUpdateReportState(
 
 function rememberRelayUpdates(relayId: string, node: RelayNode): void {
   const wasUpdating = isRelayUpdating(relayId)
+  const wasHearthUpdating = isHearthUpdating()
   const previous = relayUpdates.get(relayId)
   clearTimeout(previous?.expiry)
   if (node.updates) {
@@ -410,16 +446,26 @@ function rememberRelayUpdates(relayId: string, node: RelayNode): void {
     relayUpdates.delete(relayId)
   }
   if (isRelayUpdating(relayId) !== wasUpdating) publishRelayState(relayId)
+  if (isHearthUpdating() !== wasHearthUpdating) publishHearthUpdateState()
 }
 
-// A Relay that goes away mid-update stops counting as updating after a
-// while, and that is announced then.
+// A Relay that goes away mid-update, its own or Hearth's, stops counting as
+// updating after a while, and that is announced then.
 function noteRelayUpdatesAbsent(relayId: string): void {
   const reported = relayUpdates.get(relayId)
-  if (!reported || reported.expiry || !isRelayUpdating(relayId)) return
+  if (
+    !reported ||
+    reported.expiry ||
+    (!isRelayUpdating(relayId) &&
+      !reported.updates.some(isRunningHearthUpdate))
+  ) {
+    return
+  }
   reported.expiry = setTimeout(() => {
+    const wasHearthUpdating = isHearthUpdating()
     reported.expired = true
     if (relayUpdates.get(relayId) === reported) publishRelayState(relayId)
+    if (isHearthUpdating() !== wasHearthUpdating) publishHearthUpdateState()
   }, ABSENT_RELAY_UPDATE_MS)
   reported.expiry.unref()
 }
@@ -435,6 +481,10 @@ function isRunningRelayUpdate(update: RelaySystemUpdate): boolean {
   return update.component === "relay" && update.status === "running"
 }
 
+function isRunningHearthUpdate(update: RelaySystemUpdate): boolean {
+  return update.component === "hearth" && update.status === "running"
+}
+
 function publishRelayState(relayId: string): void {
   publishRealtimeChange({
     relayId,
@@ -445,6 +495,25 @@ function publishRelayState(relayId: string): void {
     type: "relay.state",
     updating: isRelayUpdating(relayId),
   })
+  publishRelayUpdateIndicator(relayId)
+}
+
+// The sidebar's update button follows each Relay's update, version and
+// reachability, and Hearth's own update for admins.
+function publishRelayUpdateIndicator(relayId: string): void {
+  publishRealtimeChange({
+    audience: { kind: "relays", relayIds: [relayId] },
+    topics: ["updates"],
+    type: "hearth.invalidate",
+  })
+}
+
+function publishHearthUpdateState(): void {
+  publishRealtimeChange({
+    audience: { kind: "platform-admins" },
+    topics: ["updates"],
+    type: "hearth.invalidate",
+  })
 }
 
 /**
@@ -454,6 +523,11 @@ function publishRelayState(relayId: string): void {
  */
 export function relayConnectionFailing(relayId: string): boolean {
   return connections.get(relayId)?.failing ?? false
+}
+
+/** Whether this process is connected to the Relay and authenticated. */
+export function relayConnected(relayId: string): boolean {
+  return connections.get(relayId)?.state.status === "authenticated"
 }
 
 export function relayConnectionState(relayId: string): RelayConnectionState {
@@ -524,6 +598,23 @@ export function relayConnectionsCapacity(): ReadonlyArray<RelayConnectionCapacit
   }))
 }
 
+/** What Hearth keeps in memory for its Relays, for its metrics. */
+export function relayConnectionEntries(): {
+  readonly connections: number
+  readonly snapshotInstances: number
+  readonly updates: number
+} {
+  let snapshotInstances = 0
+  for (const connection of connections.values()) {
+    snapshotInstances += connection.heldSnapshotInstances
+  }
+  return {
+    connections: connections.size,
+    snapshotInstances,
+    updates: relayUpdates.size,
+  }
+}
+
 export function relayConnectionInstances(
   relayId: string
 ): ReadonlyArray<RelaySnapshot["instances"][number]> | null {
@@ -545,8 +636,12 @@ export function relayConnectionBrowserMetadata(
   return connections.get(relayId)?.browserMetadata ?? null
 }
 
-export function relayConnectionFeatures(relayId: string): ReadonlySet<string> {
-  return connections.get(relayId)?.features ?? new Set()
+/**
+ * Whether this process is connected to the Relay and it takes browser
+ * capabilities and authorization revisions.
+ */
+export function relayBrowserAuthorizationConnected(relayId: string): boolean {
+  return connections.get(relayId)?.browserAuthorization ?? false
 }
 
 export function relayBrowserAuthorizationReady(
@@ -556,7 +651,7 @@ export function relayBrowserAuthorizationReady(
   const connection = connections.get(relayId)
   return connection
     ? connection.ensureBrowserAuthorizationReady(minimumIssuerGeneration)
-    : Promise.reject(new Error("Relay browser authorization is not connected"))
+    : Promise.reject(browserAuthorizationNotConnected())
 }
 
 /**
@@ -578,6 +673,11 @@ export function relayVolumeReferencesState(
  */
 export function reconnectRelayConnections(): void {
   for (const connection of connections.values()) connection.reconnect()
+}
+
+/** Reconnects to one Relay, as once it takes this Kiln's installation ID. */
+export function reconnectRelayConnection(relayId: string): void {
+  connections.get(relayId)?.reconnect()
 }
 
 export function closeRelayConnection(relayId: string): void {
@@ -622,17 +722,18 @@ class RelayConnection {
   #recordedVersion: string | null = null
   #recordingVersion = false
   #eventSequence = 0
-  #features = new Set<string>()
   // The journal the Relay keeps this Hearth's changes in (`auth.ready`).
   #journalId: string | null = null
-  // Whether the Relay said it can dial Hearth.
-  #relayDials = false
+  // Whether the Relay reported its browser issuer generation, and so takes
+  // browser capabilities and authorization revisions.
+  #browserAuthorization = false
   #browserAuthorizationAdvance: Promise<number> | null = null
   #browserAuthorizationReadiness: BrowserAuthorizationReadiness | null = null
   #browserIssuerGeneration = 0
   #relay: RelayEndpoint
   #reconnectFiber: Fiber.Fiber<void, unknown> | null = null
   #auditFiber: Fiber.Fiber<void, unknown> | null = null
+  #storageFiber: Fiber.Fiber<void, never> | null = null
   // Sending the Relay every App's configured volumes, again until it takes
   // them, on each connection.
   #volumeReferencesFiber: Fiber.Fiber<void, unknown> | null = null
@@ -653,6 +754,7 @@ class RelayConnection {
   #dropped: {
     readonly at: number
     readonly cause: string
+    readonly opener: RelayControlDirection
     readonly sessionId: string | null
   } | null = null
   // Whether this Hearth wants the Relay paused, and what the Relay last
@@ -668,6 +770,15 @@ class RelayConnection {
   #socket: WebSocket | null = null
   // Who opened the socket: Hearth, or the Relay dialing out to Hearth.
   #opener: RelayControlDirection = "hearth"
+  // Which way the socket came in, when the Relay opened it.
+  #ingress: RelayControlIngress = hearthOpened
+  // Who opened the last session that authenticated, and which way it came
+  // in, for its logs: a socket taking its place that fails before it's up
+  // doesn't lend the session it ends its own.
+  #session: {
+    readonly ingress: RelayControlIngress
+    readonly opener: RelayControlDirection
+  } = { ingress: hearthOpened, opener: "hearth" }
   // Which of the two this Hearth keeps when both can connect.
   #preference: RelayControlDirection
   // Set while the connection moves to another socket, which isn't the
@@ -686,11 +797,6 @@ class RelayConnection {
 
   get opener(): RelayControlDirection {
     return this.#opener
-  }
-
-  /** Whether the Relay said, on its last connection, that it can dial. */
-  get relayDials(): boolean {
-    return this.#relayDials
   }
 
   // Once per connection, the first time the Relay says where it is.
@@ -726,7 +832,8 @@ class RelayConnection {
   adopt(
     socket: WebSocket,
     challenge: RelayAuthChallenge,
-    nonce: string
+    nonce: string,
+    ingress: RelayControlIngress
   ): Promise<void> {
     if (this.#closed) {
       socket.close(1001, "Hearth connection closed")
@@ -755,7 +862,7 @@ class RelayConnection {
           },
           onSuccess: () => {
             if (socket.readyState === WebSocket.OPEN) {
-              this.#takeDialed(socket, challenge, nonce)
+              this.#takeDialed(socket, challenge, nonce, ingress)
             }
           },
         })
@@ -766,7 +873,8 @@ class RelayConnection {
   #takeDialed(
     socket: WebSocket,
     challenge: RelayAuthChallenge,
-    nonce: string
+    nonce: string,
+    ingress: RelayControlIngress
   ): void {
     if (this.#closed) {
       socket.close(1001, "Hearth connection closed")
@@ -824,7 +932,7 @@ class RelayConnection {
     }
     this.#forkConnecting(
       "relay.connection.adopt",
-      this.#adoptEffect(socket, challenge, nonce)
+      this.#adoptEffect(socket, challenge, nonce, ingress)
     )
   }
 
@@ -953,7 +1061,9 @@ class RelayConnection {
         ),
         Effect.tap((recorded) =>
           Effect.sync(() => {
+            const changed = recorded !== this.#recordedVersion
             this.#recordedVersion = recorded
+            if (changed) publishRelayUpdateIndicator(id)
           })
         ),
         Effect.catchCause((cause) =>
@@ -998,6 +1108,14 @@ class RelayConnection {
       : null
   }
 
+  /**
+   * Instances in the snapshot Hearth holds, whether or not the connection is
+   * authenticated now, for Hearth's metrics.
+   */
+  get heldSnapshotInstances(): number {
+    return this.#pushedSnapshot?.instances.length ?? 0
+  }
+
   get browserMetadata(): RelayProxyBrowserMetadata | null {
     if (this.#state.status !== "authenticated") return null
     const relay = this.#pushedSnapshot?.relay
@@ -1006,8 +1124,8 @@ class RelayConnection {
       : null
   }
 
-  get features(): ReadonlySet<string> {
-    return this.#state.status === "authenticated" ? this.#features : new Set()
+  get browserAuthorization(): boolean {
+    return this.#state.status === "authenticated" && this.#browserAuthorization
   }
 
   get browserAuthorizationReadiness(): BrowserAuthorizationReadiness | null {
@@ -1020,9 +1138,7 @@ class RelayConnection {
     minimumIssuerGeneration: number
   ): Promise<number> {
     const readiness = this.browserAuthorizationReadiness
-    if (!readiness) {
-      throw new Error("Relay browser authorization is not connected")
-    }
+    if (!readiness) throw browserAuthorizationNotConnected()
     const initialGeneration = await readiness.promise
     if (
       this.browserAuthorizationReadiness !== readiness ||
@@ -1114,8 +1230,8 @@ class RelayConnection {
     { journal, parent }: Omit<RelayRequestFrame, "operationId"> = {}
   ) {
     return this.#connectEffect().pipe(
-      Effect.andThen(relayTraceparent),
-      Effect.flatMap((traceparent) => {
+      Effect.andThen(Effect.all([relayTraceparent, CurrentOperation])),
+      Effect.flatMap(([traceparent, running]) => {
         if (operation === "relay.snapshot" && this.#hasPushedSnapshot) {
           const snapshot = this.#pushedSnapshot
           this.#hasPushedSnapshot = false
@@ -1144,6 +1260,18 @@ class RelayConnection {
             )
           )
         }
+        // The operation run it's sent for, which the Relay's audit keeps
+        // for Activity to match Hearth's record of the change by; one that
+        // isn't durable is its own one step.
+        const sentFor =
+          parent ??
+          (running
+            ? {
+                name: running.name,
+                operationId: running.id,
+                step: running.name,
+              }
+            : null)
         const id = randomUUID()
         const duration = Math.min(
           Math.max(timeoutMs, 1),
@@ -1158,7 +1286,7 @@ class RelayConnection {
           ...(journal ? { journalId: journal.journalId } : {}),
           operation,
           ...(operationId ? { operationId } : {}),
-          ...(parent ? { parent } : {}),
+          ...(sentFor ? { parent: sentFor } : {}),
           payload,
           ...(subject ? { subject } : {}),
           timeoutMs: duration,
@@ -1255,11 +1383,6 @@ class RelayConnection {
     this.#socket?.terminate()
   }
 
-  /** Where Hearth opens its own connection to this Relay. */
-  get endpoint(): string {
-    return `${formatHost(this.#relay.hostname)}:${this.#relay.port}`
-  }
-
   close(): void {
     this.#closed = true
     this.#connecting?.interruptUnsafe()
@@ -1270,6 +1393,8 @@ class RelayConnection {
     this.#auditFiber = null
     this.#volumeReferencesFiber?.interruptUnsafe()
     this.#volumeReferencesFiber = null
+    this.#storageFiber?.interruptUnsafe()
+    this.#storageFiber = null
     this.#volumeReferences = "pending"
     this.#livenessFiber?.interruptUnsafe()
     this.#livenessFiber = null
@@ -1279,7 +1404,6 @@ class RelayConnection {
     this.#connectionsFiber = null
     this.#socket?.close(1000, "Hearth connection closed")
     this.#socket = null
-    this.#features.clear()
     this.#journalId = null
     this.#browserAuthorizationAdvance = null
     this.#browserIssuerGeneration = 0
@@ -1312,6 +1436,9 @@ class RelayConnection {
         this.#connecting ??
         this.#forkConnecting("relay.connection.open", this.#openEffect())
       return Fiber.join(connecting).pipe(
+        // An attempt ends the moment it's interrupted, before what takes its
+        // place has started.
+        Effect.tapCause(() => Effect.yieldNow),
         Effect.catchCause((cause) => {
           // A connection the Relay opened took this attempt's place.
           if (this.#connecting !== null && this.#connecting !== connecting) {
@@ -1322,6 +1449,9 @@ class RelayConnection {
             this.#state.status === "authenticated"
           ) {
             return Effect.void
+          }
+          if (Cause.hasInterruptsOnly(cause)) {
+            return relayConnectionFailure("Relay connection closed")
           }
           const failure = Cause.squash(cause)
           return Effect.fail(
@@ -1402,7 +1532,8 @@ class RelayConnection {
   #adoptEffect(
     socket: WebSocket,
     challenge: RelayAuthChallenge,
-    nonce: string
+    nonce: string,
+    ingress: RelayControlIngress
   ): Effect.Effect<void, RelayUnavailableError> {
     return Effect.gen({ self: this }, function* () {
       this.#beginSocket()
@@ -1413,6 +1544,7 @@ class RelayConnection {
       }
       this.#credentials = credentials
       this.#opener = "relay"
+      this.#ingress = ingress
       this.#socket = socket
       yield* this.#authenticateEffect(socket, { challenge, nonce }).pipe(
         Effect.timeout(relayAuthenticationWindowMs),
@@ -1467,6 +1599,7 @@ class RelayConnection {
       if (this.#closed) return
       this.#credentials = credentials
       this.#opener = "hearth"
+      this.#ingress = hearthOpened
       const protocol = this.#relay.useTls ? "wss" : "ws"
       const activeSocket = yield* Effect.try({
         try: () =>
@@ -1582,18 +1715,17 @@ class RelayConnection {
             return
           }
           this.#attempt = 0
-          this.#features = new Set(message.features ?? [])
           this.#journalId = message.journalId ?? null
-          // A Relay that can dial Hearth stands by to, should Hearth's own
-          // connection fail.
-          this.#relayDials = this.#features.has(relayControlDialV1Feature)
+          const browserIssuerGeneration = message.browserIssuerGeneration
+          this.#browserAuthorization = browserIssuerGeneration !== undefined
           this.#browserAuthorizationReadiness = browserAuthorizationReadiness()
           this.#sessionId = sessionId
+          this.#session = { ingress: this.#ingress, opener: this.#opener }
           this.#authenticatedAt = Date.now()
           this.#lastHeardAt = this.#authenticatedAt
           this.#setState("authenticated", null)
           this.#watchLiveness(activeSocket)
-          const synchronizeBrowserAuthorization = () => {
+          const synchronizeBrowserAuthorization = (generation: number) => {
             if (
               this.#socket !== activeSocket ||
               activeSocket.readyState !== WebSocket.OPEN
@@ -1607,19 +1739,10 @@ class RelayConnection {
                   synchronizeRelayIssuerGeneration,
                   wakeAuthorizationDelivery,
                 } = await import("@/lib/authorization-delivery")
-                if (
-                  this.#features.has(relayBrowserCapabilityV2Feature) &&
-                  message.browserIssuerGeneration === undefined
-                ) {
-                  throw new Error("Relay omitted its browser issuer generation")
-                }
-                const issuerGeneration =
-                  message.browserIssuerGeneration !== undefined
-                    ? await synchronizeRelayIssuerGeneration(
-                        this.#relay.id,
-                        message.browserIssuerGeneration
-                      )
-                    : 0
+                const issuerGeneration = await synchronizeRelayIssuerGeneration(
+                  this.#relay.id,
+                  generation
+                )
                 if (
                   this.#socket !== activeSocket ||
                   this.#browserAuthorizationReadiness !== readiness
@@ -1655,14 +1778,22 @@ class RelayConnection {
                 this.#browserAuthorizationReadiness =
                   browserAuthorizationReadiness()
                 const retry = setTimeout(
-                  synchronizeBrowserAuthorization,
+                  () => synchronizeBrowserAuthorization(generation),
                   1_000 + Math.floor(Math.random() * 2_000)
                 )
                 retry.unref()
               }
             )
           }
-          synchronizeBrowserAuthorization()
+          if (browserIssuerGeneration === undefined) {
+            // A Relay too old to report it takes no browser capabilities or
+            // revisions, but stays connected so Hearth can update it.
+            this.#browserAuthorizationReadiness.reject(
+              new Error("Update this Relay to use it from the browser.")
+            )
+          } else {
+            synchronizeBrowserAuthorization(browserIssuerGeneration)
+          }
           authenticated = true
           if (this.#hasPushedSnapshot) resume(Effect.void)
           return
@@ -1812,6 +1943,8 @@ class RelayConnection {
         this.#auditFiber = null
         this.#volumeReferencesFiber?.interruptUnsafe()
         this.#volumeReferencesFiber = null
+        this.#storageFiber?.interruptUnsafe()
+        this.#storageFiber = null
         this.#volumeReferences = "pending"
         this.#livenessFiber?.interruptUnsafe()
         this.#livenessFiber = null
@@ -1917,14 +2050,13 @@ class RelayConnection {
     socket.send(
       JSON.stringify({
         clientId: credentials.clientId,
+        // Today's Relays read none of these. Relays a release behind still
+        // do: without them they'd send whole snapshots and drop backup
+        // failure codes while they wait to update.
         features: [
           relaySnapshotDeltaFeature,
           relaySnapshotNodeResourcesFeature,
-          relayBrowserCapabilityV2Feature,
-          relayBrowserLeaseRenewalV1Feature,
-          relayFileRequestReplayV1Feature,
           relayBackupFailureCodesV1Feature,
-          relayWebRouteOptionsV1Feature,
         ],
         signature: sign(
           null,
@@ -1976,21 +2108,28 @@ class RelayConnection {
         this.#reverseInFlight.delete(message.id)
         return
       }
-      inFlight.fiber = forkAppEffect(
-        `relay.reverse.${message.operation}`,
-        Effect.yieldNow.pipe(
-          Effect.andThen(
-            this.#handleRelayRequestEffect(message, controller, socket)
-          ),
-          Effect.ensuring(
-            Effect.sync(() => {
-              if (this.#reverseInFlight.get(message.id) === inFlight) {
-                this.#reverseInFlight.delete(message.id)
-              }
-            })
-          )
+      const handled = Effect.yieldNow.pipe(
+        Effect.andThen(
+          this.#handleRelayRequestEffect(message, controller, socket)
+        ),
+        Effect.ensuring(
+          Effect.sync(() => {
+            if (this.#reverseInFlight.get(message.id) === inFlight) {
+              this.#reverseInFlight.delete(message.id)
+            }
+          })
         )
       )
+      inFlight.fiber =
+        message.operation === "backup.repository.access"
+          ? // One for each file restic touches, so no span for each.
+            forkAppWorker(handled)
+          : forkAppEffect(
+              `relay.reverse.${message.operation}`,
+              Effect.annotateCurrentSpan({ "relay.id": this.#relay.id }).pipe(
+                Effect.andThen(handled)
+              )
+            )
     }
   }
 
@@ -2060,19 +2199,68 @@ class RelayConnection {
     request: RelayControlRequest,
     socket: WebSocket
   ): Effect.Effect<void, Error> {
-    if (request.operation === "hearth.database.terminal.output") {
+    if (request.operation === "hearth.terminal.output") {
       return Effect.gen({ self: this }, function* () {
         const output = yield* Effect.try({
-          try: () => hearthDatabaseTerminalOutputSchema.parse(request.payload),
+          try: () => hearthTerminalOutputSchema.parse(request.payload),
           catch: asError,
         })
-        const { deliverDatabaseTerminalOutput } = yield* Effect.tryPromise({
-          try: () => import("@/server/database-terminal-hub"),
+        const { deliverTerminalOutput } = yield* Effect.tryPromise({
+          try: () => import("@/server/terminal-hub"),
           catch: asError,
         })
         yield* sendSocketEffect(socket, {
           id: randomUUID(),
-          payload: deliverDatabaseTerminalOutput(this.#relay.id, output),
+          payload: deliverTerminalOutput(this.#relay.id, output),
+          replyTo: request.id,
+          type: "response",
+          v: 1,
+        })
+      })
+    }
+    // A schedule's backup to a bucket, whose keys only Hearth holds.
+    if (request.operation === "schedule.backup.take") {
+      return Effect.gen({ self: this }, function* () {
+        const asked = yield* Effect.try({
+          try: () => scheduledBucketBackupRequestSchema.parse(request.payload),
+          catch: asError,
+        })
+        const { takeScheduledBucketBackups } = yield* Effect.tryPromise({
+          try: () => import("@/server/scheduled-bucket-backups.server"),
+          catch: asError,
+        })
+        const payload = yield* Effect.tryPromise({
+          try: (signal) =>
+            takeScheduledBucketBackups(this.#relay.id, asked, signal),
+          catch: asError,
+        })
+        yield* sendSocketEffect(socket, {
+          id: randomUUID(),
+          payload,
+          replyTo: request.id,
+          type: "response",
+          v: 1,
+        })
+      })
+    }
+    // Which Relay asks is the connection's own, never what it says.
+    if (request.operation === "backup.repository.access") {
+      return Effect.gen({ self: this }, function* () {
+        const asked = yield* Effect.try({
+          try: () => backupRepositoryAccessRequestSchema.parse(request.payload),
+          catch: asError,
+        })
+        const { answerBackupRepositoryAccess } = yield* Effect.tryPromise({
+          try: () => import("@/server/backup-repository-access.server"),
+          catch: asError,
+        })
+        const payload = yield* Effect.tryPromise({
+          try: () => answerBackupRepositoryAccess(this.#relay.id, asked),
+          catch: asError,
+        })
+        yield* sendSocketEffect(socket, {
+          id: randomUUID(),
+          payload,
           replyTo: request.id,
           type: "response",
           v: 1,
@@ -2281,10 +2469,21 @@ class RelayConnection {
     const details = this.#dropDetails ?? {}
     this.#dropDetails = null
     const cause = details["kiln.relay.control.close_cause"]
+    const closeCode = details["websocket.close.code"]
     this.#dropped = {
       at: now,
       cause: typeof cause === "string" ? cause : "unknown",
+      opener: this.#session.opener,
       sessionId: this.#sessionId,
+    }
+    // Hearth closing its own connection isn't a drop.
+    if (cause !== "hearth_closed") {
+      recordRelayConnectionDrop(
+        this.#relay.id,
+        this.#dropped.cause,
+        this.#dropped.opener,
+        typeof closeCode === "number" ? closeCode : null
+      )
     }
     logAppEvent(
       cause === "hearth_closed" ? "info" : "warning",
@@ -2303,6 +2502,14 @@ class RelayConnection {
     const dropped = this.#dropped
     this.#dropped = null
     if (!dropped) return
+    if (dropped.cause !== "hearth_closed") {
+      recordRelayConnectionRestored(
+        this.#relay.id,
+        dropped.cause,
+        dropped.opener,
+        now - dropped.at
+      )
+    }
     logAppEvent("info", "Relay connection restored", {
       ...this.#logAttributes(),
       "kiln.relay.control.close_cause": dropped.cause,
@@ -2313,7 +2520,8 @@ class RelayConnection {
 
   #logAttributes(): ConnectionLogAttributes {
     return {
-      "kiln.relay.control.opener": this.#opener,
+      ...this.#session.ingress,
+      "kiln.relay.control.opener": this.#session.opener,
       "kiln.relay.control.preference": this.#preference,
       "kiln.relay.id": this.#relay.id,
       "kiln.relay.session_id": this.#sessionId,
@@ -2341,7 +2549,12 @@ class RelayConnection {
     if (becameAuthenticated) {
       // Left by a socket that closed before it authenticated.
       this.#dropDetails = null
+      // One line for each session, so which way it came in is recorded
+      // even if it never drops.
       if (this.#dropped) this.#logRestored(now)
+      else {
+        logAppEvent("info", "Relay connection opened", this.#logAttributes())
+      }
     }
     if (
       wasReachable &&
@@ -2360,6 +2573,7 @@ class RelayConnection {
         type: "relay.state",
         updating: isRelayUpdating(this.#relay.id),
       })
+      publishRelayUpdateIndicator(this.#relay.id)
     }
     if (becameAuthenticated) {
       // The Relay keeps its own pause. Tell it whether this Hearth holds it
@@ -2408,38 +2622,82 @@ class RelayConnection {
           )
         )
       )
+      // A Relay is sent the installation's settings each time it joins, and
+      // answers where its own stand. One Hearth holds paused is sent them
+      // when it's resumed.
+      forkAppEffect(
+        "kiln.settings.offerOnConnect",
+        promiseEffect(async () => {
+          const { offerKilnSettings } =
+            await import("@/server/kiln-settings.server")
+          offerKilnSettings(this.#relay.id)
+        }).pipe(
+          Effect.catch((cause) =>
+            Effect.logWarning("Kiln's settings weren't sent after connect", {
+              cause,
+              relayId: this.#relay.id,
+            })
+          )
+        )
+      )
+      // Reconcile fully once per connection, then retry only outstanding
+      // changes. Repeated failures matter because a revocation may be pending.
+      this.#storageFiber?.interruptUnsafe()
+      this.#storageFiber = forkAppWorker(
+        Effect.gen({ self: this }, function* () {
+          const { reconcileRelayStorage } = yield* Effect.promise(
+            () => import("@/effect/app-destinations")
+          )
+          let connected = false
+          let failures = 0
+          for (;;) {
+            const result = yield* Effect.result(
+              reconcileRelayStorage(this.#relay.id, connected)
+            )
+            if (Result.isSuccess(result)) {
+              connected = true
+              failures = 0
+            } else if (++failures === 2 || failures % 20 === 0)
+              yield* Effect.logWarning(
+                "Storage gateway synchronization is pending. Retrying.",
+                { relayId: this.#relay.id }
+              )
+            yield* Effect.sleep(30000)
+          }
+        })
+      )
       // The Relay keeps which volumes this Hearth's Apps' configurations
       // name, to refuse deleting them, and counts only those this
       // connection sends; it gets them all on every connect, again with
       // backoff until it takes them, so one a save couldn't tell it arrives.
+      // Only the first failure warns: an outdated Relay, connected only to
+      // be updated, never answers.
       this.#volumeReferencesFiber?.interruptUnsafe()
       this.#volumeReferences = "pending"
-      if (this.#features.has(relayVolumesV1Feature)) {
-        this.#volumeReferencesFiber = forkAppEffect(
-          "apps.volumeReferences.reconcileOnConnect",
-          Effect.gen({ self: this }, function* () {
-            const { importRelayAppVolumeReferencesEffect } =
-              yield* Effect.promise(() => import("@/effect/managed-apps"))
-            for (let attempt = 0; ; attempt += 1) {
-              const sent = yield* Effect.result(
-                importRelayAppVolumeReferencesEffect(this.#relay.id)
-              )
-              if (Result.isSuccess(sent)) {
-                this.#setVolumeReferences("current")
-                return
-              }
-              this.#setVolumeReferences("retrying")
-              yield* Effect.logWarning(
-                "Sending the Relay Apps' configured volumes failed; retrying",
-                { cause: sent.failure, relayId: this.#relay.id }
-              )
-              yield* Effect.sleep(
-                Math.min(MAX_BACKOFF_MS, 1_000 * 2 ** Math.min(attempt, 5))
-              )
+      this.#volumeReferencesFiber = forkAppEffect(
+        "apps.volumeReferences.reconcileOnConnect",
+        Effect.gen({ self: this }, function* () {
+          const { importRelayAppVolumeReferencesEffect } =
+            yield* Effect.promise(() => import("@/effect/managed-apps"))
+          for (let attempt = 0; ; attempt += 1) {
+            const sent = yield* Effect.result(
+              importRelayAppVolumeReferencesEffect(this.#relay.id)
+            )
+            if (Result.isSuccess(sent)) {
+              this.#setVolumeReferences("current")
+              return
             }
-          })
-        )
-      }
+            this.#setVolumeReferences("retrying")
+            yield* (attempt === 0 ? Effect.logWarning : Effect.logDebug)(
+              "Sending the Relay Apps' configured volumes failed; retrying",
+              { cause: sent.failure, relayId: this.#relay.id }
+            )
+            yield* Effect.sleep(
+              Math.min(MAX_BACKOFF_MS, 1_000 * 2 ** Math.min(attempt, 5))
+            )
+          }
+        })
+      )
       forkAppEffect(
         "backups.reconcileOnConnect",
         Effect.tryPromise({
@@ -2453,6 +2711,42 @@ class RelayConnection {
           Effect.catch((cause) =>
             Effect.logWarning(
               "Backup reconciliation after Relay connect failed",
+              { cause, relayId: this.#relay.id }
+            )
+          )
+        )
+      )
+      forkAppEffect(
+        "addresses.attachManualOnConnect",
+        Effect.tryPromise({
+          try: async () => {
+            const { attachManualRoutesOfRelay } =
+              await import("@/server/domain-settings.server")
+            await attachManualRoutesOfRelay(this.#relay.id)
+          },
+          catch: (cause) => cause,
+        }).pipe(
+          Effect.catch((cause) =>
+            Effect.logWarning(
+              "Taking in the Relay's names under domains managed elsewhere failed",
+              { cause, relayId: this.#relay.id }
+            )
+          )
+        )
+      )
+      forkAppEffect(
+        "primaryAddresses.adoptOnConnect",
+        Effect.tryPromise({
+          try: async () => {
+            const { adoptCarriedPrimaryRoutes } =
+              await import("@/lib/primary-addresses.server")
+            await adoptCarriedPrimaryRoutes(this.#relay.id)
+          },
+          catch: (cause) => cause,
+        }).pipe(
+          Effect.catch((cause) =>
+            Effect.logWarning(
+              "Taking the Relay's primary routes after it connected failed",
               { cause, relayId: this.#relay.id }
             )
           )
@@ -2661,39 +2955,6 @@ function auditWrite(write: AuditWrite): Effect.Effect<void, never, Database> {
   )
 }
 
-function auditFailure(error: unknown): {
-  readonly errorCode?: string
-  readonly outcome: "failed" | "not_run" | "succeeded" | "unknown"
-} {
-  if (!(error instanceof RelayUnavailableError)) return { outcome: "failed" }
-  if (error.outcome === "unknown") {
-    return {
-      ...(error.code ? { errorCode: error.code } : {}),
-      outcome: "unknown",
-    }
-  }
-  // It went through; only its reply was lost.
-  if (error.code === "result_unavailable") {
-    return { errorCode: error.code, outcome: "succeeded" }
-  }
-  // An error the Relay sent back carries a code. One without came from the
-  // connection, before the Relay had the change.
-  if (
-    !error.code ||
-    error.code === "forbidden" ||
-    error.code === "operation_withdrawn" ||
-    error.code === "relay_paused" ||
-    error.code === "operation_refused" ||
-    error.code === "too_many_requests"
-  ) {
-    return {
-      ...(error.code ? { errorCode: error.code } : {}),
-      outcome: "not_run",
-    }
-  }
-  return { errorCode: error.code, outcome: "failed" }
-}
-
 type ConnectionLogAttributes = Readonly<
   Record<string, string | number | boolean | null>
 >
@@ -2742,6 +3003,16 @@ function unknownOutcome(
       retryable: false,
     })
   )
+}
+
+// Expected while a Relay restarts, and browsers ask again on their own: the
+// connection dropping is logged as it does.
+function browserAuthorizationNotConnected(): RelayUnavailableError {
+  return RelayUnavailableError.make({
+    code: "browser_authorization_not_connected",
+    message: "Relay browser authorization is not connected",
+    retryable: true,
+  })
 }
 
 function relayConnectionFailure(

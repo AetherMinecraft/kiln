@@ -4,14 +4,18 @@
  * person asking (docker-cleanup.ts). An image any container uses, even a
  * stopped one or a person's own, is never removed.
  */
+import { Result } from "effect"
+
 import type {
   DockerContainerSummary,
   DockerImageSummary,
 } from "./docker-engine.js"
+import { parseImageReference } from "./docker-reference.js"
 import type {
   RelayAppDeploymentImage,
   RelayDockerImageRecord,
 } from "./effect/state.js"
+import { currentId } from "./instance-keys.js"
 import { kilnComponent, type KilnComponent } from "./update-container.js"
 
 /** The label on images an App's Dockerfile builds (apps.ts). */
@@ -110,6 +114,8 @@ export function removableImages(
       continue
     }
     const appId = labels[APP_IMAGE_LABEL]
+      ? currentId(labels[APP_IMAGE_LABEL])
+      : undefined
     if (appId && apps.has(appId)) {
       if (legacy.has(image.Id)) continue
       // A build Docker took from its cache keeps the first one's time, so
@@ -210,7 +216,8 @@ function legacyBuilds(
   const recorded = new Set(facts.deployments.map((record) => record.appId))
   const builds = new Map<string, Array<DockerImageSummary>>()
   for (const image of facts.images) {
-    const appId = image.Labels?.[APP_IMAGE_LABEL]
+    const label = image.Labels?.[APP_IMAGE_LABEL]
+    const appId = label ? currentId(label) : undefined
     if (!appId || !apps.has(appId) || recorded.has(appId)) continue
     if (recordedImages.has(image.Id)) continue
     builds.set(appId, [...(builds.get(appId) ?? []), image])
@@ -238,7 +245,17 @@ function matches(
 }
 
 function tagged(image: DockerImageSummary): boolean {
-  return (image.RepoTags ?? []).some((tag) => tag !== "<none>:<none>")
+  // Only a digest without a tag can be ignored. Keep unrecognized
+  // references and bare names (implicit :latest) on the safe side.
+  return (image.RepoTags ?? []).some((reference) => {
+    if (reference === "<none>:<none>") return false
+    const parsed = Result.try(() => parseImageReference(reference))
+    return (
+      Result.isFailure(parsed) ||
+      parsed.success.digest === undefined ||
+      parsed.success.tag !== undefined
+    )
+  })
 }
 
 /** What removing an image would free, leaving out layers others share. */

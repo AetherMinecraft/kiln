@@ -3,13 +3,9 @@ import {
   relayControlDeadlineMs,
   relayHostAccessSchema,
   relayHostPackagesSchema,
-  relayHostTerminalClaimSchema,
-  relayHostTerminalWriteSchema,
   relayIdSchema,
   relayInstanceResourcesSchema,
   relayResourceHistoryMaxSamples,
-  relayResourcesV1Feature,
-  relayRestartV1Feature,
 } from "@workspace/contracts"
 import { Effect } from "effect"
 import { z } from "zod"
@@ -28,6 +24,7 @@ import {
 import { requireEligibleResourceUser } from "@/server/auth"
 import { databaseRpc, requiredRelay } from "@/server/managed-database-access"
 import { authorizedRelay } from "@/server/relay-access"
+import { mountRelayHostFilesOperation } from "@/server/relay-host-files.server"
 
 const targetSchema = z.object({ relayId: relayIdSchema })
 const restartHostSchema = targetSchema.extend({
@@ -69,58 +66,13 @@ export const getRelayHostAccess = createServerFn({ method: "GET" })
     )
   })
 
-const mountHostFiles = operation<z.infer<typeof targetSchema>>()({
-  name: "relay.hostFiles.mount",
-  doing: "Opening this Relay's host files",
-  authorize: ({ input, user }) =>
-    relayFor(user, input.relayId, "relay.files.mount"),
-  locks: ({ input }) => [
-    exclusive(partKey(relayKey(input.relayId), "host-files")),
-  ],
-  run: ({ context: { relay, user } }) =>
-    promiseEffect(() =>
-      databaseRpc(relay, "relay.host.files.mount", {}, 60_000, user.id)
-    ).pipe(Effect.as({ started: true })),
-  audit: ({ input }) => relayAudit(input.relayId),
-})
-
 export const mountRelayHostFiles = createServerFn({ method: "POST" })
   .validator(targetSchema)
   .handler(async ({ data }) =>
-    runOperationPromise(mountHostFiles, data, {
+    runOperationPromise(mountRelayHostFilesOperation, data, {
       user: await requireEligibleResourceUser(),
     })
   )
-
-export const writeRelayTerminal = createServerFn({ method: "POST" })
-  .validator(relayHostTerminalWriteSchema.extend(targetSchema.shape))
-  .handler(async ({ data: { relayId, ...input } }) => {
-    const { relay, user } = await authorizedRelay(relayId, "relay.terminal")
-    await databaseRpc(relay, "relay.terminal.write", input, 15_000, user.id)
-    return { accepted: true }
-  })
-
-export const claimRelayTerminal = createServerFn({ method: "POST" })
-  .validator(relayHostTerminalClaimSchema.extend(targetSchema.shape))
-  .handler(async ({ data: { relayId, ...input } }) => {
-    const { relay, user } = await authorizedRelay(relayId, "relay.terminal")
-    return z
-      .object({ seq: z.number().int().nonnegative() })
-      .parse(
-        await databaseRpc(relay, "relay.terminal.claim", input, 15_000, user.id)
-      )
-  })
-
-export const restartRelayTerminal = createServerFn({ method: "POST" })
-  .validator(targetSchema)
-  .handler(async ({ data }) => {
-    const { relay, user } = await authorizedRelay(
-      data.relayId,
-      "relay.terminal"
-    )
-    await databaseRpc(relay, "relay.terminal.restart", {}, 30_000, user.id)
-    return { restarted: true }
-  })
 
 // Requires `relay.update`, as updating already restarts the Relay. Game
 // servers, apps, and databases keep running.
@@ -129,10 +81,10 @@ const restartRelayProcess = operation<z.infer<typeof targetSchema>>()({
   doing: "Restarting this Relay",
   authorize: ({ input, user }) => relayFor(user, input.relayId, "relay.update"),
   locks: ({ input }) => [relayProcess(input.relayId)],
-  run: ({ context: { relay, user } }) =>
+  run: ({ context: { relay }, subject }) =>
     promiseEffect(async () => {
       await requireRelayRestart(relay)
-      await databaseRpc(relay, "relay.restart", {}, 30_000, user.id)
+      await databaseRpc(relay, "relay.restart", {}, 30_000, subject)
       return { restarting: true }
     }),
   audit: ({ input }) => relayAudit(input.relayId),
@@ -161,10 +113,10 @@ const rebootRelayHost = operation<z.infer<typeof restartHostSchema>>()({
       )
     ),
   locks: ({ input }) => [relayProcess(input.relayId)],
-  run: ({ context: { relay, user } }) =>
+  run: ({ context: { relay }, subject }) =>
     promiseEffect(async () => {
       await requireRelayRestart(relay)
-      await databaseRpc(relay, "relay.host.restart", {}, 120_000, user.id)
+      await databaseRpc(relay, "relay.host.restart", {}, 120_000, subject)
       return { restarting: true }
     }),
   audit: ({ input }) => relayAudit(input.relayId),
@@ -202,14 +154,14 @@ const updateHostPackagesProcess = operation<z.infer<typeof targetSchema>>()({
   locks: ({ input }) => [
     exclusive(partKey(relayKey(input.relayId), "host-packages")),
   ],
-  run: ({ context: { relay, user } }) =>
+  run: ({ context: { relay }, subject }) =>
     promiseEffect(async () => {
       await databaseRpc(
         relay,
         "relay.host.packages.update",
         {},
         relayControlDeadlineMs("relay.host.packages.update"),
-        user.id
+        subject
       )
       return { updating: true }
     }),
@@ -233,11 +185,7 @@ export const restartRelayHost = createServerFn({ method: "POST" })
   )
 
 async function requireRelayRestart(relay: PersistedRelay): Promise<void> {
-  const { isRelayUpdating, relayConnectionFeatures } =
-    await import("@/lib/relay-connection")
-  if (!relayConnectionFeatures(relay.id).has(relayRestartV1Feature)) {
-    throw new Error("Update this Relay to restart it from Hearth.")
-  }
+  const { isRelayUpdating } = await import("@/lib/relay-connection")
   // A restart could interrupt the update replacing the Relay.
   if (isRelayUpdating(relay.id)) {
     throw new Error("Wait for this Relay's update to finish.")
@@ -251,15 +199,11 @@ export const getRelayResources = createServerFn({ method: "GET" })
   .validator(targetSchema)
   .handler(async ({ data }) => {
     await authorizedRelay(data.relayId, "relay.read")
-    const { relayConnectionFeatures, relayConnectionNode } =
-      await import("@/lib/relay-connection")
+    const { relayConnectionNode } = await import("@/lib/relay-connection")
     const node = relayConnectionNode(data.relayId)
     return {
       resources: node?.relayResources ?? null,
       startedAt: node?.startedAt ?? null,
-      supported: relayConnectionFeatures(data.relayId).has(
-        relayResourcesV1Feature
-      ),
     }
   })
 
@@ -268,10 +212,6 @@ export const getRelayResourceHistory = createServerFn({ method: "GET" })
   .validator(targetSchema)
   .handler(async ({ data }) => {
     const { relay } = await authorizedRelay(data.relayId, "relay.read")
-    const { relayConnectionFeatures } = await import("@/lib/relay-connection")
-    if (!relayConnectionFeatures(relay.id).has(relayResourcesV1Feature)) {
-      return []
-    }
     return relayResourceHistorySchema.parse(
       await databaseRpc(relay, "relay.resources.read", {}, 15_000)
     ).history

@@ -1,3 +1,4 @@
+import type { InstanceKind } from "@workspace/contracts"
 import * as React from "react"
 import { ArrowLeftRight, Layers } from "lucide-react"
 
@@ -28,7 +29,7 @@ import {
 } from "@/components/instance-picker"
 import { WorkspaceSummaryCard } from "@/components/workspace-summary-card"
 
-type ScopeKind = "app" | "database" | "relay" | "server"
+type ScopeKind = Exclude<InstanceKind, "tunnel">
 
 /**
  * A scope target: one server, database, or Relay. Pages that can scope to an
@@ -273,8 +274,8 @@ function serverScopePickerItem(
       : server.platform
         ? `On ${server.relayName}`
         : kind === "relay"
-          ? server.relayId.slice(0, 8)
-          : `${server.relayName} · ${server.id.slice(0, 8)}`,
+          ? server.relayId
+          : `${server.relayName} · ${server.id}`,
     name: server.name,
     searchText: `${server.id} ${server.relayName} ${server.relayId}`,
   }

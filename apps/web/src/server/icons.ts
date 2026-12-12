@@ -5,6 +5,7 @@ import {
   fileRootIdSchema,
   relayIdSchema,
   sniffIconImage,
+  scopeType,
 } from "@workspace/contracts"
 import { Effect } from "effect"
 import { z } from "zod"
@@ -12,6 +13,7 @@ import { z } from "zod"
 import { getIconDetailsEffect } from "@/effect/icons"
 import { resolveMinecraftProfileEffect } from "@/effect/minecraft-profile"
 import { runAppEffect } from "@/effect/runtime"
+import { requireFileRootPermission } from "@/lib/access-control"
 import {
   detectInstanceIconEffect,
   iconLaneKey,
@@ -35,7 +37,6 @@ import {
   authorizedIconSubject,
   iconIndexFor,
   iconSubjectFor,
-  requireFileRootRead,
   requireIconFileAccess,
 } from "@/server/icons.server"
 import { promiseEffect } from "@/effect/promise"
@@ -91,12 +92,13 @@ const iconOperation = <
     audit: ({ input }) =>
       input.subject.kind === "user"
         ? { id: input.subject.id, kind: "user" }
-        : {
-            id: input.subject.id,
-            kind:
-              input.subject.kind === "server" ? "instance" : input.subject.kind,
-            relayId: input.subject.relayId,
-          },
+        : input.subject.kind === "group"
+          ? { id: input.subject.id, kind: "instance-group" }
+          : {
+              id: input.subject.id,
+              kind: scopeType(input.subject.kind),
+              relayId: input.subject.relayId,
+            },
   })
 
 /** The shown icon of everything the user may see, as digests by subject. */
@@ -375,7 +377,7 @@ export const readPictureSourceFile = createServerFn({ method: "POST" })
   )
   .handler(async ({ data }) => {
     const user = await requireEligibleResourceUser()
-    await requireFileRootRead(user, data.relayId, data.rootId)
+    await requireFileRootPermission(user, data.relayId, data.rootId, "read")
     const relay = await activeRelay(data.relayId)
     const path = data.path.replace(/^\/+/u, "")
     const icon = await runAppEffect(

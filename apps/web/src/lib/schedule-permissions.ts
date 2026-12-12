@@ -1,3 +1,4 @@
+import { instancePowerPermission } from "@workspace/contracts"
 import {
   scheduleActionAppliesToTarget,
   type ScheduleAction,
@@ -18,12 +19,12 @@ type ScheduleActionPermissionInput =
   | Pick<Exclude<ScheduleAction, { type: "power" }>, "type">
   | Pick<SchedulePowerAction, "action" | "type">
 
-const instancePowerPermissions = [
-  "instance.power.start",
-  "instance.power.stop",
-  "instance.power.restart",
-  "instance.power.kill",
-] as const satisfies ReadonlyArray<AccessPermission>
+const powerActions = ["start", "stop", "restart", "kill"] as const
+
+// The kinds whose power a schedule can change.
+function isPowerTarget(kind: ScheduleTarget["kind"]): boolean {
+  return kind === "instance" || kind === "database" || kind === "app"
+}
 
 export function scheduleActionPermission(
   action: ScheduleActionPermissionInput,
@@ -32,19 +33,18 @@ export function scheduleActionPermission(
   if (action.type === "wait") return null
   if (action.type === "console_command") {
     if (target.kind === "instance") return "instance.console.write"
-    // A shell in a database's container reaches past what the database
-    // grants, so it takes a terminal on its Relay.
-    if (target.kind === "database") return "relay.terminal"
-    // As the App's own terminal does.
-    if (target.kind === "app") return "app.terminal"
+    // A database's or an App's command runs in a shell in its container,
+    // as its terminal does.
+    if (target.kind === "database" || target.kind === "app") {
+      return "instance.terminal"
+    }
     return null
   }
   if (action.type === "power") {
-    if (target.kind === "instance") return `instance.power.${action.action}`
-    if (target.kind === "database") return "database.power"
     // As starting or stopping it by hand does.
-    if (target.kind === "app") return "app.manage"
-    return null
+    return isPowerTarget(target.kind)
+      ? instancePowerPermission(action.action)
+      : null
   }
   // An App's backups follow its files' permissions, as manual ones do;
   // stopping it for one takes more, which the server checks.
@@ -62,9 +62,9 @@ export function scheduleActionOptionPermissions(
   target: Pick<ScheduleTarget, "kind">
 ): ReadonlyArray<AccessPermission> {
   if (type === "power") {
-    if (target.kind === "instance") return instancePowerPermissions
-    if (target.kind === "app") return ["app.manage"]
-    return target.kind === "database" ? ["database.power"] : []
+    return isPowerTarget(target.kind)
+      ? powerActions.map(instancePowerPermission)
+      : []
   }
   const permission = scheduleActionPermission({ type }, target)
   return permission === null ? [] : [permission]

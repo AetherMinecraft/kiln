@@ -13,7 +13,80 @@ Kiln makes carries a comment naming the game server or app it belongs to.
 Records are DNS-only unless a web route turns on Cloudflare's proxy (below);
 a game server's address always is, since players connect to it directly.
 
+## On an instance's Network page
+
+Every instance's Network page is one **Routes** table, every way the
+instance is reached from outside as a row: each port it has open, each
+domain and where it goes, and its names in the tunnels it's connected to. Each row has its address to copy, what it goes
+to, whether Cloudflare proxies its record, and how it stands. Beside the
+table, a rail lists the networks it's on: its own, the databases it's
+connected to (or, for a database, what's connected to it), and its tunnels.
+
+**Add route** opens one dialog for every kind, which asks first what is
+being added: a **Port**, a **Domain**, or a name in a **Tunnel**. A game
+server's opens on Port and an App's or a database's on Domain. What a
+domain goes to decides what it is:
+
+- Into the container, it is a website: a web route, served over HTTPS
+  through the Relay's proxy. Another of the instance's websites makes it a
+  redirect there. One of an App's is its primary domain (★), the one its
+  header and lists show. A name nothing serves yet, such as a new App's own
+  address, is a row too, which says it points nowhere until it's edited.
+- To a game server's game port, it is a **join address**: what players
+  type, which goes straight to that port and not through the proxy. It
+  shows what to type, its port left out when an SRV record carries it, and
+  one is the game server's primary (★).
+
+A database's domains are its public domains. A database with a public domain is open to the
+internet and one without is closed: someone who may
+(`database.network.public-port.write`) adds its first, with the port it's
+reached at, to open it, renames and deletes them as an App's, and deletes
+its last to close it. Each change is to one domain, from the Network page
+and the CLI alike: `database.names.add` adds one, `database.names.update`
+renames one or moves the port all of them share, and `webHostname.release`
+deletes one. Each reads the database's domains once it holds their lanes,
+so one added or renamed meanwhile, in another tab or from the CLI, is
+kept, and saves them through one handler; a renamed domain's new name is
+claimed and its old let go together. Each is under any domain they may use, or generated
+under its owner's default vanity domain, or Kiln's, as an App's first
+address; each has a record that points at the Relay and never goes
+through Cloudflare's proxy. The Relay's Traefik gets a certificate for
+each domain, as for an App's, and a gate on the port serves it, refusing
+clients that don't ask for TLS. A domain added while it's open works once
+its certificate comes. Each of its rows says where opening it stands, and
+the page copies a connection URL that checks the certificate. It needs a Relay running
+Kiln's Traefik.
+
+Either star is the instance's one primary address, which Hearth keeps in
+one row per instance, naming a join address or a web route. Until one is
+chosen, or when the one chosen is gone, the first that serves stands in.
+See [Instances](instances.md#one-primary-address).
+
 ## Web route hostnames
+
+A game server's and an App's web routes are the same thing, read and
+changed the same way: one request to the Relay that keeps them, and in
+Hearth one route at a time, by `webRoutes.add`, `webRoutes.update` and
+`webRoutes.remove`, from a Network page and the CLI alike. Each reads the
+routes only once it holds the instance's `#dns` lane, so a change made
+meanwhile, in another tab or from the CLI, is kept, and saves them through
+one handler. A page names a route by its ID, the CLI by where it answers.
+An edit changes only what it names, its hostname and path included: a
+renamed route's new name is claimed and its old let go by the same save.
+The rules a route is held to, such as the service an App's reaches when it
+names none and a Compose App's naming its own, are the operations', so
+both callers get them. Only an App's Kiln file saves the whole list
+(`webRoutes.save`), beside its owner's routes. They take
+`instance.network.write` of whoever changes them, whatever kind of
+instance they belong to.
+
+Removing a route on the page offers Undo, which adds it back with its ID:
+an App's primary address that named it names it again, and it goes back
+where it was among the routes the instance has by then. Its record is
+usually deleted, and its name let go, before Undo is clicked, so Undo says
+whether the route went through Cloudflare's proxy, and `webRoutes.add` puts
+its names back through it where Kiln keeps their records, never refusing
+the Undo over it (below).
 
 Saving a game server's or app's web routes brings its DNS records in line,
 for every hostname a route answers on, its `www` counterpart included:
@@ -24,8 +97,12 @@ for every hostname a route answers on, its `www` counterpart included:
 - moving a game server to another Relay, with its web routes, points their
   records at the new Relay.
 
-Kiln never touches a record it didn't make on its own. A hostname
-Cloudflare already has a record for shows as **Existing record**, and Kiln
+Kiln never touches a record it didn't make on its own. Its `A` or `AAAA`
+record goes in beside a name's `MX`, `TXT`, and `CAA` records, such as those
+of a domain's email, and so does its `CNAME` at a domain's root, which
+Cloudflare flattens to addresses. Any other record under the name, and any
+record at all where Kiln's would be a `CNAME` below the root, makes the
+hostname show as **Existing record**, and Kiln
 checks it again on the next Sync, remembering the one `A`, `AAAA`, or
 `CNAME` record there, if there's exactly one.
 
@@ -45,6 +122,31 @@ takes owning that zone's connection.
 A hostname in no connected zone is left for its owner to point at the Relay
 by hand; the Domains page still lists it, as **Manual DNS**, from what each
 Relay's proxy serves.
+
+## Domains managed elsewhere
+
+A domain whose DNS someone keeps outside Kiln can be added on the Domains
+page, under **Managed elsewhere**: the person's own, or Kiln's for an
+administrator. A web route's hostname under one is held like any other name
+Kiln keeps, so no other game server or app takes it, and Kiln writes no
+record for it: its row says to point it at the Relay, and the certificate
+status shows whether it resolves yet. Who may put a name under one follows
+the rule for a connection's zones: its owner, the resource owner's domains
+only for that owner, and Kiln's for administrators. The most specific domain
+holding a hostname wins, a zone or one managed elsewhere. Cloudflare's proxy
+doesn't apply.
+
+Adding one takes in the hostnames Relays already route under it, each for the
+instance whose routes serve it. A name more than one instance routes, or one
+another already holds, stays as it was and is reported, for someone to keep
+on one instance. A Relay that couldn't be read then is named, and takes in
+its names as it next connects. A domain managed elsewhere can be removed once
+no name is under it.
+
+Any eligible person may add one, with nothing proving the domain is theirs,
+and a domain is one Kiln has once: on a shared install, someone could hold a
+domain they don't own. Whether to verify ownership or leave adding them to
+administrators is #964.
 
 Which connections a hostname may use is a security boundary:
 
@@ -75,9 +177,20 @@ then the address Hearth reaches the Relay at.
 Each web route hostname Kiln keeps a record for is DNS-only or proxied
 (Cloudflare's orange cloud). The route dialog's **Proxy through Cloudflare**
 switch sets it for the route's hostname and its `www` counterpart, and the
-save marks a record that changes for the next sync, like a new one. Kiln
-keeps the records it manages that way, so Sync turns back a change made in
-Cloudflare's dashboard. The Domains page and each web route show it; an
+save marks a record that changes for the next sync, like a new one. The
+dialog sends the switch only when the person turns it. A change that
+leaves it alone leaves the names its instance holds as they are, and has a
+name the route gains follow the name it answered on: a `www` name it starts
+serving, or a new name it's renamed to, goes through the proxy where that
+one did, wherever Kiln keeps the name's record. A route Undo puts back
+follows what it was when it was removed the same way. A name
+Kiln keeps no record for (one managed elsewhere, in no connected zone, or
+whose record Cloudflare already had) has no proxy to switch: the dialog
+turns the switch off for a route on one, and turning it on for one, from
+the dialog or the CLI, is refused saying why. A change that leaves the
+switch alone is never refused over it. A Kiln file says it of each name,
+and only a name Kiln keeps takes it. Kiln keeps the records it manages
+that way, so Sync turns back a change made in Cloudflare's dashboard. The Domains page and each web route show it; an
 existing record shows how Cloudflare had it when Kiln last looked. A game
 server's own address can't be proxied, so a route on it refuses the switch.
 
@@ -111,8 +224,13 @@ serve Traefik's default certificate until some other route changed. So:
   every certificate it lacks, not just that one; the Relay does this at most
   four times an hour in all. Other route changes, and restarts, also have
   Traefik ask again, so this keeps Kiln's own asks down without promising
-  to stay within Let's Encrypt's limits. Retrying on its own is left for
-  later.
+  to stay within Let's Encrypt's limits.
+- A name moved here resolves already, to where it's moved from, so Traefik
+  asks only once its record has changed (`holdCertificates`). A changed
+  record takes a while to reach everyone, so the Relay gives it 15 seconds
+  first, then has Traefik ask again after 45 seconds, 2 minutes and 10
+  minutes while there's no certificate. Those count toward the four.
+  Retrying anything else on its own is left for later.
 
 The Relay reports the hostnames still waiting in its snapshot. Hearth shows
 them on the Domains page and beside each web route: **Verifying** while it
@@ -125,9 +243,30 @@ change the route can click the status to have the Relay check again now.
 
 In a connection, any of its zones can be marked **vanity**, and one marked
 the default (★). New game servers and apps then get an address under the
-default: `<name>.<domain>`, with an SRV record for game servers that support
-it, and a record pointing at the Relay for an app, ready for its first web
-route. An owner with vanity domains of their own uses their default;
+default, at a name Kiln makes from two words, like `deep-moon.<domain>`,
+with an SRV record for game servers that support it, and a record pointing
+at the Relay for an app. An App whose Brick says
+which port its website answers on is served there from the start: making it
+saves its first web route, from that address to the port, before its first
+deployment, so a Relay behind someone else's proxy carries the route in the
+containers it starts. That route takes what making the App does, not
+`instance.network.write`, and is then the App's like any other. Making an
+App waits up to eight seconds for that, since Cloudflare is asked along the
+way; a route saved later than the App's containers shows, on a Relay behind
+someone else's proxy, as waiting for a deployment.
+
+An App that doesn't say has the address ready for a route. Editing its row
+in the Routes table points it somewhere, starting on the first port its
+running services say they listen on that could be a website's. Ports of
+other protocols (a database's, SSH, 443) aren't offered. Nothing is routed until someone picks one: a port
+an image exposes says it listens there, not that it is a website or meant
+to be public, and several candidates, or a Compose project's services,
+can't be told apart from their ports. The ports come from what each
+container exposes, published or not; Kiln doesn't check that anything
+answers HTTP on them.
+
+An owner with
+vanity domains of their own uses their default;
 everyone else gets Kiln's default. With no vanity domain at all, nothing
 is assigned. Unmarking a domain stops new addresses under it without
 touching existing ones.
@@ -141,10 +280,11 @@ the domain's owner (Kiln's administrators, for Kiln's), and Kiln never
 generates one. New connections start with both.
 
 People with a game server's network permission can add, rename, and remove
-its vanity addresses on its Network page, under domains its owner or they
-themselves provide, or Kiln provides. A name they choose is refused the same
-way as a web route's. An app's generated address stays until it is deleted
-or the app is; while a web route uses it, it goes with the route instead.
+its join addresses on its Network page, and choose its primary one, under
+domains its owner or they themselves provide, or Kiln provides. A name they
+choose is refused the same way as a web route's. An App's generated address
+stays, as a row of its Routes table, until it is deleted there or the App
+is; removing the route that serves it leaves the address pointing nowhere.
 
 ## Who holds a hostname
 
@@ -173,9 +313,12 @@ refuses is finished later.
 Requests change Cloudflare themselves, and record what they're doing in
 MySQL first. Hearth's DNS worker (`Domains.dns`) finishes whatever they
 left: records Cloudflare refused, renames and deletes cut short by an outage
-or a restart. A row still waiting is retried after 30 seconds, then twice as
-long each time, up to an hour; saving it again or Sync tries it at once,
-including deletes left behind by a removed Relay.
+or a restart, and a tunnel gateway's hosts file that missed a change. A row
+still waiting is retried after 30 seconds, then twice as long each time, up to
+an hour; saving it again or Sync tries it at once,
+including deletes left behind by a removed Relay. Sync also asks Cloudflare
+about every record Kiln keeps, a game server's address and its SRV record
+like a web route's, and makes one deleted there again.
 
 Kiln can't make MySQL, the Relays, and Cloudflare change together. MySQL
 decides who holds a name; Cloudflare allows several records under one name,
@@ -191,11 +334,142 @@ hostname.
 - `domain_integration`: one row per connection, with `owner_id` (NULL for
   Kiln's), its encrypted token, its reserved names in
   `blacklist_patterns`, and the zones it reached when last checked.
-- `domain_zone`: vanity domains, unique across connections.
+- `domain`: every domain, unique across Kiln, with its provider
+  (`cloudflare`, `manual`, `tunnel`). A Cloudflare domain is a vanity domain,
+  with its connection and zone.
 - `hostname_claim`: the game server or app each hostname belongs to,
   lowercase, one row per name.
-- `instance_domain`: game servers' vanity addresses, with the name a rename
-  is moving one to.
-- `web_hostname`: web route hostnames and generated app addresses, with the
-  record Kiln made for each, whether it's proxied, and, while one is
-  `external`, the address record Cloudflare already had.
+- `instance_address`: one row per hostname a game server or app holds,
+  whatever uses it, with the record Kiln made for it. `game` marks a game
+  server's vanity address, which points at its game port and keeps its SRV
+  record and the name a rename is moving it to. `routed` says web routes
+  answer on it, and `is_generated` that Kiln made it as an app's address;
+  for those it also keeps whether the record is proxied and, while one is
+  `external`, the address record Cloudflare already had. A game server's web
+  route on its own address is that address's row, with both.
+
+## Where this is going: one model for every name
+
+Planned; built in the steps below. Today Kiln keeps names three ways:
+Cloudflare names in `instance_address`, hostnames outside every connected
+zone only on the Relays that route them, and tunnel names in `tunnel_name`
+under a tunnel's TLDs (see [Tunnels](instances.md#tunnels)). They become one
+model: a **domain** says who writes its DNS, a **name** (an address) sits
+under a domain and belongs to an instance, and where the name points follows
+from its domain.
+
+### Domains
+
+A TLD is a domain like any other: `paper.kiln` and `paper.example.com` are
+both a name under a domain. What differs is the domain's provider:
+
+| Provider                         | Who writes the records                                                    | Names point at                                                           | A name is unique   |
+| -------------------------------- | ------------------------------------------------------------------------- | ------------------------------------------------------------------------ | ------------------ |
+| A DNS service (Cloudflare today) | Kiln, through the service's API                                           | the Relay (web routes, through its proxy) or a game server's public port | across every Relay |
+| Managed elsewhere                | the domain's owner, by hand                                               | the Relay or a public port, like a DNS service's                         | across every Relay |
+| A tunnel                         | Kiln, in its gateways' CoreDNS, with split DNS sending the domain to them | the member's own address on its gateway, every port, no proxy            | within the tunnel  |
+
+- One `domain` table replaces `domain_zone` and `tunnel_domain`. A row has
+  the domain, its provider, the connection (with its zone) or tunnel behind
+  it, whether it offers generated names, which one is the default, and
+  whether it takes new names. A connection's and a tunnel's domains take
+  their owner from them; a managed-elsewhere domain keeps its own.
+- Public domains (a DNS service's and managed elsewhere) are unique among
+  themselves. Tunnel domains stay unique across Kiln too, until Hearth knows
+  which tailnet each tunnel's login belongs to: split DNS is one map per
+  tailnet, so two tunnels on one would overwrite each other's. A tunnel
+  domain can't equal, sit under, or contain a public one, since on the
+  tailnet it would answer for every public name beneath it.
+- **Managed elsewhere** domains are added on the Domains page. Their names
+  are real addresses: held, unique across Relays, and shown with the record
+  to create, with the same resolve check the Relay makes before asking for a
+  certificate. A hostname a Relay already routes outside every domain is
+  attached to a managed-elsewhere domain someone adds; Kiln never guesses a
+  parent domain, and a name two Relays both route is shown as a conflict.
+- A connection is a provider's credentials, and says which service it is
+  (`domain_integration.provider`). Cloudflare's API sits in one module
+  (`effect/cloudflare-api.ts`); another service gets its own module beside
+  it when people ask for one, and the connection's provider picks it. Record
+  columns (ID, type, proxied, SRV) stay as they are.
+
+### Names
+
+- A public name is an `instance_address` row, unique across every Relay. A
+  tunnel name stays a `tunnel_name` row, unique within its tunnel: the two
+  share a hostname, an owner, being generated, and the primary address, but
+  not who writes their DNS, their locks, their uniqueness, or their status,
+  so one table would only add a filter to every public query. What makes
+  them one model is the domain each sits under, the one Domains list, and
+  the one primary address.
+- `hostname_claim` stays as the reservation of every public name held,
+  current or a rename's next; who holds it is the address.
+- A member has one generated name per tunnel, which can be renamed but not
+  removed.
+- Generated public names are `adjective-noun`; tunnel names stay made from
+  the instance's name (`survival.kiln`), since they only need to be unique in
+  their tunnel and people type them.
+- The primary address points at a public address, a web route (which can
+  carry a path, until routes move to Hearth), or a tunnel name.
+- Public names keep their status and retries per name in the DNS worker. A
+  tunnel's DNS is one hosts file per gateway: a change rewrites it right
+  away, each gateway records whether it has the latest, and the worker brings
+  one that missed it up to date, never sending a file that leaves out an away
+  gateway's members. The stopgap that undoes an alias whose DNS failed goes.
+- An instance's Network page shows its names in one Routes table, each
+  marked as a domain or a name in a tunnel.
+
+### Who may use a domain
+
+Unchanged by the move, written down here so each provider keeps its rule:
+
+- A DNS service's domain: a single name under one offering generated names
+  for anyone who may use it (the owner's, or Kiln's for everyone), with
+  reserved names and its `www` counterpart; any name in its zone for the
+  connection's owner, the resource's owner's only for that owner, and Kiln's
+  whole zones only for platform administrators.
+- A managed-elsewhere domain: its owner, and platform administrators for
+  Kiln's.
+- A tunnel's domain: names there take the tunnel's manager and the member's
+  network permission; aliases can be several labels deep; the generated
+  name can't be removed.
+
+### Steps
+
+Each step is its own PR in one stack; every migration keeps row IDs, since
+Cloudflare records carry `kiln:<id>` and primaries point at IDs, and fails
+on a collision rather than skipping a row. The Relay protocol doesn't
+change.
+
+1. One address shape in the code: `WebHostname` and
+   `InstanceDomainAssignment` fold into `Address`, and status means the same
+   for a game address and a web name. Operation names stay, since the audit
+   log keeps them. Done.
+2. Domains get a provider: `domain_zone` becomes `domain` with its
+   provider. Done.
+3. Managed elsewhere: added on the Domains page, its names held; hostnames
+   Relays route under it are taken in when it's added. Done.
+4. Tunnel TLDs are domains: `tunnel_domain` rows become domains whose
+   provider is their tunnel, in order, the first its default. Done.
+5. Tunnel DNS with retries: each gateway records the hosts file it has, the
+   DNS worker brings one that missed a change up to date, and the undo
+   stopgap goes. Done.
+6. One Domains list: an instance's Network page lists its public and tunnel
+   names together, marked by where they live. Done: a tunnel name is a row
+   of the Routes table, reached on every port, and a game server's or an
+   App's can be its primary there. Add route's Tunnel form connects and
+   names them.
+
+Upgrading: migration 0087 moves each tunnel's TLDs into `domain` and stops
+if one is already a domain there, a vanity domain by the same name, rather
+than drop it. Before upgrading, this lists any (`kiln_` is the table prefix;
+on a Hearth that stopped at 0087, the second table is already `kiln_domain`):
+
+```sql
+SELECT t.domain FROM kiln_tunnel_domain t JOIN kiln_domain_zone d USING (domain);
+```
+
+Renaming the tunnel's TLD or removing the vanity domain, then starting Hearth
+again, finishes it; the migration picks up where it stopped.
+
+Not in this: HTTPS for tunnel names, Hearth owning web routes, DNS
+following a Relay's proxy mode, and tunnel domains shared per tailnet.

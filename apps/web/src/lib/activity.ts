@@ -1,4 +1,10 @@
-import type { RelayAuditRecord } from "@workspace/contracts"
+import {
+  aNoun,
+  instanceNouns,
+  parseCliRelaySubject,
+  type RelayAuditRecord,
+  type ResourceKind,
+} from "@workspace/contracts"
 import { z } from "zod"
 
 export const activityTypes = [
@@ -63,6 +69,105 @@ export function auditAppId(audit: RelayAuditRecord): string | null {
   return typeof audit.details.appId === "string" ? audit.details.appId : null
 }
 
+/**
+ * The kind of instance a power change was for, or null for anything else.
+ * One request covers every kind now; a Relay's older records name an App's
+ * or a database's by requests of their own.
+ */
+function auditPowerKind(audit: RelayAuditRecord): ResourceKind | null {
+  const operation = auditOperation(audit)
+  if (operation === "app.action") return "app"
+  if (operation === "database.action") return "database"
+  if (operation !== "instance.action") return null
+  if (auditAppId(audit)) return "app"
+  return auditDatabaseId(audit) ? "database" : "server"
+}
+
+/**
+ * What Activity calls a change Hearth owns, by the operation that made it,
+ * and for the kind of instance it was made to: one name for every kind.
+ * Hearth's audit record of a change by one of these is Activity's record
+ * of it, marked as it's written (`activity`), and the Relay records of the
+ * requests it sent, which name it, aren't shown beside it: an App's port
+ * change reaches its Relay only as the volumes its configuration names, a
+ * game server's as its port allocations. Every other change is shown by
+ * its Relay's records.
+ */
+const operationActivity: Readonly<
+  Record<
+    string,
+    {
+      readonly label: (noun: string) => string
+      readonly type: ActivityType
+    }
+  >
+> = {
+  "instance.port.add": {
+    label: (noun) => `Added a port to ${noun}`,
+    type: "network",
+  },
+  "instance.port.update": {
+    label: (noun) => `Changed a port on ${noun}`,
+    type: "network",
+  },
+  "instance.port.remove": {
+    label: (noun) => `Removed a port from ${noun}`,
+    type: "network",
+  },
+  "instance.limits.update": {
+    label: (noun) => `Changed ${noun}’s resource limits`,
+    type: "server",
+  },
+  // What an App's configuration saves that has no name of its own here.
+  "app.config.update": {
+    label: () => "Changed an App’s configuration",
+    type: "server",
+  },
+  "app.mounts.change": {
+    label: () => "Changed what an App mounts",
+    type: "server",
+  },
+  "app.source.save": {
+    label: () => "Changed an App’s source",
+    type: "server",
+  },
+  "app.brick.detach": {
+    label: () => "Detached an App from its Brick",
+    type: "server",
+  },
+  "app.kilnFile.unfollow": {
+    label: () => "Stopped an App following its Kiln file",
+    type: "server",
+  },
+}
+
+/** Whether Hearth's audit of an operation is Activity's record of it. */
+export function shownInActivity(operation: string): boolean {
+  return Object.hasOwn(operationActivity, operation)
+}
+
+/**
+ * What Activity shows for Hearth's audit record of a change, by its
+ * operation and the kind of instance it was made to. One kept from an
+ * operation it no longer names reads as that operation.
+ */
+export function activityForOperation(
+  operation: string,
+  kind: ResourceKind
+): { readonly label: string; readonly type: ActivityType } {
+  if (!shownInActivity(operation)) {
+    return { label: humanizeEvent(operation), type: "system" }
+  }
+  const shown = operationActivity[operation]!
+  return { label: shown.label(aKindNoun(kind)), type: shown.type }
+}
+
+// "an App", "a game server", as a sentence goes on with it.
+function aKindNoun(kind: ResourceKind): string {
+  const phrase = aNoun(instanceNouns[kind])
+  return `${phrase.charAt(0).toLowerCase()}${phrase.slice(1)}`
+}
+
 export function auditInstanceCreatorId(
   audit: RelayAuditRecord,
   instanceId: string
@@ -123,7 +228,7 @@ export function activityTypeForAudit(audit: RelayAuditRecord): ActivityType {
   ) {
     return "files"
   }
-  if (operation === "instance.action") return "power"
+  if (auditPowerKind(audit)) return "power"
   if (
     operation?.startsWith("instance.network.") ||
     operation?.startsWith("relay.networking.") ||
@@ -163,6 +268,7 @@ export function activityLabelForAudit(audit: RelayAuditRecord): string {
   if (audit.event === "browser.console.write") return "Sent a console command"
   if (audit.event === "browser.file.upload") return "Uploaded a file"
   if (audit.event === "browser.file.download") return "Downloaded a file"
+  if (audit.event === "browser.backup.download") return "Downloaded a backup"
   if (audit.event === "peer.transfer.download") {
     return "Sent files to another Relay"
   }
@@ -180,20 +286,31 @@ export function activityLabelForAudit(audit: RelayAuditRecord): string {
   if (audit.event === "client.revoked") return "Revoked a Hearth client"
   if (audit.event === "relay.renamed") return "Renamed a Relay"
 
-  if (operation === "instance.action") {
+  const power = auditPowerKind(audit)
+  if (power) {
+    const noun = aKindNoun(power)
     const action = audit.details.action
-    if (action === "start") return "Started a game server"
-    if (action === "restart") return "Restarted a game server"
-    if (action === "stop") return "Stopped a game server"
-    if (action === "kill") return "Killed a game server process"
-    return "Changed a game server power state"
+    if (action === "start") return `Started ${noun}`
+    if (action === "restart") return `Restarted ${noun}`
+    if (action === "stop") return `Stopped ${noun}`
+    if (action === "kill") return `Killed ${noun} process`
+    return `Changed ${noun} power state`
   }
   if (operation === "instance.create") return "Created a game server"
   if (operation === "instance.delete") return "Deleted a game server"
   if (operation === "instance.rename") return "Renamed a game server"
+  // One request deploys every kind again; a Relay's older records have a
+  // game server's as a startup change that reinstalled it.
+  if (operation === "instance.deploy") {
+    return auditAppId(audit)
+      ? "Deployed an App"
+      : auditDatabaseId(audit)
+        ? "Redeployed a database"
+        : "Redeployed a game server"
+  }
   if (operation === "instance.startup.write") {
     return audit.details.reinstall === true
-      ? "Reinstalled a game server Brick"
+      ? "Redeployed a game server"
       : "Updated game server startup settings"
   }
   if (
@@ -230,7 +347,13 @@ export function activityLabelForAudit(audit: RelayAuditRecord): string {
   if (operation === "instance.network.databases.remove")
     return "Removed a saved database connection"
   if (operation === "instance.network.routes.write") {
-    return "Updated game server network routes"
+    return "Updated web routes"
+  }
+  // Hearth saves an App's configuration and tells its Relay only which
+  // volumes it names, around every save. A save Hearth's audit doesn't
+  // stand for, as before it did, has nothing else of what changed.
+  if (operation === "app.volumes.write") {
+    return "Changed an App’s configuration"
   }
   if (operation === "relay.rename") return "Renamed a Relay"
   if (operation === "relay.proxy.write") return "Updated Relay proxy settings"
@@ -242,13 +365,13 @@ export function activityLabelForAudit(audit: RelayAuditRecord): string {
   if (operation === "relay.tailscale.write") {
     return "Updated Tailscale settings"
   }
-  if (operation === "relay.tailscale.stack.apply") {
+  if (operation === "tunnel.apply") {
     return "Applied a Tailscale stack"
   }
-  if (operation === "relay.tailscale.stack.dns") {
+  if (operation === "tunnel.dns") {
     return "Updated Tailscale DNS"
   }
-  if (operation === "relay.tailscale.stack.remove") {
+  if (operation === "tunnel.remove") {
     return "Removed a Tailscale stack"
   }
   if (operation === "relay.update.apply") return "Applied a Relay update"
@@ -327,11 +450,11 @@ export function activityPermissionForAudit(
   ) {
     return "relay.configure"
   }
-  if (operation === "relay.tailscale.stack.apply") return "instance.create"
-  if (operation === "relay.tailscale.stack.dns") {
+  if (operation === "tunnel.apply") return "instance.create"
+  if (operation === "tunnel.dns") {
     return "instance.network.write"
   }
-  if (operation === "relay.tailscale.stack.remove") return "instance.delete"
+  if (operation === "tunnel.remove") return "instance.delete"
   if (operation === "instance.files.sync.activate") {
     return audit.details.deletedFiles === 0
       ? "instance.files.write"
@@ -365,6 +488,7 @@ export function activityPermissionForAudit(
       : operation
   }
   if (operation === "instance.startup.write") return "instance.create"
+  if (operation === "instance.deploy") return "instance.deploy"
   if (operation === "instance.action") {
     const action = audit.details.action
     if (
@@ -379,16 +503,25 @@ export function activityPermissionForAudit(
   return null
 }
 
-export function auditUserId(audit: RelayAuditRecord): string | null {
+// A Relay records a CLI's request as the person's, from the CLI. Some older
+// records kept the CLI's whole subject instead, which names the same.
+function auditCliSubject(audit: RelayAuditRecord) {
   return typeof audit.details.subject === "string"
-    ? audit.details.subject
+    ? parseCliRelaySubject(audit.details.subject)
     : null
+}
+
+export function auditUserId(audit: RelayAuditRecord): string | null {
+  if (typeof audit.details.subject !== "string") return null
+  return auditCliSubject(audit)?.userId ?? audit.details.subject
 }
 
 export function activitySourceForAudit(
   audit: RelayAuditRecord
 ): ActivitySource {
-  return audit.details.source === "cli" ? "cli" : "web"
+  return audit.details.source === "cli" || auditCliSubject(audit)
+    ? "cli"
+    : "web"
 }
 
 function auditOperation(audit: RelayAuditRecord): string | null {

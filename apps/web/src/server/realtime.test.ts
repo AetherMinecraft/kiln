@@ -87,20 +87,19 @@ describe("authorized realtime stream", () => {
       user,
     })
     const reader = stream.getReader()
-    await reader.read()
+    await readOpeningFrames(reader)
     const instance = relayInstanceSchema.parse({
       connectAddress: "server.test",
       containerId: null,
       desiredState: "running",
       directory: "a".repeat(40),
       game: "Minecraft",
-      id: "a".repeat(40),
+      id: "a".repeat(12),
       implementation: "Paper",
       javaVersion: "21",
       name: "Server",
       observedState: "running",
       service: "server",
-      shortId: "aaaaaaaa",
       status: "running",
       version: "1.21.11",
       variables: { password: "startup-secret" },
@@ -131,13 +130,12 @@ describe("authorized realtime stream", () => {
         desiredState: "running",
         directory: "a".repeat(40),
         game: "Minecraft",
-        id: "a".repeat(40),
+        id: "a".repeat(12),
         implementation: "Paper",
         javaVersion: "21",
         name: "Server",
         observedState: "running",
         service: "server",
-        shortId: "aaaaaaaa",
         status: "running",
         version: "1.21.11",
       })
@@ -181,14 +179,14 @@ describe("authorized realtime stream", () => {
           user: { ...user, role: "user" },
         })
         const reader = stream.getReader()
-        await reader.read()
+        await readOpeningFrames(reader)
         publishRealtimeChange({
           type: "relay.snapshot.delta",
           relayId: "relay-one",
           directoryChanged: false,
           delta: {
             node,
-            instances: [instance, { ...instance, id: "b".repeat(40) }],
+            instances: [instance, { ...instance, id: "b".repeat(12) }],
             deletedInstanceIds: [],
           },
         })
@@ -235,4 +233,15 @@ function decodeEvent(frame: Uint8Array): Record<string, unknown> {
     .find((line) => line.startsWith("data: "))
   if (!data) throw new Error("SSE data frame is missing")
   return JSON.parse(data.slice("data: ".length)) as Record<string, unknown>
+}
+
+// Every stream opens with Hearth's build and then a reset.
+async function readOpeningFrames(
+  reader: ReadableStreamDefaultReader<Uint8Array>
+) {
+  const build = await reader.read()
+  expect(new TextDecoder().decode(build.value!)).toContain("event: hearth")
+  expect(decodeEvent((await reader.read()).value!)).toMatchObject({
+    type: "reset",
+  })
 }

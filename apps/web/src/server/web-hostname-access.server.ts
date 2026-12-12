@@ -1,4 +1,7 @@
-import { relayCertificateCheckResultSchema } from "@workspace/contracts"
+import {
+  relayCertificateCheckResultSchema,
+  instanceKind,
+} from "@workspace/contracts"
 import { Effect } from "effect"
 
 import { DomainConfigurationError, HostnameInUseError } from "@/effect/errors"
@@ -7,10 +10,10 @@ import { runAppEffect } from "@/effect/runtime"
 import {
   listResourceWebHostnamesEffect,
   loadWebHostnameEffect,
-  markResourceWebHostnamesRemovingEffect,
+  markResourceAddressesRemovingEffect,
   webHostnameProxied,
   type WebHostnameResource,
-} from "@/effect/web-hostnames"
+} from "@/effect/addresses"
 import { requireRelayPermission } from "@/lib/access-control"
 import type { AuthenticatedUser } from "@/lib/auth-session"
 import { dnsKey } from "@/lib/dns-operations"
@@ -18,11 +21,17 @@ import { relayRpc } from "@/lib/relay-connection"
 import { activeRelay } from "@/lib/relay-registry"
 import { exclusive, resourceKey, shared } from "@/operations/lanes"
 import {
+  asking,
   operation,
   runOperationPromise,
   signedIn,
 } from "@/operations/operation"
 import { requireEligibleResourceUser } from "@/server/auth"
+import {
+  databasePublicLocks,
+  publishDatabasePublicChange,
+  saveDatabaseNamesEffect,
+} from "@/server/database-public.server"
 import { domainActor } from "@/server/domain-access.server"
 import { explainHostnameInUseEffect } from "@/server/domain-resource-access.server"
 import type {
@@ -40,29 +49,39 @@ import {
 import {
   adoptableWebHostnamesEffect,
   adoptExistingWebRecordEffect,
-  deleteResourceWebHostnamesEffect,
+  deleteResourceAddressesEffect,
   generateAppHostnameEffect,
   publishWebHostnameChange,
-  reconcileResourceWebHostnamesEffect,
+  reconcileResourceAddressesEffect,
   releaseWebHostnameEffect,
   saveWebRouteHostnamesEffect,
   type WebHostnameProxyChange,
-} from "@/server/web-hostnames.server"
+} from "@/server/addresses.server"
 
+// Changing web routes and their hostnames takes one permission, whatever
+// kind of instance they belong to. Reading a game server's goes with its
+// network; where an App is served is read with the App itself.
 function permissionFor(
   resource: Pick<WebHostnameResource, "resourceType">,
   change: boolean
 ) {
+  // A database's one name is its public address.
+  if (resource.resourceType === "database") {
+    return change
+      ? ("database.network.public-port.write" as const)
+      : ("database.network.read" as const)
+  }
+  if (change) return "instance.network.write" as const
   return resource.resourceType === "app"
-    ? change
-      ? ("app.manage" as const)
-      : ("app.read" as const)
-    : change
-      ? ("instance.network.write" as const)
-      : ("instance.network.read" as const)
+    ? ("app.read" as const)
+    : ("instance.network.read" as const)
 }
 
-function requireResourcePermission(
+/**
+ * Refuses someone who may not read, or change, an instance's web routes
+ * and their hostnames.
+ */
+export function requireResourcePermission(
   user: AuthenticatedUser,
   resource: WebHostnameResource,
   change: boolean
@@ -70,7 +89,9 @@ function requireResourcePermission(
   return requireRelayPermission({
     ...(resource.resourceType === "app"
       ? { appId: resource.resourceId }
-      : { instanceId: resource.resourceId }),
+      : resource.resourceType === "database"
+        ? { databaseId: resource.resourceId }
+        : { instanceId: resource.resourceId }),
     permission: permissionFor(resource, change),
     relayId: resource.relayId,
     user,
@@ -102,8 +123,11 @@ export async function getResourceWebHostnamesHandler(
     certificates: pendingWebCertificates(data),
     hostnames: rows.map((row) => ({
       canAdopt: adoptable.has(row.id),
-      // Only an app's generated address no route uses.
-      canRelease: canChange && row.generated && !row.routed,
+      // An app's generated address no route uses, and any of a database's
+      // names: they're its Domains table's alone.
+      canRelease:
+        canChange &&
+        (row.resourceType === "database" || (row.generated && !row.routed)),
       // Only to someone who can take it over: what's at the name otherwise
       // isn't this page's to show.
       existingRecord: adoptable.has(row.id) ? row.existingRecord : null,
@@ -112,8 +136,12 @@ export async function getResourceWebHostnamesHandler(
       id: row.id,
       lastError: row.lastError,
       pointsAtRelay: adoptable.get(row.id) ?? false,
-      proxied: webHostnameProxied(row),
-      status: row.status,
+      // A name managed elsewhere has no record of Kiln's, proxied or not.
+      proxied: row.connectionId === null ? null : webHostnameProxied(row),
+      status:
+        row.connectionId === null && row.status !== "removing"
+          ? "manual"
+          : row.status,
     })),
   }
 }
@@ -142,7 +170,7 @@ const checkCertificate = operation<CheckWebCertificateInput>()({
             // The Relay refuses a hostname this resource's routes don't serve.
             owner: {
               id: input.resourceId,
-              kind: input.resourceType === "app" ? "app" : "server",
+              kind: instanceKind(input.resourceType),
             },
           },
           30_000,
@@ -164,7 +192,7 @@ export async function checkWebCertificateHandler(
 
 // Releasing a hostname changes its game server's or App's DNS, so it holds
 // that `#dns`; one already gone changes nothing.
-const releaseHostname = operation<ReleaseWebHostnameInput>()({
+export const releaseHostname = operation<ReleaseWebHostnameInput>()({
   name: "webHostname.release",
   doing: "Changing its DNS records",
   authorize: ({ input, user }) =>
@@ -180,11 +208,34 @@ const releaseHostname = operation<ReleaseWebHostnameInput>()({
         })
       )
     ),
-  locks: ({ context: row }) => (row ? [exclusive(dnsKey(row))] : []),
-  run: ({ context: row }) =>
-    promiseEffect(async () => {
+  // A database's name is one of the names its Relay may have, which change
+  // as its Domains table changes them.
+  locks: ({ context: row }) =>
+    !row
+      ? []
+      : row.resourceType === "database"
+        ? databasePublicLocks({
+            databaseId: row.resourceId,
+            relayId: row.relayId,
+          })
+        : [exclusive(dnsKey(row))],
+  run: ({ context: row, subject, user }) =>
+    Effect.gen(function* () {
       if (!row) return
-      await runAppEffect("webHostnames.release", releaseWebHostnameEffect(row))
+      if (row.resourceType === "database") {
+        const scope = { databaseId: row.resourceId, relayId: row.relayId }
+        const rest = (yield* listResourceWebHostnamesEffect(row))
+          .filter((name) => name.status !== "removing" && name.id !== row.id)
+          .map((name) => name.hostname)
+        yield* saveDatabaseNamesEffect(
+          scope,
+          { hostnames: rest },
+          yield* asking({ subject, user })
+        )
+        yield* publishDatabasePublicChange(scope)
+        return
+      }
+      yield* releaseWebHostnameEffect(row)
       publishWebHostnameChange([row.relayId])
     }),
   audit: ({ context: row }) =>
@@ -271,12 +322,13 @@ export async function saveClaimingWebRouteHostnames<T>(
   resource: WebHostnameResource,
   hostnames: ReadonlyArray<string>,
   save: () => Promise<T>,
-  proxy?: WebHostnameProxyChange
+  proxy: ReadonlyArray<WebHostnameProxyChange> = [],
+  proxyKeptOnly: ReadonlyArray<string> = []
 ): Promise<T> {
   return runAppEffect(
     "webHostnames.claimAndSave",
     saveWebRouteHostnamesEffect(
-      { actor: domainActor(user), hostnames, proxy, resource },
+      { actor: domainActor(user), hostnames, proxy, proxyKeptOnly, resource },
       promiseEffect(save)
     ).pipe(
       // The save's own failure passes through as it was thrown.
@@ -299,7 +351,7 @@ export async function syncWebRouteHostnames(
 ): Promise<void> {
   const changed = await runAppEffect(
     "webHostnames.sync",
-    reconcileResourceWebHostnamesEffect(resource).pipe(
+    reconcileResourceAddressesEffect(resource).pipe(
       Effect.catch((cause) =>
         Effect.sync(() => {
           console.warn(
@@ -335,19 +387,20 @@ export async function generateAppHostnameBestEffort(
   if (hostname) publishWebHostnameChange([resource.relayId])
 }
 
-/** Deletes the records a deleted app or game server had. */
-export async function deleteResourceWebHostnamesBestEffort(
+/** Deletes the records a deleted App or game server had. */
+export async function deleteResourceAddressesBestEffort(
   resource: WebHostnameResource
 ): Promise<void> {
-  // Marked for certain first: a delete that fails after is the DNS
-  // worker's to finish, not lost with the resource.
+  // Marked for certain first: a delete that fails after, or is turned away
+  // before it starts, is the DNS worker's to finish, not lost with the
+  // resource.
   await runAppEffect(
-    "webHostnames.markResourceRemoving",
-    markResourceWebHostnamesRemovingEffect(resource)
+    "addresses.markResourceRemoving",
+    markResourceAddressesRemovingEffect(resource)
   )
   const removed = await runAppEffect(
-    "webHostnames.deleteResource",
-    deleteResourceWebHostnamesEffect(resource).pipe(
+    "addresses.deleteResource",
+    deleteResourceAddressesEffect(resource).pipe(
       Effect.catch((cause) =>
         Effect.sync(() => {
           console.warn(

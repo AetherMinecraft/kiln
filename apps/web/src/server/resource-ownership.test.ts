@@ -9,6 +9,7 @@ import { loadResourceGrantsEffect } from "@/lib/resource-permissions"
 import { TestDatabase, describeMysql, resetDatabase } from "@/test/database"
 import {
   insertGrant,
+  insertInstance,
   insertRelay,
   insertRows,
   insertUser,
@@ -16,7 +17,7 @@ import {
 } from "@/test/seed"
 
 const now = Date.UTC(2026, 9, 22)
-const relayId = "r".repeat(43)
+const relayId = "1".repeat(12)
 const verified = { manuallyVerifiedAt: new Date("2026-09-08T00:00:00Z") }
 
 const insertDatabase = (
@@ -29,6 +30,8 @@ const insertDatabase = (
     relay_id: relay,
     name: id,
     engine: "mysql",
+    brick_id: "mysql",
+    internal_port: 3306,
     database_name: `db_${id.slice(0, 8)}`,
     username: `u_${id.slice(0, 8)}`,
     password_ciphertext: "ciphertext",
@@ -87,10 +90,10 @@ describeMysql("resource ownership", () => {
           yield* resetDatabase
           yield* insertUser("owner", verified)
           yield* insertRelay(relayId, { created_by: "someone" })
-          const ownDatabase = "a".repeat(40)
-          const otherDatabase = "b".repeat(40)
-          const ownApp = "c".repeat(40)
-          const otherApp = "d".repeat(40)
+          const ownDatabase = "a".repeat(12)
+          const otherDatabase = "b".repeat(12)
+          const ownApp = "c".repeat(12)
+          const otherApp = "d".repeat(12)
           yield* insertDatabase(ownDatabase, { owner_id: "owner" })
           yield* insertDatabase(otherDatabase, { owner_id: "someone" })
           yield* insertApp(ownApp, { owner_id: "owner" })
@@ -124,11 +127,12 @@ describeMysql("resource ownership", () => {
               })
             )
           // What an app runs can reach the node, so changing it, its shell,
-          // and its files still take app permissions on the Relay.
+          // and its files still take permissions on the Relay.
           for (const permission of [
             "app.manage",
-            "app.terminal",
-            "app.files.write",
+            "instance.terminal",
+            "instance.files.read",
+            "instance.files.write",
           ] as const)
             assert.isFalse(
               grantsAllowPermission(grants, permission, {
@@ -164,6 +168,51 @@ describeMysql("resource ownership", () => {
         })
     )
 
+    // Whoever may create game servers may be someone who shouldn't run
+    // commands in them: owning one gives no shell until one is granted.
+    it.effect(
+      "keeps a game server's terminal from its owner until it's granted",
+      () =>
+        Effect.gen(function* () {
+          yield* resetDatabase
+          yield* insertUser("owner", verified)
+          yield* insertRelay(relayId, { created_by: "someone" })
+          const server = "e".repeat(12)
+          const database = "f".repeat(12)
+          yield* insertInstance(relayId, server, { owner_id: "owner" })
+          yield* insertDatabase(database, { owner_id: "owner" })
+          const at = { relayId, instanceId: server }
+
+          const owned = yield* loadResourceGrantsEffect("owner")
+          assert.isTrue(grantsAllowPermission(owned, "instance.files.write", at))
+          assert.isFalse(grantsAllowPermission(owned, "instance.terminal", at))
+          // A database's owner already holds its data, which its shell
+          // reaches.
+          assert.isTrue(
+            grantsAllowPermission(owned, "instance.terminal", {
+              relayId,
+              databaseId: database,
+            })
+          )
+
+          const grantId = "a0000000-0000-4000-8000-000000000001"
+          yield* insertGrant({
+            id: grantId,
+            relayId,
+            resourceId: relayId,
+            resourceType: "relay",
+            userId: "owner",
+          })
+          yield* insertRows("access_selection", {
+            access_id: grantId,
+            selection_key: "instance.terminal",
+            selection_kind: "permission",
+          })
+          const granted = yield* loadResourceGrantsEffect("owner")
+          assert.isTrue(grantsAllowPermission(granted, "instance.terminal", at))
+        })
+    )
+
     it.effect(
       "transfers a database to someone with access to it and revokes the old owner's",
       () =>
@@ -174,7 +223,7 @@ describeMysql("resource ownership", () => {
           yield* insertUser("outsider", verified)
           yield* insertUser("recipient", verified)
           yield* insertRelay(relayId, { created_by: "someone" })
-          const databaseId = "a".repeat(40)
+          const databaseId = "a".repeat(12)
           yield* insertDatabase(databaseId, { owner_id: "owner" })
           yield* insertGrant({
             userId: "recipient",

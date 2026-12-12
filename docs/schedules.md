@@ -1,8 +1,8 @@
 # Schedules
 
 A schedule runs an ordered list of steps on a cron timetable, on any number
-of game servers, databases, and Apps, and on Kiln itself for its own
-backups. People make and edit them under **Automations → Schedules**;
+of game servers, databases, and Apps, on Kiln volumes, which it backs up,
+and on Kiln itself for its own backups. People make and edit them under **Automations → Schedules**;
 **Calendar** shows when they'll run and **History** what they did. Hearth
 keeps each schedule and sends every Relay the part that runs there; the
 Relay runs it on its own clock, so schedules keep running while Hearth is
@@ -16,6 +16,25 @@ enabled, and **Continue on failure**. Cron takes five fields, or `hourly`,
 forms. A schedule has up to 2,000 targets, and each step can be limited to
 some of them.
 
+The target picker is the one New Backup draws
+(`apps/web/src/components/target-picker.tsx`): the same rows, groups, and
+summary of what is chosen. What differs is what it's given: here an App is
+a target itself, where New Backup's App row stands for its volumes. It
+lists each group of instances as a row that ticks its members: a quick way
+to choose them, and no more. The schedule keeps those members, each a
+target of its own, and nothing of the group, so it goes on naming them
+whatever becomes of the group, and names no instance that joins it later.
+A group is only offered whole: one with a member that can't be chosen, or
+that this person can't see, is listed and can't be picked. An App among the
+members is still backed up as whatever volumes it uses when the step runs.
+A target that's gone stays listed while the schedule names it, so it can be
+taken off.
+
+The picker lists each Kiln volume as its Relay does now, asked only while
+the editor is open, so a Relay that's away offers none of its volumes; one
+the schedule already names keeps its saved name. Adding a volume takes its
+Relay online, which says it exists and what it's called.
+
 Steps, each run on every target it supports:
 
 - **Command**: on a game server, typed into its console; on a database, run
@@ -24,14 +43,18 @@ Steps, each run on every target it supports:
   schedule is saved.
 - **Power**: start, stop, restart, or kill a game server, database, or App.
 - **Backup**: a full backup of any target, to the Relay or an S3
-  destination, or an incremental one of a game server. An App's backs up its
-  folder and every volume only it uses, live or stopped; Kiln's is a
-  platform bundle. See [Backups](backups.md#scheduled-backups) for how
+  destination, or an incremental one of a game server. An App's backs up every
+  volume it uses, and a volume's is of that volume, live or stopped:
+  stopped, it stops every App that uses what it backs up, and a database
+  beside them is dumped while they're stopped. A volume named beside an App
+  that uses it is backed up once, with that App. Kiln's is a platform
+  bundle. See [Backups](backups.md#scheduled-backups) for how
   scheduled backups are admitted, named, and cataloged.
 - **Wait**: pauses the whole sequence, from milliseconds to days.
 
-A step on a target it doesn't support, such as a command on Kiln or an
-incremental backup of a database, is recorded as `skipped_unsupported`; one
+A step on a target it doesn't support, such as a command on Kiln, power on
+a volume, or an incremental backup of a database, is recorded as
+`skipped_unsupported`; one
 limited to other targets as `skipped_policy`. Neither fails the target. A
 command or kill reaches a database or App only when the step names it among
 its targets, which the editor does when one is selected.
@@ -46,9 +69,12 @@ administrators may schedule Kiln's backups.
 - Seeing a schedule takes `schedule.read` on all of its targets.
 - Creating one takes `schedule.create`, and each step's own permission on
   each target it reaches: `instance.console.write` for a game server's
-  command, `relay.terminal` for a database's, and `app.terminal` for an
-  App's; `instance.power.<action>`, `database.power`, or `app.manage` for
-  power; `backup.create` for a backup, or `app.files.read` for an App's.
+  command, and `instance.terminal` for a database's or an App's, which run
+  in a shell in its container; `instance.power.<action>` for power,
+  whatever the kind;
+  `backup.create` for a backup, or `instance.files.read` for an App's. A
+  volume, shared by design, takes each of these on its Relay, as backing it
+  up by hand does.
 - Editing takes `schedule.update` and every step permission of both the
   stored schedule and the new one, so removing a step nobody let you run
   doesn't let you edit around it. An edit made after someone else's is
@@ -62,10 +88,23 @@ A schedule belongs to whoever created it, and its backups run as theirs
 whoever last edited it. A personal S3 destination must be the owner's, and
 whoever saves the schedule must own it too or hold
 `platform.backups.manage-storage`; it also takes
-`backup.download` on each target backed up there. A stopped App backup
-stops and starts the App and every App using its volumes, so saving one
-takes `app.manage` on each; the Relay must be online to say which Apps
+`backup.download` on each target backed up there. A stopped App or volume backup
+stops and starts every App using what it backs up, so saving one
+takes `instance.power.stop` on each; the Relay must be online to say which Apps
 those are, unless the schedule already had that step.
+
+## When what it targets moves
+
+A move ([Moving and duplicating](resource-migrations.md)) points each schedule
+that names the old game server, database or App at its copy, in its targets
+and in every step that named it. It's an edit, so it takes what saving it by
+hand does, of whoever moved it: `schedule.update` and every step's permission
+on all its targets and on the copy, its backup destinations, and stopping what
+its stopped backups stop. One they can't save that way stays on the old one,
+and the dialog says so, but for that last part, which takes asking the Relays. Its owner, times and
+steps don't change; a command goes on naming its App's service, which is
+checked as it runs, since a copy may not be deployed yet. Both Relays are sent it in the background, once the copy
+is ready. A volume's schedules stay with it, since what uses it does.
 
 ## Where it runs
 
@@ -88,14 +127,18 @@ each Relay what it holds and what it has run, and sends again any part the
 Relay is missing or holds an older version of; the backup sweep does the
 same every ten minutes. Until a change arrives, the Relay runs what it last
 had, so a change made while a Relay is unreachable, a deletion included,
-takes effect when it's back. A backup step to S3, or an incremental one,
-carries its destination's keys or repository password, which the Relay
-keeps with the schedule so its backups run without Hearth.
+takes effect when it's back. An incremental backup step carries its
+repository's keys and password, which the Relay keeps with the schedule so
+its backups run without Hearth. A full backup step to a bucket carries
+nothing of the bucket: Hearth takes each one when the Relay says it is due
+(see [Backups](backups.md#scheduled-backups)).
 
-The Relay reads cron in its own time zone: its process's `TZ`, which a
-container that doesn't set it leaves at UTC. The time zone saved with a
-schedule doesn't change when it runs; Hearth shows the schedule's times in
-it, UTC for schedules created in the editor.
+Schedules are saved and run in UTC, whatever the Relay's own `TZ`. Hearth
+shows their times in each viewer's browser time zone. The editor's Hourly,
+Daily, Weekly and Monthly presets take a local time and save the UTC cron it
+matches that day, so the local time moves an hour when daylight saving
+starts or ends. A custom cron is written in UTC. A Monthly preset offers days
+1 to 28, and refuses a local time whose UTC day falls outside them.
 
 A fresh installation starts with a daily **Kiln backups** schedule; see
 [Kiln's own backups](backups.md#kilns-own-backups).
@@ -153,6 +196,14 @@ Each target finishes as `succeeded`, `noop` (nothing ran), `failed`,
 `interrupted`, or `skipped_overlap`. The occurrence is `succeeded`, `noop`,
 `partial` when some targets failed, or `failed` when all did. A step
 recorded as `not_run` or skipped doesn't fail its target.
+
+A schedule of backup steps alone carries on after its Relay restarts: each
+backup has an ID of its own, so asking for it again finds the one the Relay
+requeued, and the occurrence ends as its backups do. For a full backup to a
+bucket the Relay waits up to 3 minutes for Hearth to reconnect, then asks it
+again. An occurrence with any other step, or whose schedule was saved since,
+is `interrupted` and never runs again, since a command or power change may
+have gone through.
 
 Occurrences that fell due while a Relay was down are not caught up: on
 start it records one `missed` run per schedule and runs the next one on

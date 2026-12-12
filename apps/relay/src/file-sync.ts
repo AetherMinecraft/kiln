@@ -759,7 +759,13 @@ function syncOperation<TResult>(
     catch: (cause) =>
       cause instanceof RelayFilesystemError
         ? cause
-        : syncError("io_error", operation, errorMessage(cause), cause),
+        : RelayFilesystemError.make({
+            code: "io_error",
+            operation,
+            reason: errorMessage(cause),
+            refusal: false,
+            cause,
+          }),
   })
 }
 
@@ -773,6 +779,7 @@ function syncError(
     code,
     operation,
     reason,
+    refusal: true,
     ...(cause === undefined ? {} : { cause }),
   })
 }

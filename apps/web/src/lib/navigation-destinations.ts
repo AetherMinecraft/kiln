@@ -1,6 +1,7 @@
 import type { ComponentType } from "react"
 import {
   Bell,
+  BellRing,
   CalendarDays,
   CircleUserRound,
   CreditCard,
@@ -18,25 +19,29 @@ import {
   Palette,
   Rocket,
   ScrollText,
+  Settings2,
   ShieldAlert,
   SlidersHorizontal,
+  SquareChevronRight,
   Table2,
   TerminalSquare,
-  Waypoints,
-  Workflow,
+  Users,
+  Variable,
 } from "lucide-react"
 import {
   accessPermissionSupported,
-  builtinTailscaleBrickId,
   type DatabaseEngine,
-  type RelayInstance,
+  type PermissionScopeType,
 } from "@workspace/contracts"
 
 import {
   AppKindIcon,
   DatabaseKindIcon,
+  GroupKindIcon,
+  InstancesKindIcon,
   RelayKindIcon,
   ServerKindIcon,
+  TunnelKindIcon,
 } from "@/components/instance-kind-icon"
 import type { AccessPermission } from "@/lib/permissions"
 import { grantHasPermission } from "@/lib/permissions"
@@ -53,11 +58,13 @@ export interface NavigationDestination {
 export type InfrastructureDestinationAccess =
   | "app-read"
   | "database-read"
+  | "deployments"
   | "domains"
   | "instance-read"
+  | "instances"
   | "manage-relays"
-  | "platform-admin"
   | "sources"
+  | "tunnels"
 
 export interface NavigationAccessCapabilities {
   canManageAccess: boolean
@@ -71,7 +78,7 @@ export interface NavigationAccessCapabilities {
   grants: ReadonlyArray<{
     relayId: string
     resourceId: string
-    resourceType: "app" | "database" | "instance" | "relay"
+    resourceType: PermissionScopeType
     permissions: readonly AccessPermission[]
   }>
   isPlatformAdmin: boolean
@@ -97,12 +104,30 @@ export const infrastructureDestinations = [
     to: "/infra/relays",
   },
   {
+    access: "instances",
+    group: "resources",
+    icon: InstancesKindIcon,
+    keywords: ["infrastructure", "all", "servers", "apps", "databases"],
+    label: "Instances",
+    to: "/infra/instances",
+  },
+  {
+    access: "instances",
+    group: "resources",
+    icon: GroupKindIcon,
+    keywords: ["infrastructure", "instance groups", "stacks"],
+    label: "Groups",
+    to: "/infra/groups",
+  },
+  {
     access: "database-read",
     group: "resources",
     icon: DatabaseKindIcon,
     keywords: ["infrastructure", "mysql"],
     label: "Databases",
     to: "/infra/databases",
+    // Listed under Instances; the link opens it filtered to this kind.
+    tab: false,
   },
   {
     access: "instance-read",
@@ -112,6 +137,8 @@ export const infrastructureDestinations = [
     // Users see "Game Servers"; the code keeps "servers". See AGENTS.md Naming.
     label: "Game Servers",
     to: "/infra/servers",
+    // Listed under Instances; the link opens it filtered to this kind.
+    tab: false,
   },
   {
     access: "app-read",
@@ -120,14 +147,16 @@ export const infrastructureDestinations = [
     keywords: ["infrastructure", "docker", "compose", "containers"],
     label: "Apps",
     to: "/infra/apps",
+    // Listed under Instances; the link opens it filtered to this kind.
+    tab: false,
   },
   {
-    access: "platform-admin",
+    access: "tunnels",
     group: "network",
-    icon: Waypoints,
-    keywords: ["infrastructure", "network"],
-    label: "Tailscale",
-    to: "/infra/tailscale",
+    icon: TunnelKindIcon,
+    keywords: ["infrastructure", "tailscale", "tailnet", "vpn", "private"],
+    label: "Tunnels",
+    to: "/infra/tunnels",
   },
   {
     access: "domains",
@@ -146,7 +175,7 @@ export const infrastructureDestinations = [
     to: "/infra/sources",
   },
   {
-    access: "app-read",
+    access: "deployments",
     group: "network",
     icon: Rocket,
     keywords: ["infrastructure", "deploys", "github", "commits", "releases"],
@@ -157,6 +186,8 @@ export const infrastructureDestinations = [
   NavigationDestination & {
     access: InfrastructureDestinationAccess
     group: "network" | "overview" | "resources"
+    /** False for a list reached by its link but shown under another tab. */
+    tab?: boolean
   }
 >
 
@@ -231,15 +262,14 @@ export type ServerDestinationId =
   | "console"
   | "files"
   | "info"
+  | "logs"
   | "network"
   | "startup"
-
-type ServerWorkspaceKind = "network-stack" | "server"
+  | "terminal"
 
 export interface ServerDestination extends NavigationDestination {
   id: ServerDestinationId
   permission: AccessPermission
-  workspaces: ReadonlyArray<ServerWorkspaceKind>
 }
 
 export const serverDestinations = [
@@ -250,7 +280,24 @@ export const serverDestinations = [
     label: "Console",
     permission: "instance.console.read",
     to: "/server/$serverId/console",
-    workspaces: ["network-stack", "server"],
+  },
+  {
+    // A shell in its container; the console is its own process.
+    icon: SquareChevronRight,
+    id: "terminal",
+    keywords: ["shell", "bash", "exec"],
+    label: "Terminal",
+    permission: "instance.terminal",
+    to: "/server/$serverId/terminal",
+  },
+  {
+    // Its deployments' logs; its own output is the console.
+    icon: ScrollText,
+    id: "logs",
+    keywords: ["deployments", "install", "redeploy"],
+    label: "Logs",
+    permission: "instance.logs.read",
+    to: "/server/$serverId/logs",
   },
   {
     icon: Folder,
@@ -259,7 +306,6 @@ export const serverDestinations = [
     label: "Files",
     permission: "instance.files.read",
     to: "/server/$serverId/files/$",
-    workspaces: ["network-stack", "server"],
   },
   {
     icon: Rocket,
@@ -268,7 +314,6 @@ export const serverDestinations = [
     label: "Startup",
     permission: "instance.configuration.read",
     to: "/server/$serverId/startup",
-    workspaces: ["server"],
   },
   {
     icon: Network,
@@ -277,7 +322,6 @@ export const serverDestinations = [
     label: "Network",
     permission: "instance.network.read",
     to: "/server/$serverId/network",
-    workspaces: ["network-stack", "server"],
   },
   {
     icon: SlidersHorizontal,
@@ -286,33 +330,20 @@ export const serverDestinations = [
     label: "Info",
     permission: "instance.read",
     to: "/server/$serverId/info",
-    workspaces: ["server"],
   },
 ] as const satisfies ReadonlyArray<ServerDestination>
 
-type NavigableServer = Pick<RelayInstance, "brickId">
-
-type AccessibleServer = NavigableServer & {
+interface AccessibleServer {
   id: string
   relayId: string
-}
-
-function destinationsForServer(
-  instance: NavigableServer
-): ReadonlyArray<ServerDestination> {
-  const workspace =
-    instance.brickId === builtinTailscaleBrickId ? "network-stack" : "server"
-  const destinations: ReadonlyArray<ServerDestination> = serverDestinations
-  return destinations.filter((destination) =>
-    destination.workspaces.includes(workspace)
-  )
 }
 
 export function accessibleDestinationsForServer(
   instance: AccessibleServer,
   capabilities: NavigationAccessCapabilities
 ): ReadonlyArray<ServerDestination> {
-  return destinationsForServer(instance).filter((destination) =>
+  const destinations: ReadonlyArray<ServerDestination> = serverDestinations
+  return destinations.filter((destination) =>
     canAccessServerDestination(capabilities, instance, destination.id)
   )
 }
@@ -349,6 +380,61 @@ export function canAccessInstancePermission(
   )
 }
 
+export type TunnelDestinationId = "connected" | "info" | "logs" | "terminal"
+
+export interface TunnelDestination extends NavigationDestination {
+  id: TunnelDestinationId
+  permission: AccessPermission
+}
+
+export const tunnelDestinations = [
+  {
+    icon: SlidersHorizontal,
+    id: "info",
+    keywords: ["details", "settings", "tlds", "login", "tailscale", "gateways"],
+    label: "Info",
+    permission: "instance.read",
+    to: "/tunnel/$tunnelId/info",
+  },
+  {
+    icon: Network,
+    id: "connected",
+    keywords: ["members", "names", "dns"],
+    label: "Connected",
+    permission: "instance.read",
+    to: "/tunnel/$tunnelId/connected",
+  },
+  {
+    icon: ScrollText,
+    id: "logs",
+    keywords: ["output", "coredns", "tailscale", "deployments"],
+    label: "Logs",
+    permission: "instance.logs.read",
+    to: "/tunnel/$tunnelId/logs",
+  },
+  {
+    icon: SquareChevronRight,
+    id: "terminal",
+    keywords: ["shell", "exec"],
+    label: "Terminal",
+    permission: "instance.terminal",
+    to: "/tunnel/$tunnelId/terminal",
+  },
+] as const satisfies ReadonlyArray<TunnelDestination>
+
+/**
+ * A tunnel's pages the viewer may open, from what they may do with it
+ * (`tunnelPermissionsOf`).
+ */
+export function accessibleDestinationsForTunnel(
+  permissions: ReadonlyArray<AccessPermission>
+): ReadonlyArray<TunnelDestination> {
+  const destinations: ReadonlyArray<TunnelDestination> = tunnelDestinations
+  return destinations.filter((destination) =>
+    permissions.includes(destination.permission)
+  )
+}
+
 export type DatabaseDestinationId =
   | "info"
   | "logs"
@@ -377,7 +463,7 @@ export const databaseDestinations = [
     id: "terminal",
     keywords: ["console", "shell", "cli", "psql", "mysql"],
     label: "Terminal",
-    permission: "database.terminal",
+    permission: "instance.terminal",
     to: "/db/$databaseId/terminal",
   },
   {
@@ -402,7 +488,7 @@ export const databaseDestinations = [
     id: "logs",
     keywords: ["output", "container", "errors"],
     label: "Logs",
-    permission: "database.logs.read",
+    permission: "instance.logs.read",
     to: "/db/$databaseId/logs",
   },
 ] as const satisfies ReadonlyArray<DatabaseDestination>
@@ -447,9 +533,9 @@ export function canAccessDatabasePermission(
 
 export function databaseDestinationHref(
   destination: DatabaseDestination,
-  routeId: string
+  instanceId: string
 ): string {
-  return destination.to.replace("$databaseId", encodeURIComponent(routeId))
+  return destination.to.replace("$databaseId", encodeURIComponent(instanceId))
 }
 
 export type AppDestinationId =
@@ -489,7 +575,7 @@ export const appDestinations = [
     id: "terminal",
     keywords: ["console", "shell", "exec", "bash"],
     label: "Terminal",
-    permission: "app.terminal",
+    permission: "instance.terminal",
     to: "/app/$appId/terminal",
   },
   {
@@ -505,7 +591,7 @@ export const appDestinations = [
     id: "files",
     keywords: ["data", "volumes", "upload"],
     label: "Files",
-    permission: "app.files.read",
+    permission: "instance.files.read",
     to: "/app/$appId/files/$",
   },
   {
@@ -513,7 +599,7 @@ export const appDestinations = [
     id: "logs",
     keywords: ["deployment", "output", "containers", "errors"],
     label: "Logs",
-    permission: "app.logs.read",
+    permission: "instance.logs.read",
     to: "/app/$appId/logs",
   },
 ] as const satisfies ReadonlyArray<AppDestination>
@@ -546,9 +632,9 @@ export function accessibleDestinationsForApp(
 
 export function appDestinationHref(
   destination: AppDestination,
-  routeId: string
+  instanceId: string
 ): string {
-  return destination.to.replace("$appId", encodeURIComponent(routeId))
+  return destination.to.replace("$appId", encodeURIComponent(instanceId))
 }
 
 export type RelayDestinationId =
@@ -627,13 +713,15 @@ export const relayDestinations = [
 export type KilnDestinationId =
   | "info"
   | "logs"
-  | "operations"
   | "security"
   | "terminal"
   | "viewer"
 
 export interface KilnDestination extends NavigationDestination {
   id: KilnDestinationId
+  // A tab of another destination, found from the command menu but left out
+  // of the sidebar.
+  sidebar?: false
 }
 
 // Kiln itself: Hearth, its database and cache, and the Traefik in front of
@@ -672,24 +760,8 @@ export const kilnDestinations = [
       "hosts",
     ],
     label: "Security",
-    to: "/kiln/security",
-  },
-  {
-    icon: Workflow,
-    id: "operations",
-    keywords: [
-      "kiln",
-      "hearth",
-      "operations",
-      "lanes",
-      "locks",
-      "queue",
-      "waiting",
-      "running",
-      "stuck",
-    ],
-    label: "Operations",
-    to: "/kiln/operations",
+    sidebar: false,
+    to: "/kiln/info/security",
   },
   {
     icon: Table2,
@@ -713,6 +785,16 @@ export const kilnDestinations = [
     to: "/kiln/terminal",
   },
 ] as const satisfies ReadonlyArray<KilnDestination>
+
+// The tabs of Kiln's Info page.
+export const kilnInfoSections = [
+  { icon: LayoutDashboard, label: "Overview", to: "/kiln/info" },
+  { icon: Users, label: "Users", to: "/kiln/info/users" },
+  { icon: BellRing, label: "Alerts", to: "/kiln/info/alerts" },
+  { icon: Variable, label: "Variables", to: "/kiln/info/variables" },
+  { icon: ShieldAlert, label: "Security", to: "/kiln/info/security" },
+  { icon: Settings2, label: "Settings", to: "/kiln/info/settings" },
+] as const
 
 // Granted on the Relay itself.
 export function canAccessRelayPermission(
@@ -742,9 +824,9 @@ export function accessibleDestinationsForRelay(
 
 export function relayDestinationHref(
   destination: RelayDestination,
-  routeId: string
+  instanceId: string
 ): string {
-  return destination.to.replace("$relayId", encodeURIComponent(routeId))
+  return destination.to.replace("$relayId", encodeURIComponent(instanceId))
 }
 
 export function accessibleInfrastructureDestinations(
@@ -770,8 +852,12 @@ export function canAccessInfrastructureDestination(
         ) === true)
     )
   }
-  if (destination.access === "platform-admin") {
-    return capabilities.isPlatformAdmin
+  if (destination.access === "tunnels") {
+    // A grant on a Relay reaches its tunnels, as it reaches all else there.
+    return (
+      capabilities.isPlatformAdmin ||
+      hasScopedPermission(capabilities, "instance.read", ["relay"])
+    )
   }
   if (destination.access === "sources") {
     // Sources feed syncs. Each person's sources are their own.
@@ -789,6 +875,24 @@ export function canAccessInfrastructureDestination(
       hasScopedPermission(capabilities, "instance.create", ["relay"]) ||
       hasScopedPermission(capabilities, "app.read", ["relay", "app"]) ||
       hasScopedPermission(capabilities, "app.create", ["relay"])
+    )
+  }
+  if (destination.access === "deployments") {
+    // App deployments and game servers' installs and reinstalls.
+    return (
+      hasScopedPermission(capabilities, "app.read", ["relay", "app"]) ||
+      hasScopedPermission(capabilities, "instance.read", ["instance", "relay"])
+    )
+  }
+  if (destination.access === "instances") {
+    // Every game server, App and database together, and the groups they're
+    // in: open to anyone who can open any one kind's list.
+    return infrastructureDestinations.some(
+      (kind) =>
+        (kind.access === "app-read" ||
+          kind.access === "database-read" ||
+          kind.access === "instance-read") &&
+        canAccessInfrastructureDestination(capabilities, kind)
     )
   }
   // Each list also opens for people who can only create there; its create
@@ -856,7 +960,6 @@ function canUseSyncs(capabilities: NavigationAccessCapabilities): boolean {
       "instance",
       "relay",
     ]) ||
-    hasScopedPermission(capabilities, "app.files.write", ["relay", "app"]) ||
     hasScopedPermission(capabilities, "relay.files.write", ["relay"])
   )
 }
@@ -877,6 +980,13 @@ export function canAccessActivity(
     hasScopedPermission(capabilities, "relay.audit.read", ["relay"]) ||
     hasScopedPermission(capabilities, "instance.read", ["instance", "relay"])
   )
+}
+
+/** Whether some Relay lets this person create a game server on it. */
+export function canCreateGameServers(
+  capabilities: NavigationAccessCapabilities
+): boolean {
+  return hasScopedPermission(capabilities, "instance.create", ["relay"])
 }
 
 export function firstAccessibleAppHref(
@@ -918,9 +1028,9 @@ function hasScopedPermission(
 
 export function serverDestinationHref(
   destination: ServerDestination,
-  routeId: string
+  instanceId: string
 ): string {
-  const serverId = encodeURIComponent(routeId)
+  const serverId = encodeURIComponent(instanceId)
   return destination.to.replace("$serverId", serverId).replace(/\/\$$/u, "/")
 }
 

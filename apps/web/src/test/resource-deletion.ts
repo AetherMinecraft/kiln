@@ -6,6 +6,7 @@ import { Database } from "@/effect/database"
 import type { AuthenticatedUser } from "@/lib/auth-session"
 import { operationsAtRest } from "@/operations/test/at-rest"
 import { resetDatabase } from "@/test/database"
+import { relayBackupTaskPage } from "@/test/relay-backup-tasks"
 import {
   insertInstance,
   insertRelay,
@@ -17,9 +18,9 @@ import {
 // What deletion tests share: a fake Relay, and a game server on it that
 // its owner may delete; Apps and volumes are added as a test needs them.
 
-export const relayId = "r".repeat(43)
-export const serverId = "a".repeat(40)
-export const appId = "e".repeat(40)
+export const relayId = "d".repeat(12)
+export const serverId = "a".repeat(12)
+export const appId = "e".repeat(12)
 export const volumeId = "f".repeat(40)
 const at = 1_767_225_600_000
 
@@ -105,37 +106,9 @@ const deletionOf = (resourceId: string) =>
     Effect.map((rows) => rows.find((row) => row.resource_id === resourceId))
   )
 
-/**
- * A Tailscale network on the seeded Relay with these members, as Hearth
- * records it and the Relay holds it.
- */
-export const seedNetwork = (
-  id: string,
-  members: ReadonlyArray<string>,
-  // Other Relays Hearth recorded the network on.
-  alsoOn: ReadonlyArray<string> = []
-) =>
-  Effect.gen(function* () {
-    yield* insertRows("tailscale_network", {
-      created_at: at,
-      domain: "test",
-      id,
-      name: "Test network",
-      updated_at: at,
-    })
-    yield* insertRows(
-      "tailscale_network_deployment",
-      [relayId, ...alsoOn].map((relay) => ({
-        cleanup_next_attempt_at: at,
-        deployment: JSON.stringify({ id, relayId: relay }),
-        network_id: id,
-        observed_at: at,
-        relay_id: relay,
-        updated_at: at,
-      }))
-    )
-    deletionRelay.stacks.set(id, [...members])
-  })
+/** A tunnel's gateway on a Relay: an ID of its own. */
+export const tunnelOf = (tunnelId: string, relay = relayId) =>
+  `${relay.slice(0, 6)}${tunnelId.slice(0, 6)}`
 
 /** Waits, on the live clock, for a deletion to reach one of `statuses`. */
 export const deletionUntil = (
@@ -161,6 +134,24 @@ export const nextBackup = (resourceId: string, previous: string | null) =>
     Effect.map((row) => row?.backup_id ?? "")
   )
 
+/** The Relay reports a final backup failed, as reconciling records it. */
+export const failBackup = (backupId: string) =>
+  Effect.gen(function* () {
+    const database = yield* Database
+    yield* database.execute(
+      "test.failBackup",
+      `UPDATE kiln_backup SET status = 'failed' WHERE id = ?`,
+      [backupId]
+    )
+    yield* database.execute(
+      "test.failBackupTask",
+      `UPDATE kiln_backup_task SET status = 'failed',
+              error = 'Relay disk is full'
+        WHERE backup_id = ?`,
+      [backupId]
+    )
+  })
+
 /** The Relay finished a final backup, as reconciling records it. */
 export const finishBackup = (backupId: string) =>
   Effect.gen(function* () {
@@ -183,29 +174,35 @@ export const serverRecords = selectRows<{ instance_id: string }>(
  * socket keeps.
  */
 export const deletionRelay = {
-  // The volumes each App deletion was allowed to take.
-  appDeletes: [] as Array<ReadonlyArray<string> | undefined>,
   apps: new Set<string>(),
   changes: [] as Array<string>,
+  // The databases it lists, running unless they are among those stopped.
+  databases: new Set<string>(),
+  stoppedDatabases: new Set<string>(),
   frozen: new Map<string, string>(),
   journal: new Map<string, unknown>(),
   servers: new Set<string>(),
-  // Tailscale networks by ID, with their members' IDs, as
-  // `relay.tailscale.stack.state` reports them; and the hostnames Hearth
+  // tunnels by ID, with their members' IDs, as
+  // `tunnel.state` reports them; and the hostnames Hearth
   // last wrote to each network's DNS.
   stacks: new Map<string, Array<string>>(),
   stackDns: new Map<string, Array<string>>(),
-  // Relays that don't answer.
-  unreachable: new Set<string>(),
+  // Who each request said asked, by its operation.
+  subjects: [] as Array<[string, string | undefined]>,
   volumes: [] as Array<FakeVolume>,
+  // Whether it can say yet which Apps use its volumes.
+  volumesReady: true,
+  // Whether Hearth can reach it at all.
+  reachable: true,
 }
 
 /** A volume as the Relay lists it, with only what deletion reads. */
 export interface FakeVolume {
   id: string
+  // What it's called; the first 8 characters of its ID when left out.
+  name?: string
   // Another App's, or a container's, of kind and resource.
   mounts?: Array<{ kind: "app" | "other"; resourceId: string | null }>
-  owner?: string
   users?: Array<{ appId: string; configured: boolean }>
 }
 
@@ -230,7 +227,7 @@ export const seedApp = (volumes: ReadonlyArray<FakeVolume> = []) =>
     // Kiln volumes.
     yield* allow("relay", relayId, [
       "app.delete",
-      "app.files.read",
+      "instance.files.read",
       "backup.create",
       "relay.configure",
     ])
@@ -241,16 +238,19 @@ export const appRecords = selectRows<{ app_id: string }>("app").pipe(
 )
 
 function resetDeletionRelay(servers: ReadonlyArray<string>): void {
-  deletionRelay.appDeletes.length = 0
   deletionRelay.apps.clear()
   deletionRelay.changes.length = 0
+  deletionRelay.databases.clear()
+  deletionRelay.stoppedDatabases.clear()
   deletionRelay.frozen.clear()
   deletionRelay.journal.clear()
   deletionRelay.servers.clear()
   deletionRelay.stacks.clear()
   deletionRelay.stackDns.clear()
-  deletionRelay.unreachable.clear()
+  deletionRelay.subjects.length = 0
   deletionRelay.volumes.length = 0
+  deletionRelay.volumesReady = true
+  deletionRelay.reachable = true
   for (const id of servers) deletionRelay.servers.add(id)
 }
 
@@ -265,14 +265,13 @@ export const deletionRelayConnection = {
     operation: string,
     payload: Record<string, unknown>,
     _timeout?: number,
-    _subject?: string,
+    subject?: string,
     _signal?: AbortSignal,
     frame: { operationId?: string } = {}
   ): Promise<unknown> => {
     const state = deletionRelay
-    if (state.unreachable.has(relay.id)) {
-      throw new Error("The Relay isn't connected")
-    }
+    if (!state.reachable) throw new Error("The Relay is not connected")
+    state.subjects.push([operation, subject])
     if (operation === "operation.get") {
       return (
         state.journal.get(String(payload.operationId)) ?? { status: "unknown" }
@@ -283,23 +282,38 @@ export const deletionRelayConnection = {
       const id = String(
         (payload.requests as Array<{ id: string }>)[0]?.id ?? ""
       )
-      return operation === "app.list" && state.apps.has(id) ? [{ id }] : []
+      if (operation === "app.list") return state.apps.has(id) ? [{ id }] : []
+      return state.databases.has(id)
+        ? [
+            {
+              id,
+              observedState: state.stoppedDatabases.has(id)
+                ? "stopped"
+                : "running",
+            },
+          ]
+        : []
     }
     if (operation === "relay.volumes.read") return listedVolumes()
-    if (operation === "relay.tailscale.stack.state") return stackStates()
-    if (operation === "relay.tailscale.stack.dns") {
+    if (operation === "tunnel.state") return stackStates()
+    if (operation === "tunnel.dns") {
+      const gatewayId = String(payload.id)
       state.stackDns.set(
-        String(payload.id),
-        (payload.records as Array<{ hostname: string }>).map(
-          ({ hostname }) => hostname
+        [...state.stacks.keys()].find((id) => tunnelOf(id) === gatewayId) ??
+          gatewayId,
+        (payload.records as Array<{ name: string }>).map(({ name }) =>
+          name.replace(/\.test$/u, "")
         )
       )
       return {}
     }
     // Backups are queued and followed by Hearth's own records here.
-    if (operation === "backup.task.list") return []
+    if (operation === "backup.task.list") return relayBackupTaskPage([])
     if (operation === "backup.task.enqueue") {
       throw new Error("The Relay's backup queue is busy")
+    }
+    if (operation === "schedule.remove") {
+      return { removed: true, revision: payload.revision }
     }
     state.changes.push(operation)
     const id = String(
@@ -318,19 +332,9 @@ export const deletionRelayConnection = {
       case "app.delete":
       case "relay.volumes.delete":
         if (operation === "app.delete") {
-          const allowed = payload.volumeIds as ReadonlyArray<string> | undefined
-          state.appDeletes.push(allowed)
+          // It goes without any volume it used.
           state.apps.delete(id)
           leaveNetworks(id)
-          // It takes the volumes only it uses that its deletion names.
-          state.volumes = state.volumes.filter(
-            (volume) =>
-              !(
-                volume.owner === id &&
-                onlyUsedBy(volume, id) &&
-                (allowed ?? [volume.id]).includes(volume.id)
-              )
-          )
         } else {
           state.volumes = state.volumes.filter((volume) => volume.id !== id)
         }
@@ -341,6 +345,7 @@ export const deletionRelayConnection = {
       case "instance.delete":
       case "database.delete":
         state.servers.delete(id)
+        state.databases.delete(id)
         leaveNetworks(id)
         state.frozen.delete(id)
         result =
@@ -367,11 +372,11 @@ function stackStates() {
       address: `10.1.1.${index + 10}`,
       enabled: true,
       frozen: deletionRelay.frozen.has(memberId.split(":")[1] ?? ""),
-      hostname: memberId.replaceAll(":", "-"),
       memberId,
     })),
-    id,
+    id: tunnelOf(id),
     removalPending: false,
+    tailnetId: id,
   }))
 }
 
@@ -386,26 +391,20 @@ function leaveNetworks(resourceId: string) {
   }
 }
 
-function onlyUsedBy(volume: FakeVolume, appId: string): boolean {
-  return (
-    (volume.users ?? []).every((user) => user.appId === appId) &&
-    (volume.mounts ?? []).every(
-      (mount) => mount.kind === "app" && mount.resourceId === appId
-    )
-  )
-}
-
 function listedVolumes() {
   return {
     filesAvailable: false,
     measuring: false,
-    protection: { ready: true, reason: null },
+    protection: deletionRelay.volumesReady
+      ? { ready: true, reason: null }
+      : { ready: false, reason: "Still reading its containers" },
+    missing: [],
     uncovered: [],
     volumes: deletionRelay.volumes.map((volume) => ({
       createdAt: null,
-      dockerName: `volume-${volume.id.replace("/", "_")}`,
+      dockerName: `kiln-${volume.id.slice(0, 8)}`,
       id: volume.id,
-      kind: volume.owner ? "app" : "kiln",
+      kind: "kiln",
       mountpoint: null,
       mounts: (volume.mounts ?? []).map((mount) => ({
         container: `${mount.kind}-container`,
@@ -415,13 +414,11 @@ function listedVolumes() {
         resourceId: mount.resourceId,
         running: false,
       })),
-      name: volume.id.split("/").at(-1),
-      owner: volume.owner
-        ? { appId: volume.owner, volume: volume.id.split("/").at(-1) }
-        : null,
+      name: volume.name ?? volume.id.slice(0, 8),
       sizeBytes: null,
       users: (volume.users ?? []).map((user) => ({
         ...user,
+        composeKey: null,
         mounted: !user.configured,
       })),
     })),
@@ -442,7 +439,6 @@ function snapshot(relayId: string) {
       name: "Survival",
       observedState: "stopped",
       service: "survival",
-      shortId: id.slice(0, 8),
       status: "stopped",
       version: "1.21",
     })),

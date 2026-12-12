@@ -17,13 +17,12 @@ import {
   RELAY_JOIN_INVITATION_LABEL,
   RELAY_JOIN_HOLD_MAX_MS,
   RELAY_JOIN_LIFETIME_MS,
-  relayControlDialV1Feature,
   relayJoinHeldHeader,
   relayJoinHoldHeader,
   relayJoinSavedHeader,
-  relayJoinPairingV1Feature,
   type RelayJoinEnvelope,
   RelayJoinAnnouncementSchema,
+  type RelayJoinState,
   type RelayJoinStatus,
   RelayOperationLookupSchema,
   relayInstallationSchema,
@@ -66,11 +65,11 @@ import {
   decryptPrivateKey,
   encryptPrivateKey,
   findPersistedRelayRow,
+  findPersistedRelayRowByFingerprint,
   inspectPersistedRelay,
   listPersistedRelays,
   pairingResponseSchema,
   persistPairedRelayEffect,
-  postPairingRequest,
   publicKeyFingerprint,
   publishRelayCollectionChange,
   verifyPairingResponse,
@@ -163,15 +162,6 @@ const watchJoin = (joinId: string) =>
     )
   )
 
-export type RelayJoinState =
-  | "waiting"
-  | "announced"
-  | "confirming"
-  | "needs_review"
-  | "paired"
-  | "expired"
-  | "revoked"
-
 type RelayJoinProgress = "pairing" | "saved" | "connected" | "installation"
 
 /** What someone confirmed a join with, frozen when they did. */
@@ -206,7 +196,6 @@ interface RelayJoinRow extends RowDataPacket {
   envelope_digest: string | null
   error: string | null
   expires_at: number | string
-  features: ReadonlyArray<string> | string | null
   id: string
   intent: RelayJoinIntent | string | null
   lease_until: number | string | null
@@ -250,7 +239,6 @@ export interface RelayJoinView {
     readonly relayName: string
     // Whether the Relay pairs through its announcements and connects to
     // Hearth itself, so it can be added though Hearth can't reach it.
-    readonly reachesHearth: boolean
     // Why Hearth can't reach the Relay yet, while it waits to be confirmed.
     readonly unreachable: string | null
   } | null
@@ -295,7 +283,7 @@ const SELECT_JOIN = `SELECT id, created_by, secret_ciphertext, client_public_key
          client_private_key_ciphertext, expires_at, state, progress, envelope,
          envelope_digest, announced_at, intent, observed_installation,
          claim_generation, lease_until, claimed_fingerprint, paired_relay_id,
-         error, created_at, features, pairing_request, pairing_response
+         error, created_at, pairing_request, pairing_response
     FROM ${databaseTable("relay_join")}`
 
 function json<T>(value: T | string | null): T | null {
@@ -323,16 +311,16 @@ const joinView = Effect.fn("relayJoin.view")(function* (row: RelayJoinRow) {
       ? yield* promiseEffect(listPersistedRelays)
       : []
   const existing = envelope
-    ? (relays.find((relay) => relay.id === envelope.relayFingerprint) ?? null)
+    ? (relays.find(
+        (relay) => relay.fingerprint === envelope.relayFingerprint
+      ) ?? null)
     : null
   const unreachable =
     envelope && row.state === "announced"
       ? yield* promiseEffect(() => relayReachProblem(row.id, envelope))
       : null
   const addressTakenBy =
-    envelope && !(unreachable && pairsThroughAnnouncements(row))
-      ? relayAtAddress(envelope, relays)
-      : null
+    envelope && !unreachable ? relayAtAddress(envelope, relays) : null
   const defaultName =
     existing?.name ??
     (envelope
@@ -356,7 +344,6 @@ const joinView = Effect.fn("relayJoin.view")(function* (row: RelayJoinRow) {
               : null,
             installation: envelope.installation,
             managedTls: envelope.caCertificatePem !== null,
-            reachesHearth: pairsThroughAnnouncements(row),
             relayBuild: envelope.relayBuild,
             relayFingerprint: envelope.relayFingerprint,
             relayName: envelope.relayName,
@@ -390,7 +377,7 @@ function relayAtAddress(
   return (
     relays.find(
       (relay) =>
-        relay.id !== envelope.relayFingerprint &&
+        relay.fingerprint !== envelope.relayFingerprint &&
         relay.hostname === control.hostname &&
         relay.port === port
     ) ?? null
@@ -784,16 +771,9 @@ const acceptAnnouncement = Effect.fn("relayJoin.announce")(function* (
           yield* transaction.execute(
             `UPDATE ${databaseTable("relay_join")}
                 SET state = 'announced', envelope = ?, envelope_digest = ?,
-                    features = ?, announced_at = ?, updated_at = ?
+                    announced_at = ?, updated_at = ?
               WHERE id = ? AND state = 'waiting'`,
-            [
-              JSON.stringify(announcement.envelope),
-              digest,
-              JSON.stringify(announcement.features ?? []),
-              now,
-              now,
-              row.id,
-            ]
+            [JSON.stringify(announcement.envelope), digest, now, now, row.id]
           )
           // At once, however long the Relay would wait: this answer makes
           // its invitation, and the installer prints the link to confirm
@@ -902,7 +882,6 @@ export const confirmRelayJoinEffect = Effect.fn("relayJoin.confirm")(
           // nothing about a Relay that connects to Hearth itself and that
           // Hearth can't reach there.
           const sharesAddress =
-            pairsThroughAnnouncements(row) &&
             (yield* promiseEffect(() =>
               relayReachProblem(row.id, envelope)
             )) !== null
@@ -956,7 +935,7 @@ export const confirmRelayJoinEffect = Effect.fn("relayJoin.confirm")(
             )
           }
           const existing = yield* promiseEffect(() =>
-            findPersistedRelayRow(envelope.relayFingerprint)
+            findPersistedRelayRowByFingerprint(envelope.relayFingerprint)
           )
           if (
             existing &&
@@ -1151,7 +1130,7 @@ const driveJoin = Effect.fnUntraced(function* (
         return yield* inLanes(
           "relay.join.step",
           "Pairing this Relay",
-          envelope ? [exclusive(relayKey(envelope.relayFingerprint))] : [],
+          envelope ? [exclusive(relayKey(envelope.relayId))] : [],
           joinStep(row, generation, untilChange)
         ).pipe(
           Effect.as("next" as const),
@@ -1235,13 +1214,12 @@ const pairJoinedRelay = Effect.fn("relayJoin.pair")(function* (
     row.client_private_key_ciphertext
   ).plaintext
   const secret = decryptPrivateKey(row.secret_ciphertext).plaintext
-  // A Relay that pairs through its announcements is never reached here: it
-  // takes the request from Hearth's next answer and replies in its next
-  // announcement, which `acceptAnnouncement` keeps.
-  const throughAnnouncements = pairsThroughAnnouncements(row)
+  // The Relay is never reached here: it takes the request from Hearth's
+  // next answer and replies in its next announcement, which
+  // `acceptAnnouncement` keeps.
   const saved = json(row.pairing_request)
   const request = saved ?? pairingRequest(row, envelope, secret, privateKey)
-  if (throughAnnouncements && !saved) {
+  if (!saved) {
     yield* claimWrite(row.id, generation, "pairing_request = ?", [
       JSON.stringify(request),
     ])
@@ -1249,7 +1227,7 @@ const pairJoinedRelay = Effect.fn("relayJoin.pair")(function* (
   }
   const nonce = request.nonce
   const reply = json(row.pairing_response)
-  if (throughAnnouncements && !reply) {
+  if (!reply) {
     if (Number(row.expires_at) <= now) {
       return yield* Effect.fail(
         new RelayJoinFailure(
@@ -1260,16 +1238,19 @@ const pairJoinedRelay = Effect.fn("relayJoin.pair")(function* (
     yield* untilChange(REPLY_POLL_MS)
     return
   }
-  const response = throughAnnouncements
-    ? pairingResponseSchema.parse(reply)
-    : yield* postJoinPairingRequest(envelope, request)
+  const response = pairingResponseSchema.parse(reply)
   // One kept past its expiry, as across a restart, is asked for again: the
   // next answer carries the request once more, and the Relay signs anew.
-  if (throughAnnouncements && response.expiresAt <= Date.now()) {
+  if (response.expiresAt <= Date.now()) {
     yield* claimWrite(row.id, generation, "pairing_response = NULL", [])
     return
   }
   verifyPairingResponse(envelope, nonce, response)
+  if (response.relayId !== envelope.relayId) {
+    return yield* Effect.fail(
+      new Error("The Relay answered with a different ID than it announced")
+    )
+  }
   if (response.clientId !== publicKeyFingerprint(row.client_public_key)) {
     return yield* Effect.fail(
       new Error("Relay paired an unexpected Hearth client identity")
@@ -1296,7 +1277,7 @@ const pairJoinedRelay = Effect.fn("relayJoin.pair")(function* (
               SET progress = 'saved', paired_relay_id = ?,
                   client_private_key_ciphertext = NULL, updated_at = ?
             WHERE id = ? AND claim_generation = ? AND state = 'confirming'`,
-          [envelope.relayFingerprint, Date.now(), row.id, generation]
+          [envelope.relayId, Date.now(), row.id, generation]
         )
         if (saved.affectedRows === 0)
           return yield* Effect.fail(new StaleClaim())
@@ -1307,14 +1288,15 @@ const pairJoinedRelay = Effect.fn("relayJoin.pair")(function* (
     clientPrivateKeyCiphertext: encryptPrivateKey(privateKey),
     clientPublicKey: row.client_public_key,
     clientRole: response.role,
-    // A Relay that dials Hearth keeps doing so; Hearth's own connection is
+    // The Relay dials Hearth and keeps doing so; Hearth's own connection is
     // the fallback, when it can reach the Relay at all.
-    ...(throughAnnouncements ? { controlDial: "relay" as const } : {}),
+    controlDial: "relay",
     createdBy: intent.createdBy,
     creatorUserId: intent.creatorUserId,
     expectedExisting: existing !== null,
+    fingerprint: envelope.relayFingerprint,
     hostname: control.hostname,
-    id: envelope.relayFingerprint,
+    id: envelope.relayId,
     name,
     port: Number(control.port || 443),
     relayCaCertificate: envelope.caCertificatePem,
@@ -1327,9 +1309,9 @@ const pairJoinedRelay = Effect.fn("relayJoin.pair")(function* (
     const { closeRelayConnection } = yield* promiseEffect(
       () => import("@/lib/relay-connection")
     )
-    closeRelayConnection(envelope.relayFingerprint)
+    closeRelayConnection(envelope.relayId)
   }
-  publishRelayCollectionChange(envelope.relayFingerprint, [intent.createdBy])
+  publishRelayCollectionChange(envelope.relayId, [intent.createdBy])
 })
 
 // Hearth's signed pairing request for a join's Relay, with the join's key.
@@ -1363,43 +1345,6 @@ function pairingRequest(
   }
 }
 
-// Sends a pairing request straight to a Relay that can't take it through
-// its announcements.
-const postJoinPairingRequest = Effect.fnUntraced(function* (
-  envelope: RelayJoinEnvelope,
-  request: RelayPairingRequestContract
-) {
-  const pairingOrigin = relayPairingOrigin({
-    browserOrigin: new URL(envelope.browserOrigin),
-    caCertificatePem: envelope.caCertificatePem,
-  })
-  yield* Effect.try({
-    try: () =>
-      assertRelayAddress(pairingOrigin.hostname.replace(/^\[|\]$/gu, "")),
-    catch: (cause) => cause,
-  })
-  return yield* promiseEffect(async () =>
-    pairingResponseSchema.parse(
-      await postPairingRequest(
-        new URL("/v1/pair", pairingOrigin),
-        envelope.caCertificatePem,
-        request,
-        relayDestinationLookup
-      )
-    )
-  )
-})
-
-// Whether a join's Relay pairs through its announcements and opens its
-// control connection to Hearth, so Hearth needn't reach it.
-function pairsThroughAnnouncements(row: RelayJoinRow): boolean {
-  const features = json(row.features) ?? []
-  return (
-    features.includes(relayJoinPairingV1Feature) &&
-    features.includes(relayControlDialV1Feature)
-  )
-}
-
 // Reaches the Relay over its session and reads its installation ID, which
 // may have changed since it announced itself.
 const connectJoinedRelay = Effect.fn("relayJoin.connect")(function* (
@@ -1408,37 +1353,44 @@ const connectJoinedRelay = Effect.fn("relayJoin.connect")(function* (
   intent: RelayJoinIntent,
   generation: number
 ) {
-  yield* Effect.annotateCurrentSpan("relay.id", envelope.relayFingerprint)
+  yield* Effect.annotateCurrentSpan("relay.id", envelope.relayId)
   // Whether Hearth can reach the Relay itself, asked while it connects.
-  const reach = pairsThroughAnnouncements(row)
-    ? yield* Effect.forkChild(joinReach(row.id, envelope))
-    : null
-  const observed = yield* readInstallation(envelope.relayFingerprint)
-  // The client this one replaces can't do anything without its key, which
-  // Hearth no longer has; revoke it anyway.
+  const reach = yield* Effect.forkChild(joinReach(row.id, envelope))
+  const observed = yield* readInstallation(envelope.relayId)
+  // The old link may still own storage grants. Revoke it before resending
+  // them. A lost reply is safe to retry, including from the saved join step.
   if (
     intent.previousClientId &&
     intent.previousClientId !== publicKeyFingerprint(row.client_public_key)
   ) {
-    yield* relayCall(envelope.relayFingerprint, "relay.clients.revoke", {
-      clientId: intent.previousClientId,
-    }).pipe(
+    yield* relayCall(
+      envelope.relayId,
+      "relay.clients.revoke",
+      { clientId: intent.previousClientId },
+      undefined,
+      intent.createdBy
+    ).pipe(
+      Effect.retry({ times: 2, schedule: Schedule.exponential("250 millis") }),
       Effect.withSpan("relayJoin.revokePreviousClient"),
-      Effect.catchCause((cause) =>
-        Effect.logWarning(
-          "Couldn't revoke the Relay's previous Hearth client",
-          cause
-        )
+      Effect.mapError(
+        () =>
+          new RelayJoinFailure(
+            "Couldn't confirm removal of the previous Hearth link. It may still hold App storage grants. Try again."
+          )
       )
     )
+    const { rebindRelayStorage } = yield* promiseEffect(
+      () => import("@/effect/app-destinations")
+    )
+    yield* rebindRelayStorage(envelope.relayId)
   }
-  yield* promiseEffect(() =>
-    inspectPersistedRelay(envelope.relayFingerprint)
-  ).pipe(Effect.ignore)
+  yield* promiseEffect(() => inspectPersistedRelay(envelope.relayId)).pipe(
+    Effect.ignore
+  )
   // Browsers can't reach a Relay Hearth can't, so its consoles and
   // transfers go through Hearth.
-  if (reach && (yield* Fiber.join(reach)) !== null) {
-    yield* useHearthForBrowsers(envelope.relayFingerprint).pipe(
+  if ((yield* Fiber.join(reach)) !== null) {
+    yield* useHearthForBrowsers(envelope.relayId, intent.createdBy).pipe(
       Effect.catchCause((cause) =>
         Effect.logWarning(
           "Couldn't send the Relay's browser traffic through Hearth",
@@ -1457,7 +1409,7 @@ const connectJoinedRelay = Effect.fn("relayJoin.connect")(function* (
 
 // Puts the Relay in `hearth` proxy mode, keeping its other proxy settings.
 const useHearthForBrowsers = Effect.fn("relayJoin.useHearthForBrowsers")(
-  function* (relayId: string) {
+  function* (relayId: string, subject: string) {
     const current = relayProxyReadSchema.parse(
       yield* relayCall(relayId, "relay.proxy.read", {
         includeDiagnostics: true,
@@ -1468,7 +1420,8 @@ const useHearthForBrowsers = Effect.fn("relayJoin.useHearthForBrowsers")(
       relayId,
       "relay.proxy.write",
       relayProxySettingsSchema.parse({ ...current.settings, mode: "hearth" }),
-      240_000
+      240_000,
+      subject
     )
   }
 )
@@ -1490,7 +1443,7 @@ const applyInstallation = Effect.fn("relayJoin.applyInstallation")(function* (
       generation,
       "paired",
       false,
-      envelope.relayFingerprint
+      envelope.relayId
     )
   }
   if (observed?.id === intent.targetInstallationId) {
@@ -1499,7 +1452,7 @@ const applyInstallation = Effect.fn("relayJoin.applyInstallation")(function* (
       generation,
       "paired",
       true,
-      envelope.relayFingerprint
+      envelope.relayId
     )
   }
   if (
@@ -1524,7 +1477,7 @@ const recoverInstallation = Effect.fn("relayJoin.recoverInstallation")(
     generation: number
   ) {
     const lookup = Schema.decodeUnknownSync(RelayOperationLookupSchema)(
-      yield* relayCall(envelope.relayFingerprint, "operation.get", {
+      yield* relayCall(envelope.relayId, "operation.get", {
         operationId: intent.installationOperationId,
       })
     )
@@ -1535,7 +1488,7 @@ const recoverInstallation = Effect.fn("relayJoin.recoverInstallation")(
           generation,
           "paired",
           true,
-          envelope.relayFingerprint
+          envelope.relayId
         )
       case "running":
         yield* Effect.sleep("2 seconds")
@@ -1543,14 +1496,14 @@ const recoverInstallation = Effect.fn("relayJoin.recoverInstallation")(
       case "failed":
       case "interrupted":
       case "unknown": {
-        const current = yield* readInstallation(envelope.relayFingerprint)
+        const current = yield* readInstallation(envelope.relayId)
         return current.id === intent.targetInstallationId
           ? yield* finishJoin(
               row.id,
               generation,
               "paired",
               true,
-              envelope.relayFingerprint
+              envelope.relayId
             )
           : yield* needsReview(row.id, generation, current)
       }
@@ -1566,7 +1519,7 @@ const replaceInstallation = Effect.fnUntraced(function* (
     () => import("@/lib/relay-connection")
   )
   const relay = (yield* promiseEffect(listPersistedRelays)).find(
-    (candidate) => candidate.id === envelope.relayFingerprint
+    (candidate) => candidate.id === envelope.relayId
   )
   if (!relay) return yield* Effect.fail(new Error("The Relay isn't saved"))
   yield* promiseEffect(() =>
@@ -1616,7 +1569,9 @@ const relayCall = Effect.fnUntraced(function* (
     | "relay.proxy.write"
     | "operation.get",
   payload: unknown,
-  timeoutMs = 10_000
+  timeoutMs = 10_000,
+  /** Whoever joined the Relay, for a change the join makes for them. */
+  subject?: string
 ) {
   const { relayRpc } = yield* promiseEffect(
     () => import("@/lib/relay-connection")
@@ -1626,7 +1581,7 @@ const relayCall = Effect.fnUntraced(function* (
   )
   if (!relay) return yield* Effect.fail(new Error("The Relay isn't saved"))
   return yield* promiseEffect(() =>
-    relayRpc(relay, operation, payload, timeoutMs)
+    relayRpc(relay, operation, payload, timeoutMs, subject)
   )
 })
 
@@ -1681,6 +1636,13 @@ const finishJoin = Effect.fnUntraced(function* (
       }
     })
   )
+  if (sendInstallationId && relayId) {
+    // Connected before it sent its ID, with which it proves where it runs.
+    const { reconnectRelayConnection } = yield* promiseEffect(
+      () => import("@/lib/relay-connection")
+    )
+    reconnectRelayConnection(relayId)
+  }
   if (state === "paired" && relayId) {
     const { checkAddedRelayPublicRoute } = yield* promiseEffect(
       () => import("@/server/relay-public-route.server")

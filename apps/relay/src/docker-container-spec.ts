@@ -37,8 +37,8 @@ export interface ContainerMount {
 }
 
 export interface ContainerHealthcheck {
-  /** Run with the image's shell. */
-  readonly command: string
+  /** A string uses the image’s shell. An array runs the executable directly. */
+  readonly command: string | readonly string[]
   readonly intervalMs: number
   readonly timeoutMs: number
   readonly startPeriodMs: number
@@ -102,6 +102,11 @@ export interface ContainerSpec {
   readonly volumesFrom?: ReadonlyArray<string>
   /** Docker removes the container once it exits. */
   readonly autoRemove?: boolean
+  /** How Docker keeps its output, such as `json-file` with `max-size`. */
+  readonly logConfig?: {
+    readonly type: string
+    readonly config?: Readonly<Record<string, string>>
+  }
 }
 
 /**
@@ -150,7 +155,10 @@ function containerCreateBody(spec: ContainerSpec): unknown {
               ...(healthcheck.startIntervalMs !== undefined && {
                 StartInterval: healthcheck.startIntervalMs * 1e6,
               }),
-              Test: ["CMD-SHELL", healthcheck.command],
+              Test:
+                typeof healthcheck.command === "string"
+                  ? ["CMD-SHELL", healthcheck.command]
+                  : ["CMD", ...healthcheck.command],
               Timeout: healthcheck.timeoutMs * 1e6,
             },
     }),
@@ -176,6 +184,12 @@ function containerCreateBody(spec: ContainerSpec): unknown {
           PathInContainer: path,
           PathOnHost: path,
         })),
+      }),
+      ...(spec.logConfig && {
+        LogConfig: {
+          Config: { ...spec.logConfig.config },
+          Type: spec.logConfig.type,
+        },
       }),
       ...(spec.memory && { Memory: ramInBytes(spec.memory) }),
       ...(spec.memoryReservation && {

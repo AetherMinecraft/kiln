@@ -1,28 +1,33 @@
 import { randomBytes, randomUUID } from "node:crypto"
 import type { RowDataPacket } from "mysql2/promise"
-import { Clock, Effect, Result } from "effect"
+import { Clock, Effect, Result, Schema } from "effect"
 
 import type {
+  BackupArtifactKind,
   BackupConsistency,
   BackupCreateTaskInput,
   BackupDeleteTaskInput,
   BackupRestoreTaskInput,
   BackupTaskPhase,
+  BackupTarget,
   BackupTaskStatus,
+  BackupDownloadFormat,
   BackupTargetKind,
-  RelayBackupTask,
+  RelayBackupTaskReport,
 } from "@workspace/contracts"
 import {
-  backupArtifactFilename,
+  backupDownloadFormats,
+  backupDownloadFormatSchema,
+  backupExportFilename,
   backupFailureCodeFromMessage,
   BACKUP_EXPORT_TTL_MAX_MS,
   BACKUP_EXPORT_TTL_MIN_MS,
+  backupTargetSupportsIncremental,
   isArchiveCreateTaskResult,
   isResticCreateTaskResult,
   resticS3BucketSchema,
   resticS3RegionSchema,
 } from "@workspace/contracts"
-
 import { decryptWithKeyring, encryptWithKeyring } from "../../keyring.mjs"
 import { Database } from "@/effect/database"
 import { isDeadlock } from "@/effect/database-deadlocks"
@@ -34,17 +39,18 @@ import {
   BackupStorageError,
   CredentialError,
 } from "@/effect/errors"
-import { backupTargetApp } from "@/lib/backup-target-permissions"
+import {
+  backupDestinationRefusal,
+  backupDestinationUse,
+} from "@/backups/destinations/use"
 import { databaseTable } from "@/lib/database-config"
 import { betterAuthSecrets } from "@/lib/environment"
 import {
   backupObjectKey,
-  deleteS3BackupPrefix,
   isSafeResticObjectPrefix,
   RESTIC_OBJECT_PREFIX_ERROR,
   resticRepositoryObjectPrefix,
 } from "@/backups/destinations/s3"
-import { loadBackupStorageCredentialEffect } from "@/backups/destinations/s3"
 
 const RESTIC_REPOSITORY_PASSWORD_PURPOSE = "kiln-restic-repository-password"
 // Running copy tasks untouched this long are treated as abandoned.
@@ -73,6 +79,15 @@ interface BackupStorageKeyRow extends RowDataPacket {
   region: string
 }
 
+/**
+ * The order of a backup's copies, read as `artifact`, the first being the
+ * one a restore reads: the Relay's own before a bucket's, then the earliest
+ * stored. Copies reserved together share a time, so their IDs decide
+ * between them: without that a restore sent twice could name two copies.
+ */
+const backupCopyOrderSql =
+  "(artifact.storage_id IS NULL) DESC, artifact.created_at ASC, artifact.id ASC"
+
 interface BackupArtifactRow extends RowDataPacket {
   backup_id: string
   bytes: number | string | null
@@ -84,6 +99,12 @@ interface BackupArtifactRow extends RowDataPacket {
   object_key: string | null
   status: "available" | "deleted" | "deleting" | "failed" | "queued" | "running"
   storage_id: string | null
+}
+
+// A copy as the catalog lists it, with whether it waits for Hearth to see it
+// in its bucket (`checkingSql`, which every catalog query selects).
+interface BackupCatalogArtifactRow extends BackupArtifactRow {
+  checking: number | string
 }
 
 interface BackupCopyTaskRow extends RowDataPacket {
@@ -140,6 +161,8 @@ interface BackupRow extends RowDataPacket {
   id: string
   linked_from_backup_id: string | null
   linked_from_target_id: string | null
+  /** Its old ID, from before 12-character instance IDs. */
+  linked_from_legacy_id?: string | null
   name: string
   reason: "final_delete" | "manual" | "pre_restore" | "scheduled"
   relay_id: string
@@ -183,7 +206,7 @@ export interface BackupCatalogPageInput {
    */
   appScopes: ReadonlyArray<{ appId: string | null; relayId: string }>
   /**
-   * Only backups of what an App owns or uses: its folder, the volumes its
+   * Only backups of what an App owns or uses: the volumes its
    * Compose project owns, and the Kiln volumes it uses.
    */
   app?: {
@@ -227,8 +250,11 @@ interface DispatchableBackupRow extends RowDataPacket {
   consistency: BackupConsistency | null
   create_task_id: string | null
   exclude_patterns: unknown
+  export_format: string | null
   linked_from_backup_id: string | null
   linked_from_target_id: string | null
+  /** Its old ID, from before 12-character instance IDs. */
+  linked_from_legacy_id?: string | null
   object_key: string | null
   reason: BackupCreateTaskInput["reason"]
   repository_id: string | null
@@ -240,10 +266,16 @@ interface DispatchableBackupRow extends RowDataPacket {
   task_created_at_ms: number
   task_id: string
   task_kind: "create" | "delete" | "export" | "restore"
+  task_target_id: string | null
+  task_target_kind: BackupRow["target_kind"] | null
 }
 
 interface KnownBackupTaskRow extends RowDataPacket {
   task_kind?: string
+  task_target_kind?: string | null
+  task_target_id?: string | null
+  backup_target_kind?: string
+  backup_target_id?: string
   backup_mode: BackupRow["backup_mode"]
   backup_status: BackupRow["status"]
   reason?: string
@@ -268,12 +300,12 @@ export interface BackupCatalogRecord {
   artifacts: Array<BackupArtifactRecord>
   artifactKind: BackupRow["artifact_kind"]
   backupMode: BackupRow["backup_mode"]
-  /** The backups started with it, as an App's folder's and volumes' are. */
+  /** The backups started with it, as an App's volumes are. */
   batchId: string | null
   bytes: number | null
   checksumSha256: string | null
   completedAt: string | null
-  /** An App's folder or a volume: taken live, or with what uses it stopped. */
+  /** A volume: taken live, or with what uses it stopped. */
   consistency: BackupConsistency | null
   createdBy: string | null
   createdAt: string
@@ -310,6 +342,8 @@ export interface BackupCatalogRecord {
 
 export interface BackupArtifactRecord {
   bytes: number | null
+  /** Uploaded by its Relay, and waiting for Hearth to see it in the bucket. */
+  checking: boolean
   checksumSha256: string | null
   error: string | null
   errorCode: string | null
@@ -400,12 +434,21 @@ export interface BackupRestoreDispatch {
 
 export interface BackupExportDispatch {
   backupId: string
+  format: BackupDownloadFormat
   kind: "export"
   repositoryPassword?: string
   snapshotId: string
-  target: { id: string; kind: "instance" }
+  target: { id: string; kind: BackupTargetKind }
   taskId: string
   ttlMs: number
+}
+
+/** A queued task whose catalog record lacks what its Relay task needs. */
+export interface UndispatchableBackupTask {
+  backupId: string
+  kind: "undispatchable"
+  reason: string
+  taskId: string
 }
 
 export type BackupDispatch =
@@ -421,7 +464,7 @@ export interface BackupCreateReservation {
   batchId?: string
   /** How many; stopped, they share one stopped window on the Relay. */
   batchSize?: number
-  /** An App's folder or a volume's; absent is live. */
+  /** A volume's; absent is live. */
   consistency?: BackupConsistency
   createdBy: string
   /** The deletion a final-delete backup is for, which records it. */
@@ -532,13 +575,14 @@ const reserveBackupCreateIn = Effect.fnUntraced(function* (
   const policy = policies[0]
   if (!policy) return yield* Effect.die("Backup policy was not created")
   if (input.reason === "final_delete") {
+    // A restore going into the resource, whichever backup it restores.
     const activeRestores = yield* transaction.queryRows<KnownBackupTaskRow>(
       `SELECT task.id
                  FROM ${databaseTable("backup_task")} task
                  JOIN ${databaseTable("backup")} backup ON backup.id = task.backup_id
                 WHERE backup.relay_id = ?
-                  AND backup.target_kind = ?
-                  AND backup.target_id = ?
+                  AND COALESCE(task.target_kind, backup.target_kind) = ?
+                  AND COALESCE(task.target_id, backup.target_id) = ?
                   AND task.task_kind = 'restore'
                   AND task.status IN ('queued', 'running')
                 LIMIT 1`,
@@ -562,7 +606,7 @@ const reserveBackupCreateIn = Effect.fnUntraced(function* (
   const mode =
     input.reason === "pre_restore" ||
     input.reason === "final_delete" ||
-    input.targetKind !== "instance"
+    !backupTargetSupportsIncremental(input.targetKind)
       ? "full"
       : (input.mode ?? "incremental")
   const artifactKind =
@@ -594,11 +638,11 @@ const reserveBackupCreateIn = Effect.fnUntraced(function* (
     const storage = storageId ? lockedStorage.get(storageId) : undefined
     if (
       storageId &&
-      (!storage ||
-        !storage.enabled ||
-        Boolean(storage.deleting) ||
-        (storage.owner_user_id !== null &&
-          storage.owner_user_id !== input.createdBy))
+      // Kiln's own goes only to a shared one, which the request checked.
+      backupDestinationUse(
+        storage ? { ...storage, ownerUserId: storage.owner_user_id } : null,
+        { platformTarget: false, userId: input.createdBy }
+      ) === "unavailable"
     ) {
       return yield* BackupStorageError.make({
         code: "storage_unavailable",
@@ -817,6 +861,7 @@ export const reserveDatabaseBackupEffect = Effect.fn("backups.reserveDatabase")(
     createdBy: string
     /** The deletion a final-delete backup is for. */
     deletionId?: string
+    mode?: BackupCreateTaskInput["mode"]
     name: string
     reason?: BackupCreateTaskInput["reason"]
     relayId: string
@@ -833,28 +878,9 @@ export const reserveDatabaseBackupEffect = Effect.fn("backups.reserveDatabase")(
     })
 )
 
-export const reservePlatformBackupEffect = Effect.fn("backups.reservePlatform")(
-  (input: {
-    backupId: string
-    createdBy: string
-    name: string
-    relayId: string
-    requestedMaxBytes: number | null
-    storageIds: ReadonlyArray<string | null>
-    targetId: string
-    taskId: string
-  }) =>
-    reserveBackupCreateEffect({
-      ...input,
-      artifactKind: "platform_bundle",
-      exclude: [],
-      targetKind: "platform",
-    })
-)
-
 /**
- * Reserves a backup of an App's folder or a volume, archived through Docker
- * on its Relay, live or with what uses it stopped. Always full.
+ * Reserves a full backup of a volume, archived through Docker on its Relay,
+ * live or with what uses it stopped.
  */
 export const reserveResourceBackupEffect = Effect.fn("backups.reserveResource")(
   (input: {
@@ -873,12 +899,12 @@ export const reserveResourceBackupEffect = Effect.fn("backups.reserveResource")(
     requestedMaxBytes: number | null
     storageIds: ReadonlyArray<string | null>
     targetId: string
-    targetKind: "app" | "volume"
     taskId: string
   }) =>
     reserveBackupCreateEffect({
       ...input,
       artifactKind: "tar_archive",
+      targetKind: "volume",
       exclude: [],
       mode: "full",
     })
@@ -976,10 +1002,43 @@ export const scheduledBackupAdmissionEffect = Effect.fn(
   )
 })
 
+/**
+ * A Relay reported a backup Hearth won't catalog: one of its IDs is already
+ * another backup's. Ends the transaction so none of its rows is kept.
+ */
+class ReportedBackupRefused extends Schema.TaggedError<ReportedBackupRefused>()(
+  "ReportedBackupRefused",
+  {}
+) {}
+
+// Whether Hearth knows the game server or database a Relay reports backing
+// up to be another Relay's: a server's ID is bound to its Relay in the
+// instance directory, and a database is Hearth's own record. One Hearth
+// doesn't know is taken as the Relay's, as are volumes and the platform,
+// which Hearth doesn't record per Relay (a volume a Compose file names is
+// known only from its Relay).
+const targetOfAnotherRelay = Effect.fnUntraced(function* (
+  transaction: DatabaseTransaction,
+  relayId: string,
+  target: { id: string; kind: BackupTargetKind }
+) {
+  if (target.kind !== "instance" && target.kind !== "database") return false
+  const rows = yield* transaction.queryRows<RowDataPacket>(
+    target.kind === "instance"
+      ? `SELECT 1 FROM ${databaseTable("instance_id")}
+          WHERE id = ? AND (kind <> 'server' OR relay_id <> ?) LIMIT 1`
+      : `SELECT 1 FROM ${databaseTable("database")}
+          WHERE database_id = ? AND relay_id <> ? LIMIT 1`,
+    [target.id, relayId]
+  )
+  return rows.length > 0
+})
+
+// Answers whether it cataloged one.
 const adoptScheduledBackupTask = Effect.fnUntraced(function* (
   transaction: DatabaseTransaction,
   relayId: string,
-  task: RelayBackupTask,
+  task: RelayBackupTaskReport,
   now: number
 ) {
   if (
@@ -987,12 +1046,22 @@ const adoptScheduledBackupTask = Effect.fnUntraced(function* (
     task.input.kind !== "create" ||
     task.input.reason !== "scheduled"
   ) {
-    return
+    return false
   }
   const input = task.input
   const catalog = input.catalog
   const artifactId = input.destination.artifactId
-  if (!catalog || !artifactId) return
+  if (!catalog || !artifactId) return false
+  if (yield* targetOfAnotherRelay(transaction, relayId, input.target)) {
+    return false
+  }
+  // A full backup a Relay made on its own is on its own disk. One to a
+  // bucket is Hearth's to take (`reserveScheduledBucketBackupsEffect`), so
+  // a Relay reporting one is either from before that, made with keys it no
+  // longer has, or naming an object Hearth never chose; recorded, Hearth
+  // would sign restores and deletes of whatever object it named. Neither is
+  // taken, and nothing a Relay says of a bucket is.
+  if (input.mode === "full" && input.destination.kind !== "local") return false
   // An incremental one names the repository Hearth sent with its schedule;
   // one from before that is found by its target and destination. Without
   // its repository's password a snapshot can't be restored, so one whose
@@ -1026,12 +1095,74 @@ const adoptScheduledBackupTask = Effect.fnUntraced(function* (
       : []
   const repositoryId = repositoryRows[0]?.id ?? null
   const orphaned = input.mode === "incremental" && !repositoryId
-  const objectKey =
-    input.destination.kind === "s3" ? input.destination.objectKey : null
+  const cataloged = yield* catalogScheduledBackup(transaction, {
+    artifactId,
+    artifactKind: input.artifactKind,
+    backupId: input.backupId,
+    // An App's scheduled backups are cataloged as one batch, live or
+    // stopped, as its manual ones are.
+    batchId: catalog.batchId ?? input.batch?.id ?? null,
+    // A volume's is live or stopped; a database's says so only when it
+    // was dumped in a stopped batch.
+    consistency:
+      input.target.kind === "volume"
+        ? (input.consistency ?? "live")
+        : (input.consistency ?? null),
+    createdAt: task.createdAt,
+    error: orphaned
+      ? "Its repository was gone when it finished, so it can't be restored"
+      : null,
+    maxBytes: input.maxBytes,
+    mode: input.mode,
+    name: catalog.name,
+    now,
+    objectKey: null,
+    relayId,
+    repositoryId,
+    // A full one is on the Relay's disk, whatever the Relay says.
+    storageId: input.mode === "full" ? null : catalog.storageId,
+    targetId: input.target.id,
+    targetKind: input.target.kind,
+    taskId: input.taskId,
+  })
+  // Its own task wasn't found on this Relay, so any of its IDs already
+  // held is another backup's, a Relay's own or not. Nothing of it is kept:
+  // a row put beside another backup's would be read as part of that one.
+  if (cataloged !== "new") return yield* new ReportedBackupRefused()
+  return true
+})
 
-  // An App's scheduled backups are cataloged as one batch, live or stopped,
-  // as its manual ones are.
-  yield* transaction.execute(
+// A scheduled backup's catalog rows: the backup, its one copy, and the
+// task that makes it. Answers "new" when it made all three, "held" when
+// all three were already there, and "mixed" when some of its IDs were
+// already taken and others weren't, which only rows of another backup
+// make so.
+const catalogScheduledBackup = Effect.fnUntraced(function* (
+  transaction: DatabaseTransaction,
+  backup: {
+    artifactId: string
+    artifactKind: BackupArtifactKind
+    backupId: string
+    batchId: string | null
+    consistency: BackupConsistency | null
+    createdAt: number
+    /** Why it's cataloged as failed, when it is. */
+    error: string | null
+    maxBytes: number | null
+    mode: "full" | "incremental"
+    name: string
+    now: number
+    objectKey: string | null
+    relayId: string
+    repositoryId: string | null
+    storageId: string | null
+    targetId: string
+    targetKind: BackupTargetKind
+    taskId: string
+  }
+) {
+  const status = backup.error === null ? "queued" : "failed"
+  const made = yield* transaction.execute(
     `INSERT IGNORE INTO ${databaseTable("backup")}
       (id, relay_id, target_kind, target_id, storage_id, artifact_kind,
        backup_mode, reason, status, name, object_key, repository_id,
@@ -1039,96 +1170,394 @@ const adoptScheduledBackupTask = Effect.fnUntraced(function* (
      VALUES (?, ?, ?, ?, ?, ?, ?, 'scheduled', ?, ?, ?, ?, ?, ?,
              JSON_ARRAY(), NULL, ?, ?)`,
     [
-      input.backupId,
-      relayId,
-      input.target.kind,
-      input.target.id,
-      catalog.storageId,
-      input.artifactKind,
-      input.mode,
-      orphaned ? "failed" : "queued",
-      catalog.name,
-      objectKey,
-      repositoryId,
-      input.target.kind === "app" || input.target.kind === "volume"
-        ? (input.consistency ?? "live")
-        : null,
-      catalog.batchId ?? input.batch?.id ?? null,
-      task.createdAt,
-      now,
+      backup.backupId,
+      backup.relayId,
+      backup.targetKind,
+      backup.targetId,
+      backup.storageId,
+      backup.artifactKind,
+      backup.mode,
+      status,
+      backup.name,
+      backup.objectKey,
+      backup.repositoryId,
+      backup.consistency,
+      backup.batchId,
+      backup.createdAt,
+      backup.now,
     ]
   )
-  yield* transaction.execute(
+  const madeArtifact = yield* transaction.execute(
     `INSERT IGNORE INTO ${databaseTable("backup_artifact")}
       (id, backup_id, destination_key, storage_id, status, object_key,
        created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     [
-      artifactId,
-      input.backupId,
-      input.mode === "incremental" ? "restic" : (catalog.storageId ?? "local"),
-      catalog.storageId,
-      orphaned ? "failed" : "queued",
-      objectKey,
-      task.createdAt,
-      now,
+      backup.artifactId,
+      backup.backupId,
+      backup.mode === "incremental" ? "restic" : (backup.storageId ?? "local"),
+      backup.storageId,
+      status,
+      backup.objectKey,
+      backup.createdAt,
+      backup.now,
     ]
   )
-  yield* transaction.execute(
+  const madeTask = yield* transaction.execute(
     `INSERT IGNORE INTO ${databaseTable("backup_task")}
       (id, backup_id, task_kind, status, reserved_bytes, requested_by,
        error, created_at, updated_at)
      VALUES (?, ?, 'create', ?, ?, NULL, ?, ?, ?)`,
     [
-      input.taskId,
+      backup.taskId,
+      backup.backupId,
+      status,
+      backup.maxBytes,
+      backup.error,
+      backup.createdAt,
+      backup.now,
+    ]
+  )
+  const rows = [made, madeArtifact, madeTask].map(
+    ({ affectedRows }) => affectedRows > 0
+  )
+  return rows.every(Boolean)
+    ? ("new" as const)
+    : rows.some(Boolean)
+      ? ("mixed" as const)
+      : ("held" as const)
+})
+
+/**
+ * Catalogs the full backups one run of a schedule's step sends to a bucket,
+ * for Hearth to send their tasks as it sends a manual backup's: it holds
+ * the bucket's keys, so the Relay asks it to take them rather than making
+ * them itself. Where each goes is Hearth's to say, from the destination its
+ * schedule names. Asked again for the same run, as each target of a batch
+ * asks, it changes nothing. Answers the backups it made, which only the ask
+ * that made them sends.
+ */
+export const reserveScheduledBucketBackupsEffect = Effect.fn(
+  "backups.reserveScheduledBucket"
+)(function* (input: {
+  backups: ReadonlyArray<{
+    artifactId: string
+    artifactKind: BackupArtifactKind
+    backupId: string
+    batchId: string | null
+    consistency: BackupConsistency | null
+    maxBytes: number | null
+    name: string
+    targetId: string
+    targetKind: BackupTargetKind
+    taskId: string
+  }>
+  relayId: string
+  storageId: string
+}) {
+  const database = yield* Database
+  const now = yield* Clock.currentTimeMillis
+  return yield* database.transaction(
+    "backup_reserve_scheduled_bucket",
+    (transaction) =>
+      Effect.gen(function* () {
+        const storage = (yield* lockBackupStorageRows(transaction, [
+          input.storageId,
+        ])).get(input.storageId)
+        if (!storage || !storage.enabled || storage.deleting) {
+          return yield* BackupStorageError.make({
+            code: "storage_unavailable",
+            operation: "backup.reserveScheduled",
+            reason: "The backup destination is unavailable",
+          })
+        }
+        const made: Array<string> = []
+        for (const backup of input.backups) {
+          const objectKey = backupObjectKey({
+            artifactKind: backup.artifactKind,
+            backupId: backup.backupId,
+            installationId: kilnInstallationId(),
+            objectPrefix: storage.object_prefix,
+            relayId: input.relayId,
+            targetId: backup.targetId,
+            targetKind: backup.targetKind,
+          })
+          const cataloged = yield* catalogScheduledBackup(transaction, {
+            ...backup,
+            createdAt: now,
+            error: null,
+            mode: "full",
+            now,
+            objectKey,
+            relayId: input.relayId,
+            repositoryId: null,
+            storageId: input.storageId,
+          })
+          if (cataloged === "new") made.push(backup.backupId)
+          // Some of its IDs taken and some not is another backup's rows,
+          // never this one's cataloged before.
+          if (cataloged === "mixed") {
+            return yield* BackupStorageError.make({
+              code: "reservation_failed",
+              operation: "backup.reserveScheduled",
+              reason: "Another backup already has this scheduled backup's ID",
+            })
+          }
+          // Its IDs are the run's own, so rows already holding them are
+          // this backup's, cataloged before: a full backup of this target to
+          // this destination, at the object Hearth chooses for it, with its
+          // own task and copy. Anything else holding one is refused rather
+          // than passed off as this backup: it would answer "taken" for a
+          // copy that never goes there, or have Hearth sign an object it
+          // didn't choose, as one a Relay reported before this release.
+          const [held] = yield* transaction.queryRows<
+            {
+              artifact_object_key: string | null
+              batch_id: string | null
+              consistency: string | null
+              object_key: string | null
+              reason: string
+              relay_id: string
+              target_id: string
+              target_kind: string
+            } & RowDataPacket
+          >(
+            `SELECT backup.relay_id, backup.target_kind, backup.target_id,
+                    backup.reason, backup.object_key, backup.batch_id,
+                    backup.consistency,
+                    artifact.object_key AS artifact_object_key
+               FROM ${databaseTable("backup")} backup
+               JOIN ${databaseTable("backup_task")} task
+                 ON task.backup_id = backup.id AND task.id = ?
+               JOIN ${databaseTable("backup_artifact")} artifact
+                 ON artifact.backup_id = backup.id AND artifact.id = ?
+                AND artifact.storage_id <=> backup.storage_id
+              WHERE backup.id = ? AND backup.backup_mode = 'full'
+                AND backup.storage_id <=> ?`,
+            [
+              backup.taskId,
+              backup.artifactId,
+              backup.backupId,
+              input.storageId,
+            ]
+          )
+          // Compared here, byte for byte: the columns' collation ignores
+          // case, and a bucket doesn't.
+          if (
+            held?.object_key !== objectKey ||
+            held.artifact_object_key !== objectKey ||
+            held.relay_id !== input.relayId ||
+            held.target_kind !== backup.targetKind ||
+            held.target_id !== backup.targetId ||
+            held.reason !== "scheduled" ||
+            // Asked again as part of another batch than it was taken in,
+            // its batch would be split.
+            held.batch_id !== backup.batchId ||
+            held.consistency !== backup.consistency
+          ) {
+            return yield* BackupStorageError.make({
+              code: "reservation_failed",
+              operation: "backup.reserveScheduled",
+              reason: "Another backup already has this scheduled backup's ID",
+            })
+          }
+        }
+        return made
+      })
+  )
+})
+
+// One artifact's part in a delete the Relay reported: gone, or kept as
+// valid as it was, with why it wasn't deleted.
+const applyDeleteOutcome = Effect.fnUntraced(function* (
+  transaction: DatabaseTransaction,
+  input: {
+    at: number
+    backupId: string
+    now: number
+    outcome: {
+      artifactId: string
+      error: string | null
+      errorCode?: string | null
+      status: string
+    }
+  }
+) {
+  const deleted = input.outcome.status === "deleted"
+  yield* transaction.execute(
+    `UPDATE ${databaseTable("backup_artifact")}
+        SET status = CASE
+              WHEN ? THEN 'deleted'
+              WHEN status = 'deleting' THEN 'available'
+              ELSE status
+            END,
+            error = ?, error_code = ?,
+            deleted_at = CASE WHEN ? THEN ? ELSE deleted_at END,
+            updated_at = ?
+      WHERE id = ? AND backup_id = ?`,
+    [
+      deleted,
+      input.outcome.error,
+      input.outcome.errorCode ?? null,
+      deleted,
+      input.at,
+      input.now,
+      input.outcome.artifactId,
       input.backupId,
-      orphaned ? "failed" : "queued",
-      input.maxBytes,
-      orphaned
-        ? "Its repository was gone when it finished, so it can't be restored"
-        : null,
-      task.createdAt,
-      now,
     ]
   )
 })
 
+// The copies of a backup Hearth made itself, to another destination, are
+// the copy's to report, never its create's: a create's report changes only
+// the artifacts it was sent to make. Takes the backup's ID.
+const notACopy = `id NOT IN (
+  SELECT destination_artifact_id FROM ${databaseTable("backup_copy_task")}
+   WHERE backup_id = ?)`
+
+/**
+ * How long Hearth gives itself to see a full backup's bucket copy in the
+ * bucket, from when the copy first waits to be seen, by Hearth's clock.
+ */
+export const BUCKET_COPY_SEEN_WITHIN_MS = 60 * 60_000
+
+// Whether a copy waits for Hearth to see it in its bucket, as a column:
+// uploaded by its Relay (`seen_by` is set then), not yet settled, and not one
+// Hearth's copy worker is making. Takes the artifact table's name or alias.
+const checkingSql = (artifact: string) => `(${artifact}.status = 'running'
+  AND ${artifact}.storage_id IS NOT NULL AND ${artifact}.completed_at IS NULL
+  AND ${artifact}.seen_by IS NOT NULL
+  AND ${artifact}.id NOT IN (
+    SELECT destination_artifact_id FROM ${databaseTable("backup_copy_task")}
+  )) AS checking`
+
+// A copy a delete has taken, or is taking: no report of its create brings
+// it back.
+const notDeleted = "status NOT IN ('deleted', 'deleting')"
+
+// Ends every copy of a backup still waiting for Hearth to see it in its
+// bucket, as failed, once a delete of the backup has been asked for: the
+// delete may remove the object, even one its Relay then reports failed, so
+// nothing Hearth sees of it after counts. The copy stays listed, so a
+// delete still removes its object.
+const endWaitingCopies = Effect.fnUntraced(function* (
+  transaction: DatabaseTransaction,
+  input: { backupId: string; now: number }
+) {
+  yield* transaction.execute(
+    `UPDATE ${databaseTable("backup_artifact")}
+        SET status = 'failed', error = ?, error_code = 'bucket_copy_unseen',
+            completed_at = ?, check_after = NULL, updated_at = ?
+      WHERE backup_id = ? AND status = 'running' AND storage_id IS NOT NULL
+        AND completed_at IS NULL AND seen_by IS NOT NULL AND ${notACopy}`,
+    [
+      "Its backup was deleted before Hearth saw this copy in the bucket",
+      input.now,
+      input.now,
+      input.backupId,
+      input.backupId,
+    ]
+  )
+})
+
+// What a backup is by its copies: available while one is, running while a
+// bucket copy still waits for Hearth to see it, failed once none can be.
+const backupStatusFromCopies = Effect.fnUntraced(function* (
+  transaction: DatabaseTransaction,
+  backupId: string
+) {
+  const [copies] = yield* transaction.queryRows<
+    RowDataPacket & { available: number | string; waiting: number | string }
+  >(
+    `SELECT COALESCE(SUM(status = 'available'), 0) AS available,
+            COALESCE(SUM(status = 'running' AND storage_id IS NOT NULL
+              AND completed_at IS NULL AND seen_by IS NOT NULL
+              AND ${notACopy}), 0) AS waiting
+       FROM ${databaseTable("backup_artifact")}
+      WHERE backup_id = ?`,
+    [backupId, backupId]
+  )
+  return Number(copies?.available ?? 0) > 0
+    ? ("available" as const)
+    : Number(copies?.waiting ?? 0) > 0
+      ? ("running" as const)
+      : ("failed" as const)
+})
+
+/**
+ * Applies what a Relay reports of one of its backup tasks to Hearth's
+ * records. `relayId` is the Relay the report came from, as its connection
+ * says: a report reaches only a task of a backup on that Relay, and only as
+ * the kind of task Hearth has it as. Hearth sends a backup's tasks to its
+ * own Relay alone, so no other Relay reports one honestly.
+ */
 export const reconcileBackupTaskEffect = Effect.fn("backups.reconcile")(
-  function* (task: RelayBackupTask, relayId?: string) {
+  function* (task: RelayBackupTaskReport, relayId: string) {
     const database = yield* Database
     const now = yield* Clock.currentTimeMillis
     let changed = false
+    const knownTaskOnRelay = (transaction: DatabaseTransaction) =>
+      transaction.queryRows<KnownBackupTaskRow>(
+        `SELECT task.id, task.status, task.bytes_completed,
+                backup.status AS backup_status, backup.backup_mode,
+                backup.repository_id, backup.reason, task.task_kind,
+                task.relay_updated_at_ms,
+                task.target_kind AS task_target_kind,
+                task.target_id AS task_target_id,
+                backup.target_kind AS backup_target_kind,
+                backup.target_id AS backup_target_id
+           FROM ${databaseTable("backup_task")} task
+           JOIN ${databaseTable("backup")} backup ON backup.id = task.backup_id
+          WHERE task.id = ? AND task.backup_id = ? AND backup.relay_id = ?
+          FOR UPDATE`,
+        [task.taskId, task.backupId, relayId]
+      )
     yield* database.transaction("backup_reconcile", (transaction) =>
       Effect.gen(function* () {
-        const knownTasks = yield* transaction.queryRows<KnownBackupTaskRow>(
-          `SELECT task.id, task.status, task.bytes_completed,
-                  backup.status AS backup_status, backup.backup_mode,
-                  backup.repository_id, backup.reason, task.task_kind,
-                  task.relay_updated_at_ms
-             FROM ${databaseTable("backup_task")} task
-             JOIN ${databaseTable("backup")} backup ON backup.id = task.backup_id
-            WHERE task.id = ? AND task.backup_id = ?
-            FOR UPDATE`,
-          [task.taskId, task.backupId]
-        )
-        let knownTask = knownTasks[0]
-        if (!knownTask && relayId) {
-          yield* adoptScheduledBackupTask(transaction, relayId, task, now)
-          changed = true
-          const adoptedTasks = yield* transaction.queryRows<KnownBackupTaskRow>(
-            `SELECT task.id, task.status, task.bytes_completed,
-                      backup.status AS backup_status, backup.backup_mode,
-                      backup.repository_id, backup.reason, task.task_kind,
-                      task.relay_updated_at_ms
-                 FROM ${databaseTable("backup_task")} task
-                 JOIN ${databaseTable("backup")} backup ON backup.id = task.backup_id
-                WHERE task.id = ? AND task.backup_id = ?
-                FOR UPDATE`,
-            [task.taskId, task.backupId]
+        let knownTask = (yield* knownTaskOnRelay(transaction))[0]
+        if (!knownTask) {
+          // Only one it cataloged is news: one it leaves out, as a bucket
+          // backup from before this release, is reported again each pass.
+          changed = yield* adoptScheduledBackupTask(
+            transaction,
+            relayId,
+            task,
+            now
           )
-          knownTask = adoptedTasks[0]
+          knownTask = (yield* knownTaskOnRelay(transaction))[0]
         }
         if (!knownTask) return
+        // What the task is, and so what its report may change, is Hearth's
+        // record of it, not the report's: a delete reported for a create
+        // would otherwise delete the backup, and a snapshot reported for a
+        // full backup would be recorded as one.
+        if (knownTask.task_kind !== task.kind) return
+        // And it names the resource Hearth sent it for, as the task was
+        // dispatched: a restore's destination, or the backup's own target.
+        // A failure with no result is the exception: the Relay could report
+        // it under the right target anyway, and one whose journal row it
+        // couldn't read names none it knows, yet must still end the task.
+        const sentFor = {
+          id: knownTask.task_target_id ?? knownTask.backup_target_id,
+          kind: knownTask.task_target_kind ?? knownTask.backup_target_kind,
+        }
+        if (
+          (task.input.target.id !== sentFor.id ||
+            task.input.target.kind !== sentFor.kind) &&
+          !(task.status === "failed" && task.result === null)
+        ) {
+          return
+        }
+        if (
+          task.kind === "create" &&
+          task.status === "succeeded" &&
+          task.result &&
+          (knownTask.backup_mode === "incremental"
+            ? !isResticCreateTaskResult(task.result)
+            : !isArchiveCreateTaskResult(task.result))
+        ) {
+          return
+        }
         // A scheduled snapshot whose repository was gone when it was
         // cataloged stays failed: it can't be restored, whatever the Relay
         // says of it.
@@ -1137,6 +1566,19 @@ export const reconcileBackupTaskEffect = Effect.fn("backups.reconcile")(
           knownTask.reason === "scheduled" &&
           knownTask.backup_mode === "incremental" &&
           !knownTask.repository_id
+        ) {
+          return
+        }
+        // A full backup's create its Relay reported succeeded is settled:
+        // every copy comes from the one archive that report described, so
+        // no later report of the task, however new, changes its size, its
+        // checksum or its copies. A failure or cancel Hearth recorded itself
+        // never says succeeded, and still gives way to the Relay's success.
+        if (
+          knownTask.task_kind === "create" &&
+          knownTask.backup_mode === "full" &&
+          knownTask.status === "succeeded" &&
+          knownTask.relay_updated_at_ms !== null
         ) {
           return
         }
@@ -1206,36 +1648,24 @@ export const reconcileBackupTaskEffect = Effect.fn("backups.reconcile")(
                 WHERE backup_id = ? AND status = 'deleting'`,
               [now, task.backupId]
             )
+            // Only a complete copy shows as being deleted, so one that
+            // failed being made never comes back as available.
             if (task.currentArtifactId) {
               yield* transaction.execute(
                 `UPDATE ${databaseTable("backup_artifact")}
                     SET status = 'deleting', error = NULL, error_code = NULL,
                         updated_at = ?
-                  WHERE id = ? AND backup_id = ? AND status <> 'deleted'`,
+                  WHERE id = ? AND backup_id = ? AND status = 'available'`,
                 [now, task.currentArtifactId, task.backupId]
               )
             }
             for (const outcome of outcomes) {
-              const artifactStatus =
-                outcome.status === "deleted" ? "deleted" : "available"
-              yield* transaction.execute(
-                `UPDATE ${databaseTable("backup_artifact")}
-                    SET status = ?, error = ?, error_code = ?,
-                        deleted_at = CASE WHEN ? = 'deleted'
-                          THEN ? ELSE NULL END,
-                        updated_at = ?
-                  WHERE id = ? AND backup_id = ?`,
-                [
-                  artifactStatus,
-                  outcome.error,
-                  outcome.errorCode ?? null,
-                  artifactStatus,
-                  task.updatedAt,
-                  now,
-                  outcome.artifactId,
-                  task.backupId,
-                ]
-              )
+              yield* applyDeleteOutcome(transaction, {
+                at: task.updatedAt,
+                backupId: task.backupId,
+                now,
+                outcome,
+              })
             }
           } else if (task.status === "succeeded") {
             // A forgotten restic snapshot leaves nothing behind in any of
@@ -1252,32 +1682,39 @@ export const reconcileBackupTaskEffect = Effect.fn("backups.reconcile")(
               )
             } else {
               for (const outcome of outcomes) {
-                const artifactStatus =
-                  outcome.status === "deleted" ? "deleted" : "available"
-                yield* transaction.execute(
-                  `UPDATE ${databaseTable("backup_artifact")}
-                      SET status = ?, error = ?, error_code = ?,
-                          deleted_at = CASE WHEN ? = 'deleted'
-                            THEN ? ELSE NULL END,
-                          updated_at = ?
-                  WHERE id = ? AND backup_id = ?`,
-                  [
-                    artifactStatus,
-                    outcome.error,
-                    outcome.errorCode ?? null,
-                    artifactStatus,
-                    task.finishedAt ?? now,
-                    now,
-                    outcome.artifactId,
-                    task.backupId,
-                  ]
-                )
+                yield* applyDeleteOutcome(transaction, {
+                  at: task.finishedAt ?? now,
+                  backupId: task.backupId,
+                  now,
+                  outcome,
+                })
               }
             }
-            const remaining = yield* transaction.queryRows<RowDataPacket>(
-              `SELECT id FROM ${databaseTable("backup_artifact")}
-                WHERE backup_id = ? AND status <> 'deleted' LIMIT 1`,
+            // What a delete left behind keeps the backup: available while a
+            // complete copy remains, failed while only failed ones do.
+            const [remaining] = yield* transaction.queryRows<
+              RowDataPacket & {
+                available: number | string
+                kept: number | string
+              }
+            >(
+              `SELECT COUNT(*) AS kept,
+                      COALESCE(SUM(status IN ('available', 'deleting')), 0) AS available
+                 FROM ${databaseTable("backup_artifact")}
+                WHERE backup_id = ? AND status <> 'deleted'`,
               [task.backupId]
+            )
+            const status =
+              Number(remaining?.available ?? 0) > 0
+                ? "available"
+                : Number(remaining?.kept ?? 0) > 0
+                  ? "failed"
+                  : "deleted"
+            yield* transaction.execute(
+              `UPDATE ${databaseTable("backup_artifact")}
+                  SET status = 'available', updated_at = ?
+                WHERE backup_id = ? AND status = 'deleting'`,
+              [now, task.backupId]
             )
             yield* transaction.execute(
               `UPDATE ${databaseTable("backup")}
@@ -1286,39 +1723,26 @@ export const reconcileBackupTaskEffect = Effect.fn("backups.reconcile")(
                         THEN ? ELSE NULL END,
                       updated_at = ?
                 WHERE id = ?`,
-              [
-                remaining[0] ? "available" : "deleted",
-                remaining[0] ? "available" : "deleted",
-                task.finishedAt ?? now,
-                now,
-                task.backupId,
-              ]
+              [status, status, task.finishedAt ?? now, now, task.backupId]
             )
           } else if (task.status === "failed" || task.status === "cancelled") {
-            yield* transaction.execute(
-              `UPDATE ${databaseTable("backup")}
-                  SET status = 'available', updated_at = ?
-                WHERE id = ?`,
-              [now, task.backupId]
-            )
-            yield* transaction.execute(
-              `UPDATE ${databaseTable("backup_artifact")}
-                  SET status = 'available', error = ?, error_code = ?,
-                      updated_at = ?
-                WHERE backup_id = ? AND status = 'deleting'`,
-              [task.error, task.errorCode ?? null, now, task.backupId]
-            )
+            yield* restoreStatusAfterFailedDelete(transaction, {
+              backupId: task.backupId,
+              code: task.errorCode ?? null,
+              now,
+              reason: task.error,
+            })
           }
           return
         }
         if (task.kind !== "create") return
-        if (
-          knownTask.backup_status === "deleting" ||
-          knownTask.backup_status === "deleted"
-        ) {
-          return
-        }
+        if (knownTask.backup_status === "deleted") return
+        // Being deleted: what the create made is still recorded, so a delete
+        // that doesn't finish leaves a backup as valid as its create made
+        // it, but the backup stays deleting.
+        const deleting = knownTask.backup_status === "deleting"
         if (task.status === "queued" || task.status === "running") {
+          if (deleting) return
           yield* transaction.execute(
             `UPDATE ${databaseTable("backup")}
                 SET status = ?, started_at = COALESCE(started_at, ?),
@@ -1329,8 +1753,9 @@ export const reconcileBackupTaskEffect = Effect.fn("backups.reconcile")(
           yield* transaction.execute(
             `UPDATE ${databaseTable("backup_artifact")}
                 SET status = ?, updated_at = ?
-              WHERE backup_id = ? AND status IN ('queued', 'running')`,
-            [task.status, now, task.backupId]
+              WHERE backup_id = ? AND status IN ('queued', 'running')
+                AND ${notACopy}`,
+            [task.status, now, task.backupId, task.backupId]
           )
           return
         }
@@ -1356,34 +1781,57 @@ export const reconcileBackupTaskEffect = Effect.fn("backups.reconcile")(
             knownTask.backup_mode === "incremental"
               ? []
               : (task.result.artifacts ?? [])
+          // A full backup's copy in a bucket waits, as running, for Hearth
+          // to see it there (`checkBucketCopiesEffect`): it counts once Hearth
+          // has.
+          const full = knownTask.backup_mode === "full"
           if (outcomes.length === 0) {
             yield* transaction.execute(
               `UPDATE ${databaseTable("backup_artifact")}
-                  SET status = 'available', filename = ?, bytes = ?,
+                  SET status = CASE WHEN ? AND storage_id IS NOT NULL
+                                 THEN 'running' ELSE 'available' END,
+                      filename = ?, bytes = ?,
                       checksum_sha256 = ?, error = NULL, error_code = NULL,
-                      completed_at = ?,
+                      completed_at = CASE WHEN ? AND storage_id IS NOT NULL
+                                       THEN NULL ELSE ? END,
+                      seen_by = CASE WHEN ? AND storage_id IS NOT NULL
+                                  THEN COALESCE(seen_by, ?) ELSE seen_by END,
                       updated_at = ?
-                WHERE backup_id = ?`,
+                WHERE backup_id = ? AND ${notDeleted} AND ${notACopy}`,
               [
+                full,
                 filename,
                 task.result.bytes,
                 checksum,
+                full,
                 task.finishedAt ?? now,
+                full,
+                now + BUCKET_COPY_SEEN_WITHIN_MS,
                 now,
+                task.backupId,
                 task.backupId,
               ]
             )
           } else {
             for (const outcome of outcomes) {
+              const waits = full && outcome.status === "available"
               yield* transaction.execute(
                 `UPDATE ${databaseTable("backup_artifact")}
-                    SET status = ?, filename = ?,
+                    SET status = CASE WHEN ? AND storage_id IS NOT NULL
+                                   THEN 'running' ELSE ? END,
+                        filename = ?,
                         bytes = CASE WHEN ? = 'available' THEN ? ELSE NULL END,
                         checksum_sha256 = CASE WHEN ? = 'available' THEN ? ELSE NULL END,
-                        error = ?, error_code = ?, completed_at = ?,
+                        error = ?, error_code = ?,
+                        completed_at = CASE WHEN ? AND storage_id IS NOT NULL
+                                         THEN NULL ELSE ? END,
+                        seen_by = CASE WHEN ? AND storage_id IS NOT NULL
+                                    THEN COALESCE(seen_by, ?) ELSE seen_by END,
                         updated_at = ?
-                  WHERE id = ? AND backup_id = ?`,
+                  WHERE id = ? AND backup_id = ? AND ${notDeleted}
+                    AND ${notACopy}`,
                 [
+                  waits,
                   outcome.status,
                   filename,
                   outcome.status,
@@ -1392,33 +1840,72 @@ export const reconcileBackupTaskEffect = Effect.fn("backups.reconcile")(
                   checksum,
                   outcome.error,
                   outcome.errorCode ?? null,
+                  waits,
                   task.finishedAt ?? now,
+                  waits,
+                  now + BUCKET_COPY_SEEN_WITHIN_MS,
                   now,
                   outcome.artifactId,
+                  task.backupId,
                   task.backupId,
                 ]
               )
             }
+            // A copy the create was sent to make that its report leaves out
+            // was never made: it fails, rather than stay queued for good.
+            yield* transaction.execute(
+              `UPDATE ${databaseTable("backup_artifact")}
+                  SET status = 'failed', error = ?, completed_at = ?,
+                      updated_at = ?
+                WHERE backup_id = ? AND status IN ('queued', 'running')
+                  AND seen_by IS NULL
+                  AND id NOT IN (${outcomes.map(() => "?").join(", ")})
+                  AND ${notACopy}`,
+              [
+                "Its Relay reported the backup made without this copy",
+                task.finishedAt ?? now,
+                now,
+                task.backupId,
+                ...outcomes.map((outcome) => outcome.artifactId),
+                task.backupId,
+              ]
+            )
           }
-          const available = yield* transaction.queryRows<RowDataPacket>(
-            `SELECT id FROM ${databaseTable("backup_artifact")}
-              WHERE backup_id = ? AND status = 'available' LIMIT 1`,
-            [task.backupId]
+          // A delete was asked for before the create finished: what it
+          // uploaded never waits to be seen.
+          if (full) {
+            const [deleteAsked] = yield* transaction.queryRows<RowDataPacket>(
+              `SELECT 1 AS found FROM ${databaseTable("backup_task")}
+                WHERE backup_id = ? AND task_kind = 'delete' LIMIT 1`,
+              [task.backupId]
+            )
+            if (deleteAsked) {
+              yield* endWaitingCopies(transaction, {
+                backupId: task.backupId,
+                now,
+              })
+            }
+          }
+          const status = yield* backupStatusFromCopies(
+            transaction,
+            task.backupId
           )
           yield* transaction.execute(
             `UPDATE ${databaseTable("backup")}
                 SET status = ?, filename = ?, bytes = ?,
-                    checksum_sha256 = ?, restic_snapshot_id = ?, warnings = ?,
+                    checksum_sha256 = ?, restic_snapshot_id = ?,
+                    recoverable = ?, warnings = ?,
                     completed_at = ?, updated_at = ?
               WHERE id = ?`,
             [
-              available[0] ? "available" : "failed",
+              deleting ? "deleting" : status,
               filename,
               task.result.bytes,
               checksum,
               snapshotId,
+              archiveResult?.recoverable === true,
               JSON.stringify(task.result.warnings),
-              task.finishedAt ?? now,
+              status === "running" ? null : (task.finishedAt ?? now),
               now,
               task.backupId,
             ]
@@ -1428,25 +1915,39 @@ export const reconcileBackupTaskEffect = Effect.fn("backups.reconcile")(
         if (task.status === "failed" || task.status === "cancelled") {
           yield* transaction.execute(
             `UPDATE ${databaseTable("backup")}
-                SET status = 'failed', completed_at = ?, updated_at = ?
+                SET status = ?, completed_at = ?, updated_at = ?
               WHERE id = ?`,
-            [task.finishedAt ?? now, now, task.backupId]
+            [
+              deleting ? "deleting" : "failed",
+              task.finishedAt ?? now,
+              now,
+              task.backupId,
+            ]
           )
           yield* transaction.execute(
             `UPDATE ${databaseTable("backup_artifact")}
                 SET status = 'failed', error = ?, error_code = ?,
                     completed_at = ?, updated_at = ?
-              WHERE backup_id = ? AND status IN ('queued', 'running')`,
+              WHERE backup_id = ? AND status IN ('queued', 'running')
+                AND ${notACopy}`,
             [
               task.error,
               task.errorCode ?? null,
               task.finishedAt ?? now,
               now,
               task.backupId,
+              task.backupId,
             ]
           )
         }
       })
+    ).pipe(
+      // Its rows were rolled back with the transaction; nothing changed.
+      Effect.catchTag("ReportedBackupRefused", () =>
+        Effect.sync(() => {
+          changed = false
+        })
+      )
     )
     return changed
   }
@@ -1458,6 +1959,7 @@ const backupCatalogColumns = `backup.id, backup.relay_id, backup.target_kind, ba
             backup.checksum_sha256, backup.restic_snapshot_id, backup.warnings,
             backup.created_by, backup.storage_id, backup.object_key,
             backup.linked_from_backup_id, backup.linked_from_target_id,
+            (SELECT legacy.legacy_id FROM ${databaseTable("instance_id")} legacy WHERE legacy.id = backup.linked_from_target_id) AS linked_from_legacy_id,
             backup.consistency, backup.batch_id,
             backup.completed_at AS completed_at_ms,
             backup.created_at AS created_at_ms,
@@ -1474,15 +1976,6 @@ const latestBackupTaskJoin = `JOIN ${databaseTable("backup_task")} task ON task.
          SELECT latest.id
            FROM ${databaseTable("backup_task")} latest
           WHERE latest.backup_id = backup.id
-          ORDER BY latest.created_at DESC, latest.id DESC
-          LIMIT 1
-       )`
-
-// A backup's newest restore, whatever ran on it since, such as an export.
-const latestRestoreTaskJoin = `JOIN ${databaseTable("backup_task")} task ON task.id = (
-         SELECT latest.id
-           FROM ${databaseTable("backup_task")} latest
-          WHERE latest.backup_id = backup.id AND latest.task_kind = 'restore'
           ORDER BY latest.created_at DESC, latest.id DESC
           LIMIT 1
        )`
@@ -1528,48 +2021,6 @@ const backupTargetSortSql = `(CASE backup.target_kind
   WHEN 'database' THEN COALESCE(managed_database.name, '')
   ELSE ''
 END)`
-
-export const listBackupCatalogEffect = Effect.fn("backups.list")(function* () {
-  const database = yield* Database
-  const rows = yield* database.queryRows<BackupRow>(
-    "backup_catalog_list",
-    `SELECT ${backupCatalogColumns}
-       FROM ${databaseTable("backup")} backup
-       ${latestBackupTaskJoin}
-      WHERE backup.status <> 'deleted'
-      ORDER BY backup.created_at DESC, backup.id DESC`
-  )
-  const artifactRows = yield* database.queryRows<BackupArtifactRow>(
-    "backup_artifact_catalog_list",
-    `SELECT artifact.id, artifact.backup_id, artifact.storage_id,
-            artifact.status, artifact.filename, artifact.object_key,
-            artifact.bytes, artifact.checksum_sha256, artifact.error,
-            artifact.error_code
-       FROM ${databaseTable("backup_artifact")} artifact
-       JOIN ${databaseTable("backup")} backup ON backup.id = artifact.backup_id
-      WHERE backup.status <> 'deleted' AND artifact.status <> 'deleted'
-      ORDER BY artifact.created_at ASC, artifact.id ASC`
-  )
-  const artifactsByBackup = new Map<string, Array<BackupArtifactRecord>>()
-  for (const artifact of artifactRows) {
-    const records = artifactsByBackup.get(artifact.backup_id) ?? []
-    records.push({
-      bytes: nullableDatabaseNumber(artifact.bytes, "backup artifact bytes"),
-      checksumSha256: artifact.checksum_sha256,
-      error: artifact.error,
-      errorCode: artifact.error_code ?? null,
-      filename: artifact.filename,
-      id: artifact.id,
-      objectKey: artifact.object_key,
-      status: artifact.status,
-      storageId: artifact.storage_id,
-    })
-    artifactsByBackup.set(artifact.backup_id, records)
-  }
-  return rows.map((row) =>
-    backupCatalogRecordFromRow(row, artifactsByBackup.get(row.id) ?? [])
-  ) satisfies Array<BackupCatalogRecord>
-})
 
 function backupCatalogRecordFromRow(
   row: BackupRow,
@@ -1651,10 +2102,11 @@ const catalogRecordsWhere = Effect.fnUntraced(function* (
     [...values]
   )
   if (rows.length === 0) return []
-  const artifacts = yield* database.queryRows<BackupArtifactRow>(
+  const artifacts = yield* database.queryRows<BackupCatalogArtifactRow>(
     "backup_artifact_catalog_where",
     `SELECT id, backup_id, storage_id, status, filename, object_key,
-            bytes, checksum_sha256, error, error_code
+            bytes, checksum_sha256, error, error_code,
+            ${checkingSql(databaseTable("backup_artifact"))}
        FROM ${databaseTable("backup_artifact")}
       WHERE backup_id IN (${rows.map(() => "?").join(", ")})
         AND status <> 'deleted'
@@ -1674,14 +2126,17 @@ const catalogRecordsWhere = Effect.fnUntraced(function* (
 })
 
 /**
- * The newest backup of each of a Relay's targets, and every backup of the
- * newest batch among them, as an App's page shows its folder and volumes.
+ * The newest backup of each of a Relay's targets, the newest of each that
+ * finished and can be restored (`available`), and every backup of the
+ * newest batch among them, as an App's page shows its volumes.
  */
 export const listTargetBackupsEffect = Effect.fn("backups.targets")(function* (
   relayId: string,
   targets: ReadonlyArray<{ id: string; kind: BackupTargetKind }>
 ) {
-  if (targets.length === 0) return { batch: [], latest: [], restores: [] }
+  if (targets.length === 0) {
+    return { available: [], batch: [], latest: [], restores: [] }
+  }
   const where = `backup.relay_id = ? AND (${targets
     .map(() => "(backup.target_kind = ? AND backup.target_id = ?)")
     .join(" OR ")})`
@@ -1691,9 +2146,13 @@ export const listTargetBackupsEffect = Effect.fn("backups.targets")(function* (
   ]
   const recent = yield* catalogRecordsWhere(where, values, 500)
   const latest = new Map<string, BackupCatalogRecord>()
+  const available = new Map<string, BackupCatalogRecord>()
   for (const record of recent) {
     const key = `${record.targetKind}:${record.targetId}`
     if (!latest.has(key)) latest.set(key, record)
+    if (record.status === "available" && !available.has(key)) {
+      available.set(key, record)
+    }
   }
   const batchId = recent.find((record) => record.batchId !== null)?.batchId
   const batch = batchId
@@ -1704,21 +2163,61 @@ export const listTargetBackupsEffect = Effect.fn("backups.targets")(function* (
       )
     : []
   // Each target's newest restore, even on a backup something else ran on
-  // since, so its outcome stays shown.
-  const restores = new Map<string, BackupCatalogRecord>()
-  for (const record of yield* catalogRecordsWhere(
-    where,
-    values,
-    500,
-    latestRestoreTaskJoin
+  // since, so its outcome stays shown; whichever backup it restored, the
+  // target's own or another resource's, and one backup restored into two
+  // targets shows on each.
+  const database = yield* Database
+  const newest = new Map<string, string>()
+  for (const row of yield* database.queryRows<
+    RowDataPacket & { id: string; target: string }
+  >(
+    "backup_target_restores",
+    `SELECT task.id,
+            CONCAT(COALESCE(task.target_kind, backup.target_kind), ':',
+                   COALESCE(task.target_id, backup.target_id)) AS target
+       FROM ${databaseTable("backup_task")} task
+       JOIN ${databaseTable("backup")} backup ON backup.id = task.backup_id
+      WHERE backup.relay_id = ? AND backup.status <> 'deleted'
+        AND task.task_kind = 'restore'
+        AND (${targets
+          .map(
+            () =>
+              "(COALESCE(task.target_kind, backup.target_kind) = ? AND COALESCE(task.target_id, backup.target_id) = ?)"
+          )
+          .join(" OR ")})
+      ORDER BY task.created_at DESC, task.id DESC
+      LIMIT 500`,
+    [relayId, ...targets.flatMap((target) => [target.kind, target.id])]
   )) {
-    const key = `${record.targetKind}:${record.targetId}`
-    const previous = restores.get(key)
-    if (!previous || record.taskUpdatedAt > previous.taskUpdatedAt) {
-      restores.set(key, record)
+    if (!newest.has(row.target)) newest.set(row.target, row.id)
+  }
+  const taskTargets = new Map(
+    [...newest].map(([target, taskId]) => [taskId, target])
+  )
+  const restores = new Map<string, BackupCatalogRecord>()
+  if (taskTargets.size > 0) {
+    const ids = [...taskTargets.keys()]
+    for (const record of yield* catalogRecordsWhere(
+      "backup.relay_id = ?",
+      [...ids, relayId],
+      ids.length,
+      `JOIN ${databaseTable("backup_task")} task
+         ON task.backup_id = backup.id
+        AND task.id IN (${ids.map(() => "?").join(", ")})`
+    )) {
+      const key = taskTargets.get(record.taskId)
+      if (!key) continue
+      // Shown as the target's, which it went into.
+      const [kind, ...id] = key.split(":")
+      restores.set(key, {
+        ...record,
+        targetId: id.join(":"),
+        targetKind: kind as BackupTargetKind,
+      })
     }
   }
   return {
+    available: [...available.values()],
     batch,
     latest: [...latest.values()],
     restores: [...restores.values()],
@@ -1739,6 +2238,35 @@ export const getBackupForTaskEffect = Effect.fn("backups.forTask")(function* (
   return record ?? null
 })
 
+/**
+ * A restore task's backup and the resource it went into: the backup's own,
+ * or the one the task names.
+ */
+export const getRestoreForTaskEffect = Effect.fn("backups.restoreForTask")(
+  function* (taskId: string) {
+    const backup = yield* getBackupForTaskEffect(taskId)
+    if (!backup) return null
+    const database = yield* Database
+    const [task] = yield* database.queryRows<
+      RowDataPacket & {
+        target_id: string | null
+        target_kind: BackupTargetKind | null
+      }
+    >(
+      "backup_restore_target",
+      `SELECT target_kind, target_id
+         FROM ${databaseTable("backup_task")}
+        WHERE id = ?`,
+      [taskId]
+    )
+    const target: BackupTarget =
+      task?.target_kind && task.target_id
+        ? { id: task.target_id, kind: task.target_kind }
+        : { id: backup.targetId, kind: backup.targetKind }
+    return { backup, target }
+  }
+)
+
 export const getBackupCatalogRecordEffect = Effect.fn("backups.get")(function* (
   backupId: string
 ) {
@@ -1754,10 +2282,11 @@ export const getBackupCatalogRecordEffect = Effect.fn("backups.get")(function* (
   )
   const row = rows[0]
   if (!row) return null
-  const artifacts = yield* database.queryRows<BackupArtifactRow>(
+  const artifacts = yield* database.queryRows<BackupCatalogArtifactRow>(
     "backup_artifact_catalog_get",
     `SELECT id, backup_id, storage_id, status, filename, object_key,
-            bytes, checksum_sha256, error, error_code
+            bytes, checksum_sha256, error, error_code,
+            ${checkingSql(databaseTable("backup_artifact"))}
        FROM ${databaseTable("backup_artifact")}
       WHERE backup_id = ? AND status <> 'deleted'
       ORDER BY created_at ASC, id ASC`,
@@ -1766,7 +2295,7 @@ export const getBackupCatalogRecordEffect = Effect.fn("backups.get")(function* (
   return backupCatalogRecordFromRow(row, artifacts.map(backupArtifactFromRow))
 })
 
-// Backups that follow an App: its folder's, and those of volumes its Compose
+// Backups that follow an App: those of volumes its Compose
 // project owns, whose IDs are `<App ID>/<key>`.
 const appBackupSql = `(backup.target_kind = 'app'
   OR (backup.target_kind = 'volume' AND backup.target_id LIKE '%/%'))`
@@ -1932,10 +2461,11 @@ export const listBackupCatalogPageEffect = Effect.fn("backups.page")(function* (
   const artifactsByBackup = new Map<string, Array<BackupArtifactRecord>>()
   if (backupIds.length > 0) {
     const placeholders = backupIds.map(() => "?").join(", ")
-    const artifactRows = yield* database.queryRows<BackupArtifactRow>(
+    const artifactRows = yield* database.queryRows<BackupCatalogArtifactRow>(
       "backup_artifact_catalog_page",
       `SELECT id, backup_id, storage_id, status, filename, object_key,
-                bytes, checksum_sha256, error, error_code
+                bytes, checksum_sha256, error, error_code,
+                ${checkingSql(databaseTable("backup_artifact"))}
            FROM ${databaseTable("backup_artifact")}
           WHERE backup_id IN (${placeholders}) AND status <> 'deleted'
           ORDER BY created_at ASC, id ASC`,
@@ -1960,9 +2490,12 @@ export const listBackupCatalogPageEffect = Effect.fn("backups.page")(function* (
   }
 })
 
-function backupArtifactFromRow(row: BackupArtifactRow): BackupArtifactRecord {
+function backupArtifactFromRow(
+  row: BackupCatalogArtifactRow
+): BackupArtifactRecord {
   return {
     bytes: nullableDatabaseNumber(row.bytes, "backup artifact bytes"),
+    checking: Boolean(Number(row.checking)),
     checksumSha256: row.checksum_sha256,
     error: row.error,
     errorCode: row.error_code ?? null,
@@ -2025,20 +2558,24 @@ export const listDispatchableBackupTasksEffect = Effect.fn(
 )(function* (relayId: string) {
   const database = yield* Database
   const now = yield* Clock.currentTimeMillis
-  yield* database.execute(
-    "backup_dependency_failures",
-    `UPDATE ${databaseTable("backup_task")} dependent
-       JOIN ${databaseTable("backup_task")} dependency
-         ON dependency.id = dependent.depends_on_task_id
-        SET dependent.status = 'failed',
-            dependent.error = 'The pre-restore safety backup did not complete',
-            dependent.finished_at = ?,
-            dependent.updated_at = ?
-      WHERE dependent.status = 'queued'
-        AND dependent.task_kind = 'restore'
-        AND dependency.status IN ('failed', 'cancelled')`,
-    [now, now]
-  )
+  // It reads tasks others are adding, and MySQL may end it for a deadlock,
+  // which would end the Relay's whole pass.
+  yield* database
+    .execute(
+      "backup_dependency_failures",
+      `UPDATE ${databaseTable("backup_task")} dependent
+         JOIN ${databaseTable("backup_task")} dependency
+           ON dependency.id = dependent.depends_on_task_id
+          SET dependent.status = 'failed',
+              dependent.error = 'The pre-restore safety backup did not complete',
+              dependent.finished_at = ?,
+              dependent.updated_at = ?
+        WHERE dependent.status = 'queued'
+          AND dependent.task_kind = 'restore'
+          AND dependency.status IN ('failed', 'cancelled')`,
+      [now, now]
+    )
+    .pipe(Effect.retry({ times: 1, while: isDeadlock }))
   const rows = yield* database.queryRows<DispatchableBackupRow>(
     "backup_dispatchable_list",
     `SELECT backup.id AS backup_id, backup.target_kind, backup.target_id,
@@ -2054,9 +2591,13 @@ export const listDispatchableBackupTasksEffect = Effect.fn(
                LIMIT 1
             ) AS create_task_id,
             task.id AS task_id, task.task_kind, task.reserved_bytes,
+            task.export_format,
             task.created_at AS task_created_at_ms,
+            task.target_kind AS task_target_kind,
+            task.target_id AS task_target_id,
             backup.storage_id, backup.object_key,
             backup.linked_from_backup_id, backup.linked_from_target_id,
+            (SELECT legacy.legacy_id FROM ${databaseTable("instance_id")} legacy WHERE legacy.id = backup.linked_from_target_id) AS linked_from_legacy_id,
             backup.consistency, backup.batch_id,
             (
               SELECT COUNT(*)
@@ -2064,6 +2605,7 @@ export const listDispatchableBackupTasksEffect = Effect.fn(
                WHERE backup.batch_id IS NOT NULL
                  AND batch_member.relay_id = backup.relay_id
                  AND batch_member.batch_id = backup.batch_id
+                 AND batch_member.consistency = 'stopped'
             ) AS batch_size,
             COALESCE(policy.exclude_patterns, JSON_ARRAY()) AS exclude_patterns
        FROM ${databaseTable("backup")} backup
@@ -2082,7 +2624,6 @@ export const listDispatchableBackupTasksEffect = Effect.fn(
               OR (backup.target_kind = 'platform' AND backup.artifact_kind = 'platform_bundle')
               OR (backup.target_kind IN ('app', 'volume') AND backup.artifact_kind = 'tar_archive')))
           OR (backup.backup_mode = 'incremental'
-            AND backup.target_kind = 'instance'
             AND backup.artifact_kind = 'restic_snapshot')
         )
         AND ((task.task_kind = 'create' AND backup.status = 'queued')
@@ -2090,11 +2631,15 @@ export const listDispatchableBackupTasksEffect = Effect.fn(
           OR (task.task_kind = 'delete' AND backup.status = 'deleting')
           OR (task.task_kind = 'export' AND backup.status = 'available'))
         AND task.status = 'queued'
+        -- A restore follows its safety backup only once it succeeded; a
+        -- delete follows the create it waits on however that ended.
         AND (task.depends_on_task_id IS NULL OR EXISTS (
           SELECT 1
             FROM ${databaseTable("backup_task")} dependency
            WHERE dependency.id = task.depends_on_task_id
-             AND dependency.status = 'succeeded'
+             AND (dependency.status = 'succeeded'
+               OR (task.task_kind = 'delete'
+                 AND dependency.status IN ('failed', 'cancelled')))
         ))
       ORDER BY task.created_at ASC, task.id ASC`,
     [relayId]
@@ -2108,7 +2653,7 @@ export const listDispatchableBackupTasksEffect = Effect.fn(
        FROM ${databaseTable("backup_artifact")} artifact
        JOIN ${databaseTable("backup")} backup ON backup.id = artifact.backup_id
       WHERE backup.relay_id = ? AND artifact.status <> 'deleted'
-      ORDER BY (artifact.storage_id IS NULL) DESC, artifact.created_at ASC`,
+      ORDER BY ${backupCopyOrderSql}`,
     [relayId]
   )
   const artifactsByBackup = new Map<string, Array<BackupArtifactRow>>()
@@ -2117,25 +2662,37 @@ export const listDispatchableBackupTasksEffect = Effect.fn(
     artifacts.push(artifact)
     artifactsByBackup.set(artifact.backup_id, artifacts)
   }
-  return rows.map((row): BackupDispatch => {
+  return rows.map((row): BackupDispatch | UndispatchableBackupTask => {
     const artifacts = artifactsByBackup.get(row.backup_id) ?? []
+    const undispatchable = (reason: string) => ({
+      backupId: row.backup_id,
+      kind: "undispatchable" as const,
+      reason,
+      taskId: row.task_id,
+    })
     const archive = linkedArchive(row)
     if (row.task_kind === "restore") {
       const artifact = artifacts.find(
         (candidate) => candidate.status === "available"
       )
+      const destination =
+        row.task_target_kind && row.task_target_id
+          ? { id: row.task_target_id, kind: row.task_target_kind }
+          : { id: row.target_id, kind: row.target_kind }
+      const restoreIdentity = restoreArchive(row, row.backup_id, destination)
       if (row.backup_mode === "incremental") {
         if (!artifact || !row.restic_snapshot_id) {
-          throw new Error("Available snapshot is missing restore metadata")
+          return undispatchable("The snapshot is missing restore metadata")
         }
         return {
+          ...restoreIdentity,
           artifactId: artifact.id,
           backupId: row.backup_id,
           kind: "restore",
           objectKey: null,
           snapshotId: row.restic_snapshot_id,
           storageId: null,
-          target: { id: row.target_id, kind: row.target_kind },
+          target: destination,
           taskId: row.task_id,
         }
       }
@@ -2144,12 +2701,12 @@ export const listDispatchableBackupTasksEffect = Effect.fn(
         "backup artifact bytes"
       )
       if (!artifact || bytes === null || !artifact.checksum_sha256) {
-        throw new Error(
-          "Available backup is missing restore integrity metadata"
+        return undispatchable(
+          "The backup is missing restore integrity metadata"
         )
       }
       return {
-        ...archive,
+        ...restoreIdentity,
         backupId: row.backup_id,
         bytes,
         checksumSha256: artifact.checksum_sha256,
@@ -2157,19 +2714,20 @@ export const listDispatchableBackupTasksEffect = Effect.fn(
         kind: "restore",
         objectKey: artifact.object_key,
         storageId: artifact.storage_id,
-        target: { id: row.target_id, kind: row.target_kind },
+        target: destination,
         taskId: row.task_id,
       }
     }
     if (row.task_kind === "export") {
       if (!row.restic_snapshot_id) {
-        throw new Error("Available snapshot is missing export metadata")
+        return undispatchable("The snapshot is missing export metadata")
       }
       return {
         backupId: row.backup_id,
+        format: storedExportFormat(row.export_format),
         kind: "export",
         snapshotId: row.restic_snapshot_id,
-        target: { id: row.target_id, kind: "instance" },
+        target: { id: row.target_id, kind: row.target_kind },
         taskId: row.task_id,
         ttlMs: clampBackupExportTtlMs(
           // Export tasks store the requested TTL (ms) in reserved_bytes.
@@ -2193,16 +2751,22 @@ export const listDispatchableBackupTasksEffect = Effect.fn(
         taskId: row.task_id,
       }
     }
+    const batch = stoppedBatch(
+      row.consistency ?? undefined,
+      row.batch_id ?? undefined,
+      Number(row.batch_size)
+    )
     return {
       artifacts: artifacts.map(dispatchArtifact),
       artifactKind: row.artifact_kind,
       backupId: row.backup_id,
-      ...(row.consistency ? { consistency: row.consistency } : {}),
-      ...stoppedBatch(
-        row.consistency ?? undefined,
-        row.batch_id ?? undefined,
-        Number(row.batch_size)
-      ),
+      // A database is stopped only as one of a stopped batch: left alone in
+      // it, as when the rest are gone, it is dumped as it runs.
+      ...(row.consistency &&
+      (row.target_kind !== "database" || "batch" in batch)
+        ? { consistency: row.consistency }
+        : {}),
+      ...batch,
       exclude: parseExcludes(row.exclude_patterns),
       kind: "create",
       maxBytes: nullableDatabaseNumber(
@@ -2218,7 +2782,7 @@ export const listDispatchableBackupTasksEffect = Effect.fn(
 })
 
 // A stopped batch's backups share one stopped window on the Relay, so an
-// App's folder and volumes are copied from the same quiet moment.
+// App's volumes are copied from the same quiet moment.
 function stoppedBatch(
   consistency: BackupConsistency | undefined,
   batchId: string | undefined,
@@ -2233,16 +2797,42 @@ function stoppedBatch(
 // checks the archive it shares with the backup it was made as.
 function linkedArchive(row: {
   linked_from_backup_id: string | null
+  linked_from_legacy_id?: string | null
   linked_from_target_id: string | null
 }) {
   return row.linked_from_backup_id && row.linked_from_target_id
     ? {
         archive: {
           backupId: row.linked_from_backup_id,
+          // An archive made before 12-character instance IDs names its
+          // server by the old ID, which another Relay can't translate.
+          ...(row.linked_from_legacy_id
+            ? { legacyTargetId: row.linked_from_legacy_id }
+            : {}),
           targetId: row.linked_from_target_id,
         },
       }
     : {}
+}
+
+// The archive identity a restore's Relay task checks its backup against:
+// what a linked backup was made as, or, restoring into another resource,
+// the backup and resource it was taken of.
+function restoreArchive(
+  row: {
+    linked_from_backup_id: string | null
+    linked_from_legacy_id?: string | null
+    linked_from_target_id: string | null
+    target_id: string
+  },
+  backupId: string,
+  destination: { id: string }
+) {
+  const linked = linkedArchive(row)
+  if (linked.archive) return linked
+  return destination.id === row.target_id
+    ? {}
+    : { archive: { backupId, targetId: row.target_id } }
 }
 
 export const reserveBackupRestoreEffect = Effect.fn("backups.reserveRestore")(
@@ -2250,11 +2840,16 @@ export const reserveBackupRestoreEffect = Effect.fn("backups.reserveRestore")(
     backupId: string
     dependsOnTaskId: string | null
     requestedBy: string
+    /**
+     * Where the backup goes: its own resource when omitted, or another of
+     * the same kind on its Relay, as when its own is gone.
+     */
+    target?: BackupTarget
     taskId: string
   }) {
     const database = yield* Database
     const now = yield* Clock.currentTimeMillis
-    return yield* database.transaction(
+    const reserve = database.transaction(
       "backup_reserve_restore",
       (transaction) =>
         Effect.gen(function* () {
@@ -2264,7 +2859,8 @@ export const reserveBackupRestoreEffect = Effect.fn("backups.reserveRestore")(
                     backup.bytes, backup.checksum_sha256, backup.backup_mode,
                     backup.artifact_kind, backup.restic_snapshot_id,
                     backup.repository_id, backup.linked_from_backup_id,
-                    backup.linked_from_target_id
+                    backup.linked_from_target_id,
+                    (SELECT legacy.legacy_id FROM ${databaseTable("instance_id")} legacy WHERE legacy.id = backup.linked_from_target_id) AS linked_from_legacy_id
                FROM ${databaseTable("backup")} backup
               WHERE backup.id = ? AND backup.status = 'available'
                 AND (
@@ -2273,7 +2869,6 @@ export const reserveBackupRestoreEffect = Effect.fn("backups.reserveRestore")(
                       OR (backup.target_kind = 'database' AND backup.artifact_kind = 'database_dump')
                       OR (backup.target_kind IN ('app', 'volume') AND backup.artifact_kind = 'tar_archive')))
                   OR (backup.backup_mode = 'incremental'
-                    AND backup.target_kind = 'instance'
                     AND backup.artifact_kind = 'restic_snapshot'
                     AND backup.restic_snapshot_id IS NOT NULL)
                 )
@@ -2296,7 +2891,7 @@ export const reserveBackupRestoreEffect = Effect.fn("backups.reserveRestore")(
             artifact.error_code
                    FROM ${databaseTable("backup_artifact")} artifact
                   WHERE artifact.backup_id = ? AND artifact.status = 'available'
-                  ORDER BY (artifact.storage_id IS NULL) DESC, artifact.created_at ASC
+                  ORDER BY ${backupCopyOrderSql}
                   FOR UPDATE`,
                 [input.backupId]
               )
@@ -2320,12 +2915,38 @@ export const reserveBackupRestoreEffect = Effect.fn("backups.reserveRestore")(
               reason: "Only complete backups can be restored",
             })
           }
+          const destination = input.target ?? {
+            id: backup.target_id,
+            kind: backup.target_kind,
+          }
+          if (destination.kind !== backup.target_kind) {
+            return yield* BackupStorageError.make({
+              code: "restore_target_mismatch",
+              operation: "backup.restore",
+              reason:
+                "A backup can only be restored into the same kind of resource",
+            })
+          }
+          // Restores into one resource queue behind each other, whichever
+          // backup each restores, on its policy row, made first if it has
+          // none yet so two can't both find nothing to wait for; the check
+          // after it is a locking read, so it sees what the one before it
+          // committed rather than this transaction's older snapshot. Ones
+          // from before restores could go elsewhere went into their
+          // backup's own resource.
+          yield* transaction.execute(
+            `INSERT IGNORE INTO ${databaseTable("backup_policy")}
+              (relay_id, target_kind, target_id, exclude_patterns, created_at,
+               updated_at)
+             VALUES (?, ?, ?, ?, ?, ?)`,
+            [backup.relay_id, destination.kind, destination.id, "[]", now, now]
+          )
           yield* transaction.queryRows<RowDataPacket>(
             `SELECT relay_id
                FROM ${databaseTable("backup_policy")}
               WHERE relay_id = ? AND target_kind = ? AND target_id = ?
               FOR UPDATE`,
-            [backup.relay_id, backup.target_kind, backup.target_id]
+            [backup.relay_id, destination.kind, destination.id]
           )
           const conflictingTasks =
             yield* transaction.queryRows<KnownBackupTaskRow>(
@@ -2334,12 +2955,13 @@ export const reserveBackupRestoreEffect = Effect.fn("backups.reserveRestore")(
                  JOIN ${databaseTable("backup")} active_backup
                    ON active_backup.id = task.backup_id
                 WHERE active_backup.relay_id = ?
-                  AND active_backup.target_kind = ?
-                  AND active_backup.target_id = ?
+                  AND COALESCE(task.target_kind, active_backup.target_kind) = ?
+                  AND COALESCE(task.target_id, active_backup.target_id) = ?
                   AND task.task_kind = 'restore'
                   AND task.status IN ('queued', 'running')
-                LIMIT 1`,
-              [backup.relay_id, backup.target_kind, backup.target_id]
+                LIMIT 1
+                LOCK IN SHARE MODE`,
+              [backup.relay_id, destination.kind, destination.id]
             )
           if (conflictingTasks[0]) {
             return yield* BackupStorageError.make({
@@ -2351,9 +2973,10 @@ export const reserveBackupRestoreEffect = Effect.fn("backups.reserveRestore")(
           yield* refuseIfFinalDeletionInProgress(transaction, {
             operation: "backup.restore",
             relayId: backup.relay_id,
-            targetId: backup.target_id,
-            targetKind: backup.target_kind,
+            targetId: destination.id,
+            targetKind: destination.kind,
           })
+          const elsewhere = destination.id !== backup.target_id
           if (input.dependsOnTaskId) {
             const dependencies =
               yield* transaction.queryRows<KnownBackupTaskRow>(
@@ -2374,19 +2997,21 @@ export const reserveBackupRestoreEffect = Effect.fn("backups.reserveRestore")(
           yield* transaction.execute(
             `INSERT INTO ${databaseTable("backup_task")}
               (id, backup_id, task_kind, status, depends_on_task_id, requested_by,
-               created_at, updated_at)
-             VALUES (?, ?, 'restore', 'queued', ?, ?, ?, ?)`,
+               target_kind, target_id, created_at, updated_at)
+             VALUES (?, ?, 'restore', 'queued', ?, ?, ?, ?, ?, ?)`,
             [
               input.taskId,
               input.backupId,
               input.dependsOnTaskId,
               input.requestedBy,
+              elsewhere ? destination.kind : null,
+              elsewhere ? destination.id : null,
               now,
               now,
             ]
           )
           return {
-            ...linkedArchive(backup),
+            ...restoreArchive(backup, input.backupId, destination),
             artifactId: artifact.id,
             backupId: input.backupId,
             ...(resticRestore
@@ -2398,14 +3023,54 @@ export const reserveBackupRestoreEffect = Effect.fn("backups.reserveRestore")(
             kind: "restore",
             objectKey: resticRestore ? null : artifact.object_key,
             storageId: resticRestore ? null : artifact.storage_id,
-            target: { id: backup.target_id, kind: backup.target_kind },
+            target: destination,
             taskId: input.taskId,
           } satisfies BackupRestoreDispatch
         })
     )
+    // Two restores into a resource without a policy row both make it, and
+    // MySQL may end one of them for a deadlock: it runs once more.
+    return yield* reserve.pipe(Effect.catchIf(isDeadlock, () => reserve))
   }
 )
 
+/**
+ * What deleting a backup does next: send its delete to the Relay, nothing
+ * at all when only the catalog record held it, or wait for the create still
+ * making it to end first.
+ */
+export type BackupDeleteReservation =
+  | { kind: "dispatch"; dispatch: BackupDeleteDispatch }
+  | { kind: "removed" }
+  | { kind: "waiting"; createTaskId: string }
+
+interface DeletableBackupRow extends BackupRow {
+  repository_present: number | boolean
+}
+
+interface BackupTaskStateRow extends RowDataPacket {
+  depends_on_task_id: string | null
+  dependency_status: BackupTaskStatus | null
+  id: string
+  status: BackupTaskStatus
+  task_kind: BackupRow["task_kind"]
+}
+
+/**
+ * Reserves deleting a backup, whatever state it's in:
+ *
+ * - one already being deleted keeps its delete task, sent again, since a
+ *   Relay takes a task ID once;
+ * - one still being created is marked deleting at once, and its delete
+ *   waits for the create to end, cancelled or not, so it never runs before
+ *   the create writes what it deletes;
+ * - an incremental one whose repository Hearth no longer has, as a deleted
+ *   game server's left by older releases, can't be read or forgotten by
+ *   anyone, so only its record goes.
+ *
+ * It's refused only while the backup is restored or copied from, or its
+ * resource is being deleted.
+ */
 export const reserveBackupDeleteEffect = Effect.fn("backups.reserveDelete")(
   function* (input: {
     backupId: string
@@ -2448,35 +3113,68 @@ export const reserveBackupDeleteEffect = Effect.fn("backups.reserveDelete")(
             )
           }
         }
-        const rows = yield* transaction.queryRows<BackupRow>(
+        const [backup] = yield* transaction.queryRows<DeletableBackupRow>(
           `SELECT backup.id, backup.relay_id, backup.target_kind,
                   backup.target_id, backup.storage_id, backup.object_key,
-                  backup.restic_snapshot_id, backup.backup_mode,
-                  backup.linked_from_backup_id, backup.linked_from_target_id
+                  backup.restic_snapshot_id, backup.backup_mode, backup.status,
+                  backup.repository_id, backup.linked_from_backup_id,
+                  backup.linked_from_target_id,
+                  (SELECT legacy.legacy_id FROM ${databaseTable("instance_id")} legacy WHERE legacy.id = backup.linked_from_target_id) AS linked_from_legacy_id,
+                  EXISTS (
+                    SELECT 1 FROM ${databaseTable("backup_repository")} repository
+                     WHERE repository.id = backup.repository_id
+                       -- Another Relay's, which writes to it itself.
+                       AND (repository.relay_id = backup.relay_id
+                         OR NOT EXISTS (
+                           SELECT 1 FROM ${databaseTable("relay")} relay
+                            WHERE relay.id = repository.relay_id
+                         ))
+                  ) AS repository_present
              FROM ${databaseTable("backup")} backup
-            WHERE backup.id = ? AND backup.status IN ('available', 'failed')
-              AND NOT EXISTS (
-                SELECT 1
-                  FROM ${databaseTable("backup_task")} active_task
-                 WHERE active_task.backup_id = backup.id
-                   AND active_task.task_kind = 'restore'
-                   AND active_task.status IN ('queued', 'running')
-              )
-              AND NOT EXISTS (
-                SELECT 1
-                  FROM ${databaseTable("backup_copy_task")} active_copy
-                 WHERE active_copy.backup_id = backup.id
-                   AND active_copy.status IN ('queued', 'running')
-              )
+            WHERE backup.id = ?
             FOR UPDATE`,
           [input.backupId]
         )
-        const backup = rows[0]
-        if (!backup) {
+        if (!backup || backup.status === "deleted") {
           return yield* BackupStorageError.make({
             code: "backup_unavailable",
             operation: "backup.delete",
-            reason: "Only complete or failed backups can be deleted",
+            reason: "This backup is already deleted",
+          })
+        }
+        const tasks = yield* transaction.queryRows<BackupTaskStateRow>(
+          `SELECT task.id, task.task_kind, task.status, task.depends_on_task_id,
+                  dependency.status AS dependency_status
+             FROM ${databaseTable("backup_task")} task
+             LEFT JOIN ${databaseTable("backup_task")} dependency
+               ON dependency.id = task.depends_on_task_id
+            WHERE task.backup_id = ?
+            ORDER BY task.created_at ASC, task.id ASC
+            FOR UPDATE`,
+          [input.backupId]
+        )
+        const active = (task: BackupTaskStateRow) =>
+          task.status === "queued" || task.status === "running"
+        if (
+          tasks.some((task) => task.task_kind === "restore" && active(task))
+        ) {
+          return yield* BackupStorageError.make({
+            code: "restore_in_progress",
+            operation: "backup.delete",
+            reason: "Wait for the restore from this backup to finish",
+          })
+        }
+        const [copying] = yield* transaction.queryRows<RowDataPacket>(
+          `SELECT 1 FROM ${databaseTable("backup_copy_task")}
+            WHERE backup_id = ? AND status IN ('queued', 'running')
+            LIMIT 1`,
+          [input.backupId]
+        )
+        if (copying) {
+          return yield* BackupStorageError.make({
+            code: "copy_in_progress",
+            operation: "backup.delete",
+            reason: "Wait for the copy of this backup to finish",
           })
         }
         yield* refuseIfFinalDeletionInProgress(transaction, {
@@ -2485,6 +3183,24 @@ export const reserveBackupDeleteEffect = Effect.fn("backups.reserveDelete")(
           targetId: backup.target_id,
           targetKind: backup.target_kind,
         })
+        const pending = [...tasks]
+          .reverse()
+          .find((task) => task.task_kind === "delete" && active(task))
+        // Without its repository Hearth has no password to read or forget
+        // the snapshot with, and never will: the record is all that's left.
+        // A link to another paired Relay's snapshot is only a record too.
+        if (
+          backup.backup_mode === "incremental" &&
+          !backup.repository_present
+        ) {
+          yield* removeBackupRecord(transaction, {
+            backupId: input.backupId,
+            now,
+            requestedBy: input.requestedBy,
+            taskId: pending?.id ?? input.taskId,
+          })
+          return { kind: "removed" } satisfies BackupDeleteReservation
+        }
         // A linked backup shares its archive with the backup it was made as,
         // and each stored copy of it, a Relay's own file or an S3 object,
         // goes with the last backup that still lists it. Ones another keeps
@@ -2531,80 +3247,587 @@ export const reserveBackupDeleteEffect = Effect.fn("backups.reserveDelete")(
             [input.backupId]
           )
           if (!kept) {
-            yield* transaction.execute(
-              `UPDATE ${databaseTable("backup")}
-                  SET status = 'deleted', deleted_at = ?, updated_at = ?
-                WHERE id = ?`,
-              [now, now, input.backupId]
-            )
-            yield* transaction.execute(
-              `INSERT INTO ${databaseTable("backup_task")}
-                (id, backup_id, task_kind, status, requested_by, started_at,
-                 finished_at, created_at, updated_at)
-               VALUES (?, ?, 'delete', 'succeeded', ?, ?, ?, ?, ?)`,
-              [
-                input.taskId,
-                input.backupId,
-                input.requestedBy,
-                now,
-                now,
-                now,
-                now,
-              ]
-            )
-            return null
+            yield* removeBackupRecord(transaction, {
+              backupId: input.backupId,
+              now,
+              requestedBy: input.requestedBy,
+              taskId: pending?.id ?? input.taskId,
+            })
+            return { kind: "removed" } satisfies BackupDeleteReservation
           }
         }
+        const create = tasks.find((task) => task.task_kind === "create")
+        const taskId = pending?.id ?? input.taskId
+        const waitsFor = pending
+          ? pending.depends_on_task_id &&
+            (pending.dependency_status === "queued" ||
+              pending.dependency_status === "running")
+            ? pending.depends_on_task_id
+            : null
+          : create && active(create)
+            ? create.id
+            : null
         yield* transaction.execute(
           `UPDATE ${databaseTable("backup")}
               SET status = 'deleting', updated_at = ?
             WHERE id = ?`,
           [now, input.backupId]
         )
-        yield* transaction.execute(
-          `INSERT INTO ${databaseTable("backup_task")}
-            (id, backup_id, task_kind, status, requested_by, created_at,
-             updated_at)
-           VALUES (?, ?, 'delete', 'queued', ?, ?, ?)`,
-          [input.taskId, input.backupId, input.requestedBy, now, now]
+        yield* endWaitingCopies(transaction, { backupId: input.backupId, now })
+        if (!pending) {
+          yield* transaction.execute(
+            `INSERT INTO ${databaseTable("backup_task")}
+              (id, backup_id, task_kind, status, depends_on_task_id,
+               requested_by, created_at, updated_at)
+             VALUES (?, ?, 'delete', 'queued', ?, ?, ?, ?)`,
+            [taskId, input.backupId, waitsFor, input.requestedBy, now, now]
+          )
+        }
+        if (waitsFor) {
+          return {
+            createTaskId: waitsFor,
+            kind: "waiting",
+          } satisfies BackupDeleteReservation
+        }
+        const artifacts = yield* transaction.queryRows<BackupArtifactRow>(
+          `SELECT artifact.id, artifact.backup_id, artifact.storage_id,
+                  artifact.status, artifact.filename, artifact.object_key,
+                  artifact.bytes, artifact.checksum_sha256, artifact.error,
+                  artifact.error_code
+             FROM ${databaseTable("backup_artifact")} artifact
+            WHERE artifact.backup_id = ? AND artifact.status <> 'deleted'
+            ORDER BY ${backupCopyOrderSql}`,
+          [input.backupId]
         )
-        const createTask = backup.restic_snapshot_id
-          ? null
-          : (yield* transaction.queryRows<{ id: string } & RowDataPacket>(
-              `SELECT id
-                   FROM ${databaseTable("backup_task")}
-                  WHERE backup_id = ? AND task_kind = 'create'
-                  ORDER BY created_at ASC, id ASC
-                  LIMIT 1`,
-              [input.backupId]
-            ))[0]
         return {
-          artifacts: (yield* transaction.queryRows<BackupArtifactRow>(
-            `SELECT artifact.id, artifact.backup_id, artifact.storage_id,
-                      artifact.status, artifact.filename, artifact.object_key,
-                      artifact.bytes, artifact.checksum_sha256, artifact.error,
-            artifact.error_code
-                 FROM ${databaseTable("backup_artifact")} artifact
-                WHERE artifact.backup_id = ? AND artifact.status <> 'deleted'
-                ORDER BY (artifact.storage_id IS NULL) DESC, artifact.created_at ASC`,
-            [input.backupId]
-          )).map(dispatchArtifact),
-          ...linkedArchive(backup),
-          backupId: input.backupId,
-          kind: "delete",
-          ...(backup.restic_snapshot_id
-            ? { snapshotId: backup.restic_snapshot_id }
-            : backup.backup_mode === "incremental" && createTask
-              ? { createTaskId: createTask.id }
-              : {}),
-          target: { id: backup.target_id, kind: backup.target_kind },
-          taskId: input.taskId,
-        } satisfies BackupDeleteDispatch
+          dispatch: {
+            artifacts: artifacts.map(dispatchArtifact),
+            ...linkedArchive(backup),
+            backupId: input.backupId,
+            kind: "delete",
+            ...(backup.restic_snapshot_id
+              ? { snapshotId: backup.restic_snapshot_id }
+              : backup.backup_mode === "incremental" && create
+                ? { createTaskId: create.id }
+                : {}),
+            target: { id: backup.target_id, kind: backup.target_kind },
+            taskId,
+          },
+          kind: "dispatch",
+        } satisfies BackupDeleteReservation
       })
     )
   }
 )
 
+// Deletes a backup's record and everything it lists, with nothing to ask a
+// Relay: its delete task, the one already queued or a new one, ends here.
+const removeBackupRecord = Effect.fnUntraced(function* (
+  transaction: DatabaseTransaction,
+  input: {
+    backupId: string
+    now: number
+    requestedBy: string | null
+    taskId: string
+  }
+) {
+  yield* transaction.execute(
+    `UPDATE ${databaseTable("backup")}
+        SET status = 'deleted', deleted_at = ?, updated_at = ?
+      WHERE id = ?`,
+    [input.now, input.now, input.backupId]
+  )
+  yield* transaction.execute(
+    `UPDATE ${databaseTable("backup_artifact")}
+        SET status = 'deleted', deleted_at = COALESCE(deleted_at, ?),
+            updated_at = ?
+      WHERE backup_id = ? AND status <> 'deleted'`,
+    [input.now, input.now, input.backupId]
+  )
+  yield* transaction.execute(
+    `INSERT INTO ${databaseTable("backup_task")}
+      (id, backup_id, task_kind, status, requested_by, started_at,
+       finished_at, created_at, updated_at)
+     VALUES (?, ?, 'delete', 'succeeded', ?, ?, ?, ?, ?)
+     ON DUPLICATE KEY UPDATE status = 'succeeded', error = NULL,
+       error_code = NULL, started_at = COALESCE(started_at, ?),
+       finished_at = ?, updated_at = ?`,
+    [
+      input.taskId,
+      input.backupId,
+      input.requestedBy,
+      input.now,
+      input.now,
+      input.now,
+      input.now,
+      input.now,
+      input.now,
+      input.now,
+    ]
+  )
+})
+
+interface UndispatchedTaskRow extends RowDataPacket {
+  backup_id: string
+  backup_mode: BackupRow["backup_mode"]
+  backup_status: BackupRow["status"]
+  repository_present: number | boolean
+  status: BackupTaskStatus
+  task_kind: BackupRow["task_kind"]
+}
+
+/**
+ * Settles a queued task Hearth can't send, so its backup leaves the state
+ * the task holds it in instead of waiting there for good. A delete whose
+ * incremental backup has lost its repository ends with only the record
+ * gone, as deleting it again would; anything else fails with why, and its
+ * backup goes back to what it was, to be retried or deleted.
+ */
+export const settleUndispatchableBackupTaskEffect = Effect.fn(
+  "backups.settleUndispatchable"
+)(function* (input: { code: string; reason: string; taskId: string }) {
+  yield* Effect.annotateCurrentSpan({
+    "backup.task.id": input.taskId,
+    "backup.failure.code": input.code,
+  })
+  const database = yield* Database
+  const now = yield* Clock.currentTimeMillis
+  return yield* database.transaction(
+    "backup_settle_undispatchable",
+    (transaction) =>
+      Effect.gen(function* () {
+        const [task] = yield* transaction.queryRows<UndispatchedTaskRow>(
+          `SELECT task.backup_id, task.task_kind, task.status,
+                backup.status AS backup_status, backup.backup_mode,
+                EXISTS (
+                  SELECT 1 FROM ${databaseTable("backup_repository")} repository
+                   WHERE repository.id = backup.repository_id
+                ) AS repository_present
+           FROM ${databaseTable("backup_task")} task
+           JOIN ${databaseTable("backup")} backup ON backup.id = task.backup_id
+          WHERE task.id = ?
+          FOR UPDATE`,
+          [input.taskId]
+        )
+        // Taken by the Relay meanwhile, or already settled.
+        if (!task || task.status !== "queued") return "unchanged" as const
+        if (
+          task.task_kind === "delete" &&
+          task.backup_status === "deleting" &&
+          task.backup_mode === "incremental" &&
+          !task.repository_present
+        ) {
+          yield* removeBackupRecord(transaction, {
+            backupId: task.backup_id,
+            now,
+            requestedBy: null,
+            taskId: input.taskId,
+          })
+          return "removed" as const
+        }
+        yield* transaction.execute(
+          `UPDATE ${databaseTable("backup_task")}
+            SET status = 'failed', error = ?, error_code = ?, finished_at = ?,
+                updated_at = ?
+          WHERE id = ?`,
+          [input.reason.slice(0, 4_096), input.code, now, now, input.taskId]
+        )
+        if (
+          task.task_kind === "create" &&
+          (task.backup_status === "queued" || task.backup_status === "running")
+        ) {
+          yield* transaction.execute(
+            `UPDATE ${databaseTable("backup")}
+              SET status = 'failed', completed_at = ?, updated_at = ?
+            WHERE id = ?`,
+            [now, now, task.backup_id]
+          )
+          yield* transaction.execute(
+            `UPDATE ${databaseTable("backup_artifact")}
+              SET status = 'failed', error = ?, error_code = ?,
+                  completed_at = ?, updated_at = ?
+            WHERE backup_id = ? AND status IN ('queued', 'running')`,
+            [input.reason, input.code, now, now, task.backup_id]
+          )
+        }
+        if (task.task_kind === "delete" && task.backup_status === "deleting") {
+          yield* restoreStatusAfterFailedDelete(transaction, {
+            backupId: task.backup_id,
+            code: input.code,
+            now,
+            reason: input.reason,
+          })
+        }
+        return "failed" as const
+      })
+  )
+})
+
+// A delete that didn't finish leaves each artifact as valid as it was
+// before: one it was deleting is available again, a failed one stays
+// failed. The backup follows its artifacts.
+const restoreStatusAfterFailedDelete = Effect.fnUntraced(function* (
+  transaction: DatabaseTransaction,
+  input: {
+    backupId: string
+    code: string | null
+    now: number
+    reason: string | null
+  }
+) {
+  yield* transaction.execute(
+    `UPDATE ${databaseTable("backup_artifact")}
+        SET status = 'available', error = ?, error_code = ?, updated_at = ?
+      WHERE backup_id = ? AND status = 'deleting'`,
+    [input.reason, input.code, input.now, input.backupId]
+  )
+  yield* transaction.execute(
+    `UPDATE ${databaseTable("backup")} backup
+        SET backup.status = CASE
+              WHEN EXISTS (
+                SELECT 1 FROM ${databaseTable("backup_artifact")} artifact
+                 WHERE artifact.backup_id = backup.id
+                   AND artifact.status = 'available'
+              ) THEN 'available'
+              ELSE 'failed'
+            END,
+            backup.updated_at = ?
+      WHERE backup.id = ?`,
+    [input.now, input.backupId]
+  )
+})
+
+type WaitingCopyRow = RowDataPacket & {
+  artifact_id: string
+  backup_id: string
+  bytes: number | string | null
+  object_key: string | null
+  place: number | string
+  relay_id: string
+  reserved_bytes: number | string | null
+  seen_by: number | string | null
+  storage_id: string
+}
+
+// Full backups' bucket copies a Relay reported uploading that Hearth hasn't
+// seen in the bucket yet, each numbered among its destination's by when
+// Hearth must have seen it. A copy Hearth's own copy worker makes is that
+// worker's.
+const waitingCopies = (where: string) => `
+  SELECT artifact.id AS artifact_id, artifact.backup_id,
+         artifact.storage_id, artifact.object_key, artifact.bytes,
+         artifact.seen_by, backup.relay_id, task.reserved_bytes,
+         ROW_NUMBER() OVER (
+           PARTITION BY artifact.storage_id
+           ORDER BY artifact.seen_by ASC, artifact.id ASC
+         ) AS place
+    FROM ${databaseTable("backup_artifact")} artifact
+    JOIN ${databaseTable("backup")} backup ON backup.id = artifact.backup_id
+    JOIN ${databaseTable("backup_task")} task
+      ON task.backup_id = backup.id AND task.task_kind = 'create'
+     AND task.status = 'succeeded'
+   WHERE artifact.status = 'running' AND artifact.storage_id IS NOT NULL
+     AND artifact.completed_at IS NULL AND artifact.seen_by IS NOT NULL
+     AND backup.backup_mode = 'full'
+     AND backup.status NOT IN ('deleting', 'deleted')
+     AND artifact.id NOT IN (
+       SELECT destination_artifact_id
+         FROM ${databaseTable("backup_copy_task")})
+     AND ${where}`
+
+const waitingCopy = (now: number) => (row: WaitingCopyRow) => ({
+  artifactId: row.artifact_id,
+  backupId: row.backup_id,
+  late:
+    row.seen_by !== null &&
+    safeDatabaseNumber(row.seen_by, "bucket copy deadline") < now,
+  maxBytes: nullableDatabaseNumber(row.reserved_bytes, "backup reservation"),
+  objectKey: row.object_key,
+  relayId: row.relay_id,
+  reportedBytes: nullableDatabaseNumber(row.bytes, "backup artifact bytes"),
+  storageId: row.storage_id,
+})
+
+/**
+ * Bucket copies waiting to be seen that a look can look for, late ones
+ * among them, by when Hearth must have seen each: at most `limit`, and at
+ * most `perDestination` of one destination's, so one bucket never fills a
+ * look, leaving out destinations (`resting`) and copies Hearth is leaving
+ * alone a while. Answers too whether more are waiting than it took.
+ */
+export const waitingBucketCopiesEffect = Effect.fn(
+  "backups.waitingBucketCopies"
+)(function* (input: {
+  limit: number
+  now: number
+  perDestination: number
+  resting: ReadonlyArray<string>
+}) {
+  const database = yield* Database
+  const rows = yield* database.queryRows<WaitingCopyRow>(
+    "backup_waiting_bucket_copies",
+    `SELECT * FROM (${waitingCopies(
+      [
+        "(artifact.check_after IS NULL OR artifact.check_after <= ?)",
+        ...(input.resting.length > 0
+          ? [
+              `artifact.storage_id NOT IN (${input.resting.map(() => "?").join(", ")})`,
+            ]
+          : []),
+      ].join(" AND ")
+    )}) waiting
+      WHERE place <= ?
+      ORDER BY seen_by ASC, artifact_id ASC
+      LIMIT ?`,
+    [input.now, ...input.resting, input.perDestination, input.limit]
+  )
+  return {
+    copies: rows.map(waitingCopy(input.now)),
+    more:
+      rows.length === input.limit ||
+      rows.some((row) => Number(row.place) === input.perDestination),
+  }
+})
+
+/**
+ * Settles a bucket copy Hearth looked for: available, at the size Hearth
+ * saw, or failed, saying why. Only a copy still waiting is settled, so a
+ * look that ends after the backup was deleted brings nothing back, and a
+ * backup being deleted keeps that state. Answers whether it settled one.
+ */
+export const settleBucketCopyEffect = Effect.fn("backups.settleBucketCopy")(
+  function* (input: {
+    artifactId: string
+    backupId: string
+    // What Hearth looked for: settled only while the copy is still that.
+    looked: { bytes: number | null; objectKey: string | null }
+    outcome:
+      | { bytes: number; kind: "seen" }
+      | { code: string; kind: "failed"; reason: string }
+  }) {
+    const database = yield* Database
+    const now = yield* Clock.currentTimeMillis
+    return yield* database.transaction("backup_settle_bucket_copy", (transaction) =>
+      Effect.gen(function* () {
+        // The backup first, as a report of it takes it, so two copies
+        // settling at once each see the other's outcome.
+        const [backup] = yield* transaction.queryRows<
+          RowDataPacket & { status: string }
+        >(
+          `SELECT status FROM ${databaseTable("backup")}
+            WHERE id = ? FOR UPDATE`,
+          [input.backupId]
+        )
+        if (!backup || backup.status === "deleting" || backup.status === "deleted") {
+          return false
+        }
+        const seen = input.outcome.kind === "seen"
+        const settled = yield* transaction.execute(
+          `UPDATE ${databaseTable("backup_artifact")}
+              SET status = ?, bytes = ?, error = ?, error_code = ?,
+                  completed_at = ?, check_after = NULL, updated_at = ?
+            WHERE id = ? AND backup_id = ? AND status = 'running'
+              AND completed_at IS NULL
+              AND bytes <=> ? AND object_key <=> ?
+              AND ${notACopy}`,
+          [
+            seen ? "available" : "failed",
+            input.outcome.kind === "seen"
+              ? input.outcome.bytes
+              : input.looked.bytes,
+            input.outcome.kind === "failed" ? input.outcome.reason : null,
+            input.outcome.kind === "failed" ? input.outcome.code : null,
+            now,
+            now,
+            input.artifactId,
+            input.backupId,
+            input.looked.bytes,
+            input.looked.objectKey,
+            input.backupId,
+          ]
+        )
+        if (settled.affectedRows === 0) return false
+        const status = yield* backupStatusFromCopies(
+          transaction,
+          input.backupId
+        )
+        yield* transaction.execute(
+          `UPDATE ${databaseTable("backup")}
+              SET status = ?,
+                  completed_at = CASE WHEN ? = 'running' THEN completed_at
+                                 ELSE COALESCE(completed_at, ?) END,
+                  updated_at = ?
+            WHERE id = ?`,
+          [status, status, now, now, input.backupId]
+        )
+        return true
+      })
+    )
+  }
+)
+
+/**
+ * Leaves a bucket copy a look couldn't settle alone `until` then, while it
+ * still waits.
+ */
+export const restBucketCopyEffect = Effect.fn("backups.restBucketCopy")(
+  function* (input: { artifactId: string; until: number }) {
+    const database = yield* Database
+    const now = yield* Clock.currentTimeMillis
+    yield* database.execute(
+      "backup_rest_bucket_copy",
+      `UPDATE ${databaseTable("backup_artifact")}
+          SET check_after = ?, updated_at = ?
+        WHERE id = ? AND status = 'running' AND completed_at IS NULL`,
+      [input.until, now, input.artifactId]
+    )
+  }
+)
+
+/**
+ * The backup and resource a create was sent for, as Hearth has it, to tell
+ * the create a Relay holds under its ID from another task.
+ */
+export const createTaskIdentityEffect = Effect.fn("backups.createIdentity")(
+  function* (taskId: string) {
+    const database = yield* Database
+    const [row] = yield* database.queryRows<
+      Pick<BackupRow, "target_id" | "target_kind"> & {
+        backup_id: string
+      } & RowDataPacket
+    >(
+      "backup_create_identity",
+      `SELECT task.backup_id, backup.target_kind, backup.target_id
+         FROM ${databaseTable("backup_task")} task
+         JOIN ${databaseTable("backup")} backup ON backup.id = task.backup_id
+        WHERE task.id = ? AND task.task_kind = 'create'
+        LIMIT 1`,
+      [taskId]
+    )
+    return row
+      ? {
+          backupId: row.backup_id,
+          kind: "create" as const,
+          target: { id: row.target_id, kind: row.target_kind },
+        }
+      : null
+  }
+)
+
+/**
+ * A create Hearth still counts as queued for a backup being deleted, which
+ * its Relay says it never received: it's cancelled here, so the delete
+ * waiting on it can go.
+ */
+export const cancelUnsentCreateEffect = Effect.fn("backups.cancelUnsentCreate")(
+  function* (taskId: string) {
+    const database = yield* Database
+    const now = yield* Clock.currentTimeMillis
+    const result = yield* database.execute(
+      "backup_cancel_unsent_create",
+      `UPDATE ${databaseTable("backup_task")} task
+         JOIN ${databaseTable("backup")} backup ON backup.id = task.backup_id
+          SET task.status = 'cancelled',
+              task.error = 'Cancelled before its Relay started it',
+              task.finished_at = ?, task.updated_at = ?
+        WHERE task.id = ? AND task.task_kind = 'create'
+          AND task.status IN ('queued', 'running')
+          AND backup.status IN ('deleting', 'deleted')`,
+      [now, now, taskId]
+    )
+    return result.affectedRows > 0
+  }
+)
+
+/**
+ * The creates among a Relay's queued and running tasks whose backup is
+ * being deleted, or is gone, which the Relay should stop; and the ones
+ * Hearth still waits on that the Relay doesn't have at all.
+ */
+/**
+ * How far Hearth has read a Relay's backup task journal: the Relay's own time
+ * of the newest change Hearth has applied, or null before its first read.
+ */
+export const backupTasksReadAtEffect = Effect.fn("backups.tasksReadAt")(
+  function* (relayId: string) {
+    const database = yield* Database
+    const [row] = yield* database.queryRows<
+      RowDataPacket & { read_at: number | string | null }
+    >(
+      "backup_tasks_read_at",
+      `SELECT backup_tasks_read_at AS read_at
+         FROM ${databaseTable("relay")}
+        WHERE id = ?`,
+      [relayId]
+    )
+    return nullableDatabaseNumber(row?.read_at ?? null, "backup tasks read")
+  }
+)
+
+/**
+ * Records that Hearth has applied a Relay's backup task changes as far as
+ * `at`, by the Relay's clock. It never moves back, so passes running side by
+ * side only ever read some changes again.
+ */
+export const markBackupTasksReadEffect = Effect.fn("backups.markTasksRead")(
+  function* (relayId: string, at: number) {
+    const database = yield* Database
+    yield* database.execute(
+      "backup_tasks_mark_read",
+      `UPDATE ${databaseTable("relay")}
+          SET backup_tasks_read_at = GREATEST(COALESCE(backup_tasks_read_at, 0), ?)
+        WHERE id = ?`,
+      [at, relayId]
+    )
+  }
+)
+
+/**
+ * The backup tasks Hearth still has queued or running on a Relay, whose
+ * standing there each pass asks after by ID.
+ */
+export const unfinishedBackupTaskIdsEffect = Effect.fn(
+  "backups.unfinishedTaskIds"
+)(function* (relayId: string) {
+  const database = yield* Database
+  const rows = yield* database.queryRows<RowDataPacket & { id: string }>(
+    "backup_unfinished_task_ids",
+    `SELECT task.id
+       FROM ${databaseTable("backup_task")} task
+       JOIN ${databaseTable("backup")} backup ON backup.id = task.backup_id
+      WHERE backup.relay_id = ? AND task.status IN ('queued', 'running')
+      ORDER BY task.created_at ASC, task.id ASC
+      LIMIT 1000`,
+    [relayId]
+  )
+  return rows.map((row) => row.id)
+})
+
+export const createsOfDeletedBackupsEffect = Effect.fn(
+  "backups.createsOfDeletedBackups"
+)(function* (relayId: string, relayTaskIds: ReadonlyArray<string>) {
+  const database = yield* Database
+  const rows = yield* database.queryRows<
+    { id: string; status: BackupTaskStatus } & RowDataPacket
+  >(
+    "backup_creates_of_deleted",
+    `SELECT task.id, task.status
+       FROM ${databaseTable("backup_task")} task
+       JOIN ${databaseTable("backup")} backup ON backup.id = task.backup_id
+      WHERE backup.relay_id = ? AND task.task_kind = 'create'
+        AND backup.status IN ('deleting', 'deleted')
+        AND (task.status IN ('queued', 'running')
+          OR task.id IN (${relayTaskIds.length > 0 ? relayTaskIds.map(() => "?").join(", ") : "NULL"}))`,
+    [relayId, ...relayTaskIds]
+  )
+  return rows
+})
+
+/**
+ * Removes a backup of a Relay since removed from the catalog, and leaves what
+ * it stored. Its repository's record stays too: it holds the only password
+ * that opens the files, and the Relay, added again, backs up into them.
+ */
 export const forgetBackupEffect = Effect.fn("backups.forget")(function* (
   backupId: string
 ) {
@@ -2612,13 +3835,10 @@ export const forgetBackupEffect = Effect.fn("backups.forget")(function* (
   return yield* database.transaction("backup_forget", (transaction) =>
     Effect.gen(function* () {
       const backup = (yield* transaction.queryRows<
-        Pick<
-          BackupRow,
-          "relay_id" | "repository_id" | "target_id" | "target_kind"
-        > &
+        Pick<BackupRow, "relay_id" | "target_id" | "target_kind"> &
           RowDataPacket
       >(
-        `SELECT relay_id, repository_id, target_kind, target_id
+        `SELECT relay_id, target_kind, target_id
              FROM ${databaseTable("backup")}
             WHERE id = ?
             LIMIT 1
@@ -2653,17 +3873,6 @@ export const forgetBackupEffect = Effect.fn("backups.forget")(function* (
         `DELETE FROM ${databaseTable("backup")} WHERE id = ?`,
         [backupId]
       )
-      if (backup.repository_id) {
-        yield* transaction.execute(
-          `DELETE FROM ${databaseTable("backup_repository")}
-            WHERE id = ?
-              AND NOT EXISTS (
-                SELECT 1 FROM ${databaseTable("backup")}
-                 WHERE repository_id = ?
-              )`,
-          [backup.repository_id, backup.repository_id]
-        )
-      }
       yield* transaction.execute(
         `DELETE FROM ${databaseTable("backup_policy")}
           WHERE relay_id = ? AND target_kind = ? AND target_id = ?
@@ -2710,10 +3919,6 @@ export const forgetRelayBackupsEffect = Effect.fn("backups.forgetRelay")(
           `DELETE FROM ${databaseTable("backup_policy")} WHERE relay_id = ?`,
           [relayId]
         )
-        yield* transaction.execute(
-          `DELETE FROM ${databaseTable("backup_repository")} WHERE relay_id = ?`,
-          [relayId]
-        )
         return result.affectedRows
       })
     )
@@ -2731,12 +3936,17 @@ export type BackupExportReservation =
       kind: "dispatch"
     }
 
+// An export from before there were formats is a zip.
+function storedExportFormat(stored: string | null): BackupDownloadFormat {
+  return backupDownloadFormatSchema.safeParse(stored).data ?? "zip"
+}
+
 /**
- * How a snapshot's latest export is coming along: `preparing`, `ready` to
+ * How a snapshot's latest export in a format is coming along: `preparing`, `ready` to
  * sign until it expires, `failed`, or `none` when there's none to use.
  */
 export const backupExportStateEffect = Effect.fn("backups.exportState")(
-  function* (backupId: string) {
+  function* (backupId: string, format: BackupDownloadFormat) {
     const database = yield* Database
     const now = yield* Clock.currentTimeMillis
     const rows = yield* database.queryRows<
@@ -2752,9 +3962,10 @@ export const backupExportStateEffect = Effect.fn("backups.exportState")(
               task.finished_at
          FROM ${databaseTable("backup_task")} task
         WHERE task.backup_id = ? AND task.task_kind = 'export'
+          AND COALESCE(task.export_format, 'zip') = ?
         ORDER BY task.created_at DESC, task.id DESC
         LIMIT 1`,
-      [backupId]
+      [backupId, format]
     )
     const latest = rows[0]
     if (!latest) return { state: "none" as const }
@@ -2778,6 +3989,8 @@ export const backupExportStateEffect = Effect.fn("backups.exportState")(
 export const reserveBackupExportEffect = Effect.fn("backups.reserveExport")(
   function* (input: {
     backupId: string
+    /** Left out, its target's usual one. */
+    format?: BackupDownloadFormat | undefined
     replaceFailed?: boolean
     requestedBy: string
     requireFullTtl?: boolean
@@ -2815,7 +4028,16 @@ export const reserveBackupExportEffect = Effect.fn("backups.reserveExport")(
           targetId: backup.target_id,
           targetKind: backup.target_kind,
         })
-        const filename = backupArtifactFilename(backup.id, "restic_snapshot")
+        const formats = backupDownloadFormats(backup.target_kind)
+        const format = input.format ?? formats[0]
+        if (!formats.includes(format)) {
+          return yield* BackupStorageError.make({
+            code: "backup_unavailable",
+            operation: "backup.export",
+            reason: `This backup downloads as ${formats.join(", ")}`,
+          })
+        }
+        const filename = backupExportFilename(backup.id, format)
         const existing = yield* transaction.queryRows<
           {
             created_at: number
@@ -2829,17 +4051,19 @@ export const reserveBackupExportEffect = Effect.fn("backups.reserveExport")(
                   task.finished_at
              FROM ${databaseTable("backup_task")} task
             WHERE task.backup_id = ? AND task.task_kind = 'export'
+              AND COALESCE(task.export_format, 'zip') = ?
             ORDER BY task.created_at DESC, task.id DESC
             LIMIT 1
             FOR UPDATE`,
-          [input.backupId]
+          [input.backupId, format]
         )
         const latest = existing[0]
         const dispatchFor = (taskId: string): BackupExportDispatch => ({
           backupId: backup.id,
+          format,
           kind: "export",
           snapshotId,
-          target: { id: backup.target_id, kind: "instance" },
+          target: { id: backup.target_id, kind: backup.target_kind },
           taskId,
           ttlMs,
         })
@@ -2847,9 +4071,10 @@ export const reserveBackupExportEffect = Effect.fn("backups.reserveExport")(
           transaction.execute(
             `DELETE FROM ${databaseTable("backup_task")}
               WHERE backup_id = ? AND task_kind = 'export'
+                AND COALESCE(export_format, 'zip') = ?
                 AND status IN ('succeeded', 'failed', 'cancelled')
                 AND id <> ?`,
-            [input.backupId, keepTaskId]
+            [input.backupId, format, keepTaskId]
           )
         if (latest?.status === "succeeded") {
           const storedTtl = clampBackupExportTtlMs(
@@ -2905,10 +4130,18 @@ export const reserveBackupExportEffect = Effect.fn("backups.reserveExport")(
         yield* transaction.execute(
           `INSERT INTO ${databaseTable("backup_task")}
             (id, backup_id, task_kind, status, reserved_bytes, requested_by,
-             created_at, updated_at)
-           VALUES (?, ?, 'export', 'queued', ?, ?, ?, ?)`,
+             export_format, created_at, updated_at)
+           VALUES (?, ?, 'export', 'queued', ?, ?, ?, ?, ?)`,
           // reserved_bytes holds the export TTL in milliseconds, not a byte count.
-          [input.taskId, input.backupId, ttlMs, input.requestedBy, now, now]
+          [
+            input.taskId,
+            input.backupId,
+            ttlMs,
+            input.requestedBy,
+            format,
+            now,
+            now,
+          ]
         )
         return {
           dispatch: dispatchFor(input.taskId),
@@ -2920,7 +4153,7 @@ export const reserveBackupExportEffect = Effect.fn("backups.reserveExport")(
 )
 
 export interface BackupRepositorySecret {
-  objectPrefix: string | null
+  id: string
   password: string
   storageId: string | null
 }
@@ -2931,6 +4164,7 @@ export const ensureBackupRepositoryEffect = Effect.fn(
   relayId: string
   storageId: string | null
   targetId: string
+  targetKind: BackupTargetKind
 }) {
   const database = yield* Database
   const now = yield* Clock.currentTimeMillis
@@ -2959,7 +4193,7 @@ export const ensureBackupRepositoryEffect = Effect.fn(
           relayId: input.relayId,
           storageId: input.storageId,
           targetId: input.targetId,
-          targetKind: "instance",
+          targetKind: input.targetKind,
         })
         return {
           id: repository.id,
@@ -2977,14 +4211,14 @@ export const loadBackupRepositoryPasswordEffect = Effect.fn(
   const database = yield* Database
   const rows = yield* database.queryRows<
     {
-      object_prefix: string | null
+      id: string
       password_ciphertext: string
       storage_id: string | null
     } & RowDataPacket
   >(
     "backup_repository_password",
-    `SELECT repository.password_ciphertext, repository.storage_id,
-            repository.object_prefix
+    `SELECT repository.id, repository.password_ciphertext,
+            repository.storage_id
        FROM ${databaseTable("backup")} backup
        JOIN ${databaseTable("backup_repository")} repository
          ON repository.id = backup.repository_id
@@ -2995,87 +4229,16 @@ export const loadBackupRepositoryPasswordEffect = Effect.fn(
   const row = rows[0]
   if (!row) {
     return yield* BackupStorageError.make({
-      code: "invalid_backup_destination",
+      code: "repository_missing",
       operation: "backup.dispatch",
-      reason: "The restic repository is unavailable",
+      reason: "Hearth no longer has this backup's restic repository",
     })
   }
   return {
-    objectPrefix: row.object_prefix,
+    id: row.id,
     password: yield* decryptRepositoryPassword(row.password_ciphertext),
     storageId: row.storage_id,
   } satisfies BackupRepositorySecret
-})
-
-export const purgeInstanceBackupRepositoriesEffect = Effect.fn(
-  "backups.purgeInstanceRepositories"
-)(function* (relayId: string, targetId: string) {
-  const database = yield* Database
-  const repositories = yield* database.queryRows<
-    {
-      id: string
-      object_prefix: string | null
-      storage_id: string | null
-    } & RowDataPacket
-  >(
-    "backup_instance_repositories",
-    `SELECT id, storage_id, object_prefix
-       FROM ${databaseTable("backup_repository")}
-      WHERE relay_id = ? AND target_kind = 'instance' AND target_id = ?`,
-    [relayId, targetId]
-  )
-  for (const repository of repositories) {
-    if (!repository.storage_id || !repository.object_prefix) continue
-    const credential = yield* loadBackupStorageCredentialEffect(
-      repository.storage_id
-    )
-    if (!credential) {
-      return yield* BackupStorageError.make({
-        code: "storage_unavailable",
-        operation: "backup.purgeRepository",
-        reason: "The backup destination is unavailable",
-      })
-    }
-    yield* deleteS3BackupPrefix(credential, repository.object_prefix)
-  }
-  const now = yield* Clock.currentTimeMillis
-  yield* database.transaction(
-    "backup_purge_instance_repositories",
-    (transaction) =>
-      Effect.gen(function* () {
-        yield* transaction.execute(
-          `UPDATE ${databaseTable("backup")}
-              SET status = 'deleted', completed_at = COALESCE(completed_at, ?),
-                  updated_at = ?
-            WHERE relay_id = ? AND target_kind = 'instance' AND target_id = ?
-              AND backup_mode = 'incremental' AND status <> 'deleted'`,
-          [now, now, relayId, targetId]
-        )
-        yield* transaction.execute(
-          `UPDATE ${databaseTable("backup_artifact")} artifact
-             JOIN ${databaseTable("backup")} backup ON backup.id = artifact.backup_id
-              SET artifact.status = 'deleted',
-                  artifact.deleted_at = COALESCE(artifact.deleted_at, ?),
-                  artifact.updated_at = ?
-            WHERE backup.relay_id = ? AND backup.target_kind = 'instance'
-              AND backup.target_id = ? AND backup.backup_mode = 'incremental'
-              AND artifact.status <> 'deleted'`,
-          [now, now, relayId, targetId]
-        )
-        yield* transaction.execute(
-          `UPDATE ${databaseTable("backup")}
-            SET repository_id = NULL, updated_at = ?
-          WHERE relay_id = ? AND target_kind = 'instance' AND target_id = ?
-            AND status = 'deleted'`,
-          [now, relayId, targetId]
-        )
-        yield* transaction.execute(
-          `DELETE FROM ${databaseTable("backup_repository")}
-          WHERE relay_id = ? AND target_kind = 'instance' AND target_id = ?`,
-          [relayId, targetId]
-        )
-      })
-  )
 })
 
 export const reserveBackupCopyEffect = Effect.fn("backups.reserveCopy")(
@@ -3135,26 +4298,20 @@ export const reserveBackupCopyEffect = Effect.fn("backups.reserveCopy")(
               LIMIT 1`,
           [input.storageId]
         ))[0]
-        if (!storage) {
+        const use = backupDestinationUse(
+          storage ? { ...storage, ownerUserId: storage.owner_user_id } : null,
+          {
+            platformTarget: input.targetKind === "platform",
+            userId: input.requestedBy,
+          }
+        )
+        if (!storage || use === "unavailable" || use === "platform_only") {
           return yield* BackupStorageError.make({
             code: "storage_unavailable",
             operation: "backup.copy",
-            reason: "The backup destination is unavailable",
-          })
-        }
-        if (
-          input.targetKind === "platform"
-            ? storage.owner_user_id !== null
-            : storage.owner_user_id !== null &&
-              storage.owner_user_id !== input.requestedBy
-        ) {
-          return yield* BackupStorageError.make({
-            code: "storage_unavailable",
-            operation: "backup.copy",
-            reason:
-              input.targetKind === "platform"
-                ? "Kiln platform backups require platform-owned destinations"
-                : "The backup destination is unavailable",
+            reason: backupDestinationRefusal(
+              use === "platform_only" ? use : "unavailable"
+            ),
           })
         }
         const existing = (yield* transaction.queryRows<BackupArtifactRow>(
@@ -3630,7 +4787,7 @@ export function backupReservation(input: {
 
 export function shouldApplyRelayBackupTaskSnapshot(
   current: BackupTaskReconcileState,
-  incoming: Pick<RelayBackupTask, "bytesCompleted" | "status" | "updatedAt">
+  incoming: Pick<RelayBackupTaskReport, "bytesCompleted" | "status" | "updatedAt">
 ): boolean {
   if (
     isTerminalBackupTaskStatus(current.status) &&
@@ -3842,23 +4999,17 @@ const refuseIfFinalDeletionInProgress = Effect.fnUntraced(function* (
   }
 ) {
   if (input.targetKind === "platform") return
-  // An App's own volume is deleted with its App.
-  const owner =
-    input.targetKind === "volume"
-      ? backupTargetApp({ id: input.targetId, kind: input.targetKind })
-      : null
   const rows = yield* transaction.queryRows<RowDataPacket>(
     `SELECT id
        FROM ${databaseTable("resource_deletion")}
       WHERE relay_id = ?
-        AND ((resource_kind = ? AND resource_id = ?)
-          OR (resource_kind = 'app' AND resource_id = ?))
+        AND resource_kind = ? AND resource_id = ?
         AND (status IN ('pending', 'backing_up', 'deleting', 'cancelling')
           -- Its Relay began deleting it: what's left of it only goes.
           OR (relay_deleting_at IS NOT NULL AND status <> 'completed'))
       LIMIT 1
       FOR UPDATE`,
-    [input.relayId, input.targetKind, input.targetId, owner ?? ""]
+    [input.relayId, input.targetKind, input.targetId]
   )
   if (rows[0]) {
     return yield* BackupStorageError.make({
@@ -3987,61 +5138,163 @@ export const linkInstanceBackupsEffect = Effect.fn("backups.link")(
                   artifact.error_code
              FROM ${databaseTable("backup_artifact")} artifact
             WHERE artifact.backup_id = ? AND artifact.status = 'available'
-            ORDER BY (artifact.storage_id IS NULL) DESC, artifact.created_at ASC`,
+            ORDER BY ${backupCopyOrderSql}`,
             [backup.id]
           )).filter((artifact) => sameRelay || artifact.storage_id !== null)
-          const primary = artifacts[0]
-          if (!primary) continue
-          const id = randomUUID()
-          yield* transaction.execute(
-            `INSERT INTO ${databaseTable("backup")}
-             (id, relay_id, target_kind, target_id, storage_id, artifact_kind,
-              backup_mode, reason, status, name, filename, object_key, bytes,
-              checksum_sha256, warnings, created_by, started_at, completed_at,
-              created_at, updated_at, linked_from_backup_id,
-              linked_from_target_id)
-           SELECT ?, ?, 'instance', ?, ?, artifact_kind, backup_mode, reason,
-                  'available', name, ?, ?, bytes, checksum_sha256, warnings,
-                  created_by, started_at, completed_at, created_at, ?, ?, ?
-             FROM ${databaseTable("backup")} WHERE id = ?`,
-            [
-              id,
-              input.to.relayId,
-              input.to.instanceId,
-              primary.storage_id,
-              primary.filename,
-              primary.object_key,
-              now,
-              backup.archive_id,
-              backup.archive_target_id,
-              backup.id,
-            ]
-          )
-          for (const artifact of artifacts) {
-            yield* transaction.execute(
-              `INSERT INTO ${databaseTable("backup_artifact")}
-               (id, backup_id, destination_key, storage_id, status, filename,
-                object_key, bytes, checksum_sha256, completed_at, created_at,
-                updated_at)
-             SELECT ?, ?, destination_key, storage_id, 'available', filename,
-                    object_key, bytes, checksum_sha256, completed_at,
-                    created_at, ?
-               FROM ${databaseTable("backup_artifact")} WHERE id = ?`,
-              [randomUUID(), id, now, artifact.id]
-            )
-          }
-          // The record lists by its latest task, so it gets the create task
-          // the original finished with.
-          yield* transaction.execute(
-            `INSERT INTO ${databaseTable("backup_task")}
-             (id, backup_id, task_kind, status, bytes_completed, bytes_total,
-              requested_by, started_at, finished_at, created_at, updated_at)
-           VALUES (?, ?, 'create', 'succeeded', 0, NULL, ?, ?, ?, ?, ?)`,
-            [randomUUID(), id, input.linkedBy, now, now, now, now]
-          )
+          if (artifacts.length === 0) continue
+          yield* insertLinkedBackup(transaction, {
+            artifacts,
+            backup,
+            linkedBy: input.linkedBy,
+            now,
+            to: { relayId: input.to.relayId, targetId: input.to.instanceId },
+          })
           linked += 1
         }
         return linked
+      })
+    )
+  }
+)
+
+// A record of another resource's own, of a backup's stored copies.
+const insertLinkedBackup = Effect.fnUntraced(function* (
+  transaction: DatabaseTransaction,
+  input: {
+    readonly artifacts: ReadonlyArray<BackupArtifactRow>
+    readonly backup: LinkableBackupRow
+    readonly linkedBy: string
+    readonly now: number
+    readonly to: { readonly relayId: string; readonly targetId: string }
+  }
+) {
+  const { artifacts, backup, now, to } = input
+  const primary = artifacts[0]
+  if (!primary) return yield* Effect.die("A linked backup has no artifact")
+  const id = randomUUID()
+  yield* transaction.execute(
+    `INSERT INTO ${databaseTable("backup")}
+       (id, relay_id, target_kind, target_id, storage_id, artifact_kind,
+        backup_mode, reason, status, name, filename, object_key, bytes,
+        checksum_sha256, warnings, created_by, started_at, completed_at,
+        created_at, updated_at, linked_from_backup_id,
+        linked_from_target_id, repository_id, restic_snapshot_id)
+     SELECT ?, ?, target_kind, ?, ?, artifact_kind, backup_mode, reason,
+            'available', name, ?, ?, bytes, checksum_sha256, warnings,
+            created_by, started_at, completed_at, created_at, ?, ?, ?,
+            repository_id, restic_snapshot_id
+       FROM ${databaseTable("backup")} WHERE id = ?`,
+    [
+      id,
+      to.relayId,
+      to.targetId,
+      primary.storage_id,
+      primary.filename,
+      primary.object_key,
+      now,
+      backup.archive_id,
+      backup.archive_target_id,
+      backup.id,
+    ]
+  )
+  for (const artifact of artifacts) {
+    yield* transaction.execute(
+      `INSERT INTO ${databaseTable("backup_artifact")}
+         (id, backup_id, destination_key, storage_id, status, filename,
+          object_key, bytes, checksum_sha256, completed_at, created_at,
+          updated_at)
+       SELECT ?, ?, destination_key, storage_id, 'available', filename,
+              object_key, bytes, checksum_sha256, completed_at,
+              created_at, ?
+         FROM ${databaseTable("backup_artifact")} WHERE id = ?`,
+      [randomUUID(), id, now, artifact.id]
+    )
+  }
+  // The record lists by its latest task, so it gets the create task the
+  // original finished with.
+  yield* transaction.execute(
+    `INSERT INTO ${databaseTable("backup_task")}
+       (id, backup_id, task_kind, status, bytes_completed, bytes_total,
+        requested_by, started_at, finished_at, created_at, updated_at)
+     VALUES (?, ?, 'create', 'succeeded', 0, NULL, ?, ?, ?, ?, ?)`,
+    [randomUUID(), id, input.linkedBy, now, now, now, now]
+  )
+  return id
+})
+
+/**
+ * Links a backup kept in a bucket to a resource of its kind on another Relay,
+ * which can then restore it, its own Relay there or not, and answers the
+ * link: the one it already has, or a new one. A snapshot's is read through
+ * its repository, the first Relay's (`backup-repository-access.server.ts`).
+ */
+export const linkBackupEffect = Effect.fn("backups.linkOne")(
+  function* (input: {
+    readonly backupId: string
+    readonly linkedBy: string
+    readonly to: { readonly relayId: string; readonly targetId: string }
+  }) {
+    const database = yield* Database
+    const now = yield* Clock.currentTimeMillis
+    return yield* database.transaction("backup_link_one", (transaction) =>
+      Effect.gen(function* () {
+        const [backup] = yield* transaction.queryRows<
+          LinkableBackupRow & { target_kind: BackupTargetKind }
+        >(
+          `SELECT id, target_kind,
+                  COALESCE(linked_from_backup_id, id) AS archive_id,
+                  COALESCE(linked_from_target_id, target_id)
+                    AS archive_target_id
+             FROM ${databaseTable("backup")}
+            WHERE id = ? AND status = 'available'
+            FOR UPDATE`,
+          [input.backupId]
+        )
+        const artifacts = backup
+          ? yield* transaction.queryRows<BackupArtifactRow>(
+              `SELECT artifact.id, artifact.backup_id, artifact.storage_id,
+                      artifact.status, artifact.filename, artifact.object_key,
+                      artifact.bytes, artifact.checksum_sha256,
+                      artifact.error, artifact.error_code
+                 FROM ${databaseTable("backup_artifact")} artifact
+                WHERE artifact.backup_id = ?
+                  AND artifact.status = 'available'
+                  AND artifact.storage_id IS NOT NULL
+                ORDER BY ${backupCopyOrderSql}`,
+              [backup.id]
+            )
+          : []
+        if (!backup || artifacts.length === 0) {
+          return yield* BackupStorageError.make({
+            code: "backup_unavailable",
+            operation: "backup.link",
+            reason:
+              "Only a backup kept in a bucket can be restored on another Relay",
+          })
+        }
+        const [linked] = yield* transaction.queryRows<
+          RowDataPacket & { id: string }
+        >(
+          `SELECT id FROM ${databaseTable("backup")}
+            WHERE relay_id = ? AND target_kind = ? AND target_id = ?
+              AND linked_from_backup_id = ? AND status = 'available'
+            LIMIT 1`,
+          [
+            input.to.relayId,
+            backup.target_kind,
+            input.to.targetId,
+            backup.archive_id,
+          ]
+        )
+        return linked
+          ? linked.id
+          : yield* insertLinkedBackup(transaction, {
+              artifacts,
+              backup,
+              linkedBy: input.linkedBy,
+              now,
+              to: input.to,
+            })
       })
     )
   }

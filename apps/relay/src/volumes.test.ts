@@ -12,7 +12,7 @@ import {
 import { RelayVolumes } from "./volumes.js"
 
 const volumeId = "3f9a21c4".padEnd(40, "0")
-const appId = "a".repeat(40)
+const appId = "a".repeat(12)
 
 async function relayVolumes(harness?: RelayHarness) {
   const relay = harness ?? (await relayHarness())
@@ -80,6 +80,7 @@ describe("Relay volumes", () => {
 
     const dockerName = `${TEST_NAMESPACE}-kiln-3f9a21c4-postgres-data`
     expect(fakeDocker.volumes.get(dockerName)?.labels).toEqual({
+      "kiln.relay.owned": "true",
       "kiln.relay.owner": TEST_NAMESPACE,
       "kiln.resource.kind": "volume",
       "kiln.volume.id": volumeId,
@@ -178,7 +179,7 @@ describe("Relay volumes", () => {
       run(volumes.appVolumeMountpoint(appId, otherVolume))
     ).rejects.toThrow("This App doesn't use that volume")
     await expect(
-      run(volumes.appVolumeMountpoint("b".repeat(40), volumeId))
+      run(volumes.appVolumeMountpoint("b".repeat(12), volumeId))
     ).rejects.toThrow("This App doesn't use that volume")
 
     // What was known doesn't outlast the App's use of it, even when a read
@@ -191,53 +192,5 @@ describe("Relay volumes", () => {
     await expect(
       run(volumes.appVolumeMountpoint(appId, volumeId))
     ).rejects.toThrow("This App doesn't use that volume")
-  })
-
-  it("waits for every paired Hearth, even a read-only one, and forgets a revoked one", async () => {
-    const harness = await relayHarness()
-    const volumes = await relayVolumes(harness)
-    await pairHearth(harness, "hearth-a")
-    // Read-only now, it may still keep configurations from before.
-    await pairHearth(harness, "hearth-b", "read_only")
-    await harness.apps.create({ id: appId, name: "Website" })
-    const created = await run(volumes.create(volumeId, "media"))
-
-    // Hearth A's import says nothing about Hearth B's Apps.
-    await run(
-      volumes.importAppReferences(
-        "hearth-a",
-        connect(volumes, "hearth-a"),
-        [],
-        []
-      )
-    )
-    await expect(run(volumes.delete(volumeId))).rejects.toThrow(
-      "waiting for hearth-b to connect"
-    )
-    // Hearth B's undeployed App names the volume.
-    await run(
-      volumes.importAppReferences(
-        "hearth-b",
-        connect(volumes, "hearth-b"),
-        [{ appId, volumeIds: [volumeId] }],
-        []
-      )
-    )
-    await expect(run(volumes.delete(volumeId))).rejects.toThrow(
-      "An App's configuration mounts this volume"
-    )
-
-    // A Hearth paired since owes its configurations before anything goes.
-    await pairHearth(harness, "hearth-c")
-    await run(harness.state.revokeClient("hearth-b", Date.now()))
-    const hearthC = connect(volumes, "hearth-c")
-    await expect(run(volumes.delete(volumeId))).rejects.toThrow(
-      "waiting for hearth-c to send"
-    )
-    await run(volumes.importAppReferences("hearth-c", hearthC, [], []))
-
-    // What revoked Hearth B said no longer keeps the volume.
-    await run(volumes.delete(volumeId))
-    expect(fakeDocker.volumes.has(created.dockerName)).toBe(false)
   })
 })

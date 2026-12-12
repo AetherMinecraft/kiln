@@ -73,15 +73,18 @@ const crashed = (
 
 const dockerIdle = Effect.promise(() => fakeDocker.idle())
 
-// A recovery restart runs on its own fiber and does async work before it
-// calls Docker, so under load it can outlast a quiet moment on the socket.
-const startsReached = (
-  container: { readonly starts: number },
-  starts: number
-) =>
-  Effect.promise(() =>
-    vi.waitFor(() => assert.strictEqual(container.starts, starts))
-  ).pipe(Effect.andThen(dockerIdle))
+// A recovery restart runs on its own fiber, some time after the reconcile
+// that asked for it. Its start is held where it reaches Docker, so a test
+// waits for the start itself however long it takes to come, lets it through,
+// and goes on once Docker has answered. Ask before the reconcile that starts
+// it.
+const nextStart = (container: { readonly name: string }) => {
+  const start = fakeDocker.hold({ command: "start", target: container.name })
+  return Effect.promise(() => start.reached).pipe(
+    Effect.tap(() => Effect.sync(start.release)),
+    Effect.andThen(dockerIdle)
+  )
+}
 
 const makeManager = (
   environment: Record<string, string> = {},
@@ -117,7 +120,7 @@ describe("runtime recovery", () => {
           KILN_RELAY_CRASH_RETRY_LIMIT: "2",
           KILN_RELAY_CRASH_STABILITY_SECONDS: "300",
         })
-        const instanceId = "1".repeat(40)
+        const instanceId = "1".repeat(12)
         const container = server(instanceId, false)
         const firstStartedAt = "2026-08-06T12:00:00.000Z"
         const firstStartedAtMs = Date.parse(firstStartedAt)
@@ -142,6 +145,7 @@ describe("runtime recovery", () => {
         })
 
         const firstRetryAt = firstCrashAt + 5_000
+        const firstStart = nextStart(container)
         const restarting = yield* reconcileAt(manager, firstRetryAt, [
           firstCrash,
         ])
@@ -149,7 +153,7 @@ describe("runtime recovery", () => {
           restarting.get(instanceId)?.recovery?.phase,
           "restarting"
         )
-        yield* startsReached(container, 1)
+        yield* firstStart
 
         const secondStartedAt = new Date(firstRetryAt + 1_000).toISOString()
         yield* reconcileAt(manager, firstRetryAt + 2_000, [
@@ -174,8 +178,9 @@ describe("runtime recovery", () => {
         })
 
         const secondRetryAt = secondCrashAt + 15_000
+        const secondStart = nextStart(container)
         yield* reconcileAt(manager, secondRetryAt, [secondCrash])
-        yield* startsReached(container, 2)
+        yield* secondStart
 
         const exhausted = yield* reconcileAt(manager, secondRetryAt + 2_000, [
           crashed(instanceId, {
@@ -197,6 +202,61 @@ describe("runtime recovery", () => {
       })
     )
 
+    it.effect(
+      "treats a server that keeps dying on a kill nobody asked for as crashing",
+      () =>
+        Effect.gen(function* () {
+          const manager = yield* makeManager({
+            KILN_RELAY_CRASH_RETRY_DELAY_SECONDS: "5",
+            KILN_RELAY_CRASH_RETRY_LIMIT: "1",
+            KILN_RELAY_CRASH_STABILITY_SECONDS: "300",
+          })
+          const instanceId = "7".repeat(12)
+          const container = server(instanceId, false)
+          const startedAt = "2026-08-06T12:00:00.000Z"
+          const startedAtMs = Date.parse(startedAt)
+          yield* reconcileAt(manager, startedAtMs, [
+            observation(instanceId, { startedAt }),
+          ])
+
+          // Killed from outside Kiln: the exit code a requested Kill leaves
+          // too, with nobody having asked for it.
+          const killedAt = startedAtMs + 10_000
+          const killed = crashed(instanceId, {
+            exitCode: 137,
+            finishedAt: new Date(killedAt).toISOString(),
+            startedAt,
+          })
+          const scheduled = yield* reconcileAt(manager, killedAt, [killed])
+          assert.deepInclude(scheduled.get(instanceId)?.recovery, {
+            attempt: 1,
+            exitCode: 137,
+            phase: "pending",
+            reason: "process_exit",
+          })
+
+          const retryAt = killedAt + 5_000
+          const restart = nextStart(container)
+          yield* reconcileAt(manager, retryAt, [killed])
+          yield* restart
+
+          // It dies the same way again, and recovery gives up saying why.
+          const exhausted = yield* reconcileAt(manager, retryAt + 2_000, [
+            crashed(instanceId, {
+              exitCode: 137,
+              finishedAt: new Date(retryAt + 2_000).toISOString(),
+              startedAt: new Date(retryAt + 1_000).toISOString(),
+            }),
+          ])
+          assert.deepInclude(exhausted.get(instanceId)?.recovery, {
+            exitCode: 137,
+            phase: "failed",
+            reason: "process_exit",
+          })
+          assert.strictEqual(exhausted.get(instanceId)?.desiredState, "running")
+        })
+    )
+
     it.effect("waits for a power change in progress and gives way to it", () =>
       Effect.gen(function* () {
         const lanes = new OperationLanes()
@@ -204,7 +264,7 @@ describe("runtime recovery", () => {
           { KILN_RELAY_CRASH_RETRY_DELAY_SECONDS: "5" },
           lanes
         )
-        const instanceId = "9".repeat(40)
+        const instanceId = "9".repeat(12)
         const container = server(instanceId, false)
         const startedAt = "2026-08-06T12:00:00.000Z"
         const startedAtMs = Date.parse(startedAt)
@@ -253,7 +313,7 @@ describe("runtime recovery", () => {
           const manager = yield* makeManager({
             KILN_RELAY_CRASH_RETRY_DELAY_SECONDS: "0",
           })
-          const instanceId = "c".repeat(40)
+          const instanceId = "c".repeat(12)
           const container = server(instanceId, false)
           const start = fakeDocker.hold({
             command: "start",

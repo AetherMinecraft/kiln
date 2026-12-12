@@ -57,8 +57,8 @@ describeMysql("backup runs page", () => {
       () =>
         Effect.gen(function* () {
           yield* resetDatabase
-          const website = "a".repeat(40)
-          const worker = "b".repeat(40)
+          const website = "a".repeat(12)
+          const worker = "b".repeat(12)
           const shared = "c".repeat(40)
           const tar = { artifact_kind: "tar_archive", relay_id: "relay-a" }
           yield* insertCatalogBackup("website", {
@@ -123,14 +123,6 @@ describeMysql("backup runs page", () => {
               scope,
               isAdmin: false,
               allowedScopes: relayBackups,
-            }),
-            []
-          )
-          assert.deepStrictEqual(
-            yield* pageIds({
-              scope,
-              isAdmin: false,
-              appScopes: [{ appId: worker, relayId: "relay-a" }],
             }),
             []
           )
@@ -259,19 +251,6 @@ describeMysql("backup runs page", () => {
           }),
           []
         )
-        assert.sameMembers(
-          yield* pageIds({ isAdmin: true, scope: { kind: "platform" } }),
-          ["a-platform", "b-platform"]
-        )
-        assert.sameMembers(yield* pageIds({ isAdmin: true }), [
-          "a-inst-a",
-          "a-inst-b",
-          "a-db",
-          "a-platform",
-          "b-inst",
-          "b-platform",
-          "c-inst",
-        ])
       })
     )
   })

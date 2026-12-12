@@ -1,7 +1,14 @@
 # Development
 
 Use the Node version in `.node-version`, pnpm/Vite+, Git, and a local Docker
-engine with Compose v2.24.4+ and Linux containers. OrbStack is optional.
+engine with Compose v2.24.4+ and Linux containers. By default the Relay’s Files page shows the engine host
+through `/:/host:rw,rslave`. For a Mac engine that shares individual folders,
+put `KILN_DEV_HOST_FILES_OVERLAY=compose.dev.mac-files.yaml` in the primary
+checkout’s `.env` before starting the stack. Files then exposes the Mac’s
+`/Users`, `/Volumes`, and `/private` with write access. Other files created at
+the top level of that view live in a per-stack Docker volume. A fork can
+supply its own Compose overlay path relative to the worktree. Keep the base
+layout for Linux hosts.
 
 ```sh
 vp install --frozen-lockfile
@@ -23,20 +30,25 @@ to enable the toolbar and `window.__hearthRenderAudit` for profiling. Restart
 with ordinary `pnpm dev:docker` to disable it again. For a local web process,
 use `VITE_REACT_SCAN=true pnpm --filter web dev`.
 
+Development stacks don't ask you to save their recovery code, which is still on
+Kiln → Info → Security. To work on the reminder itself, start with
+`VITE_RECOVERY_CODE_REMINDER=true pnpm dev:docker`.
+
 ## Access and worktrees
 
-Standard Docker uses `http://localhost:3000`, with the shared MySQL on port 3307
-and SFTP on port 2022. All published ports bind to loopback. OrbStack is detected
-automatically and uses HTTPS container domains instead of fixed host ports.
-Override detection with `KILN_DEV_NETWORK=localhost` or `orbstack`.
+Every engine uses loopback ports by default: Hearth at `http://localhost:3000`,
+shared MySQL on 3307, and SFTP on 2022. To share Hearth through your own
+HTTPS reverse proxy, point it at the published web port and set `KILN_URL`
+in the shell to its external origin when starting the stack. The Relay stays
+on the Compose network. Existing OrbStack domain stacks can keep their original
+endpoints with `KILN_DEV_NETWORK=orbstack`.
 
 The primary checkout uses project `kiln`. Linked worktrees use the branch name:
-`chore/repo-cleanup` becomes `kiln-repo-cleanup`, with the OrbStack URL
-`https://kiln-repo-cleanup.orb.local`. The name is saved on first start so
-branch switches keep the same stack and data. Set `KILN_DEV_PROJECT` before
-first start to choose a different name; keep names unique across checkouts.
+`chore/repo-cleanup` becomes `kiln-repo-cleanup`. The name is saved on first
+start so branch switches keep the same stack and data. Set `KILN_DEV_PROJECT`
+before first start to choose a different name.
 
-For concurrent stacks without OrbStack, choose free host ports:
+For concurrent loopback stacks, choose free host ports:
 
 ```sh
 KILN_DEV_WEB_PORT=3001 KILN_DEV_SFTP_PORT=2023 pnpm dev:docker:up
@@ -57,7 +69,7 @@ to be unique across running stacks.
 | `pnpm dev:docker:refresh` | Restart Relay and Hearth                         |
 | `pnpm dev:docker:down`    | Stop, preserving data                            |
 | `pnpm dev:docker:destroy` | Delete a worktree's stack and everything it owns |
-| `pnpm dev:docker:test`    | Run web tests on the box's MySQL                 |
+| `pnpm dev:docker:test`    | Run Hearth's MySQL suites on the box's MySQL     |
 | `pnpm dev:docker:shared`  | Manage the box's shared MySQL and Valkey         |
 | `pnpm dev:docker:s3`      | Manage the tailnet's S3 endpoint                 |
 
@@ -205,24 +217,28 @@ silently skips database tests. Tests run as the stack's own user, in databases
 only it can reach, so stacks' runs can't touch each other's data. Two full runs
 at once can still time out on a small box, for lack of CPU.
 
-| Command              | Checks                                                |
-| -------------------- | ----------------------------------------------------- |
-| `pnpm verify static` | All package typechecks and `vp check`                 |
-| `pnpm verify tests`  | Non-Hearth package tests and repository tooling tests |
-| `pnpm verify hearth` | Hearth tests, including the real-MySQL suites         |
-| `pnpm verify build`  | All package builds and the generated route tree diff  |
+| Command              | Checks                                               |
+| -------------------- | ---------------------------------------------------- |
+| `pnpm verify static` | All package typechecks and `vp check`                |
+| `pnpm verify tests`  | Every test that needs no database, Hearth's included |
+| `pnpm verify hearth` | Hearth's real-MySQL suites                           |
+| `pnpm verify build`  | All package builds and the generated route tree diff |
 
 Use individual stages and targeted tests while iterating. For example,
 `pnpm dev:docker:test src/server/auth-coverage.test.ts` and
 `pnpm verify hearth src/server/auth-coverage.test.ts` both use the shared
-Hearth stage. Validate user-visible changes in the browser.
+Hearth stage, which runs whichever tests it is given. A Hearth test file with
+a `describeMysql` suite is one of the real-MySQL suites; any other needs no
+database. Validate user-visible changes in the browser.
 
 To use a disposable MySQL outside the dev stack, set `KILN_TEST_MYSQL=1`
 and `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USERNAME`, and `DB_PASSWORD`.
 `DB_NAME` must end in `_test`; the test runner creates per-worker databases.
-CI supplies these variables for its MySQL container, and runs the same suite
-on MariaDB, which some installations use for Hearth. Point these variables at a
-`mariadb:11.8` container to check a query there.
+CI supplies these variables for its MySQL container, and shares the suites
+between four jobs. Some installations run Hearth on MariaDB, so CI runs the
+suites there too: those under `src/effect`, Hearth's migrations and queries,
+for a pull request, and all of them once it is on `main`. Point these
+variables at a `mariadb:11.8` container to check a query there.
 
 The build stage writes to `artifacts/verify/build.log`, then prints the log
 and returns the build's exit status. This avoids Vite+ output-forwarding
@@ -237,11 +253,18 @@ and checks packages one at a time to leave resources for parallel work. Package
 tasks remain cached by Vite+; use `vp run --filter web typecheck` for Hearth-only
 work. tsrs is experimental and follows TypeScript 7; keep its exact version
 pinned and validate upgrades against the package checks. TypeScript remains
-installed for editor support and declaration builds. If tsrs cannot start (for
-example on Windows or Intel macOS), the task falls back to Vite+'s built-in
-typechecker, without formatting or linting. A type error from an available tsrs
-compiler fails the task directly; it never triggers the fallback. Ordinary
-`vp check` still runs type-aware lint rules without a second compiler check.
+installed for editor support and declaration builds. Ordinary `vp check` still
+runs type-aware lint rules without a second compiler check.
+
+The typecheck runs tsrs through `@effect/tsgo`, which adds Effect's diagnostics,
+such as an Effect that is built but never run. They are configured once, in the
+root `tsconfig.json` that every package using Effect extends; errors and
+warnings fail the task, suggestions stay out of its output. The task asks
+`@effect/tsgo` for its patched build of the installed tsrs version and fails
+when that version has none, so move tsrs only to a version `@effect/tsgo`
+supports, updating `@effect/tsgo` first when needed. The patched
+builds don't run on Linux musl. Silence a justified exception with
+`// @effect-diagnostics-next-line <rule>:off` and a comment saying why.
 
 ## Marketing site
 
@@ -281,6 +304,27 @@ secrets belong on the Umami app, not the marketing app.
 It's bundled when the site builds, so kiln.site serves the script from the
 commit it deployed. Edit it there; the Marketing image workflow already runs for
 changes under `apps/marketing`.
+
+The site counts `/install` downloads by kind of client (curl, wget, browser,
+or other, from the User-Agent, which isn't kept) as
+`marketing.install.downloads`, and takes the installer's events at
+`POST /api/telemetry/install`, validated against a fixed schema, as the
+`marketing.install.events` counter and one log per event. The copy buttons
+send a `Copy install command` event to Umami when it's loaded. The counters
+and logs are exported over OTLP like Hearth's (`packages/telemetry`),
+configured by `OTEL_*` variables on the marketing app at runtime; without
+`OTEL_EXPORTER_OTLP_ENDPOINT` nothing is exported. The served script carries
+the site's commit (`SOURCE_COMMIT` at build) as its version, and sends its
+events to the serving site's own `/api/telemetry/install`, only when
+`KILN_SITE_URL` is set to an http(s) address. Unlike canonical links, this
+doesn't fall back to `https://kiln.site`: a deployment without `KILN_SITE_URL`,
+or with one that isn't a URL, serves a script that sends nothing, so
+kiln.site's own deployment must set `KILN_SITE_URL=https://kiln.site` to get
+its installs' events. Without it, the install command the site shows uses
+the address the page was requested at, so a fork's site shows its own. The
+copy in the repository names no destination and sends nothing. To try the installer's events locally, run the script the dev site
+serves with `KILN_SITE_URL=http://localhost:3100`, or any copy with
+`KILN_TELEMETRY_URL=http://localhost:3100/api/telemetry/install`.
 
 The site serves the Terms of Use and Privacy Policy at `/terms` and `/privacy`.
 Hearth's footer links to them, and Hearth's own `/terms` and `/privacy`

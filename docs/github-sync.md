@@ -32,6 +32,15 @@ and can use every connection.
 The app asks for repository contents (read and write) and metadata (read).
 Kiln only reads.
 
+A sync, like an App's source, is saved only for a repository the
+connection's installation includes. A public repository outside it could
+be read, but its pushes would never arrive; see
+[GitHub sources](app-deployments.md#github-sources).
+
+A source's **trusted accounts** limit whose pushes deploy its apps; see
+[Trusted accounts](app-deployments.md#trusted-accounts). Syncs don't check
+them.
+
 ### Webhooks or polling
 
 GitHub only delivers webhooks to a public HTTPS address. When `KILN_URL` is
@@ -55,7 +64,7 @@ Each run:
 1. Reads the branch head and its recursive tree.
 2. For every included file, compares its blob SHA with the one Kiln last
    wrote to that path (`synced_files`), and writes only changed files through
-   the Relay's `instance.files.put` operation (`files-put-v1`). Files are
+   the Relay's `instance.files.put` operation. Files are
    written atomically and parent folders are created.
 3. Unless **Replace existing files** is on, a file is only written if it's
    absent or unchanged since Kiln wrote it. The put carries the modification

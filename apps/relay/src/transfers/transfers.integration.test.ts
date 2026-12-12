@@ -20,7 +20,7 @@ vi.mock("node:fs/promises", async (importOriginal) =>
 
 import {
   relayBrowserRequestProofTranscript,
-  type RelayBrowserCapabilityV2,
+  type RelayBrowserCapability,
 } from "@workspace/contracts"
 
 import { attachBrowserSocket } from "../browser-socket.js"
@@ -38,7 +38,7 @@ import { backupLinks } from "./backup-links.js"
 import { TransferGate } from "./gate.js"
 
 const origin = "https://hearth.test"
-const relayId = "relay-transfer-test"
+const relayId = "0123456789ab"
 const issuer = "hearth-transfer-test"
 const instanceId = "instance-1"
 const backupId = "6f1e2a4c-7b39-4d2e-9a51-3c8b0f7d2e10"
@@ -48,6 +48,11 @@ const cleanups: Array<() => Promise<void>> = []
 afterEach(async () => {
   await Promise.allSettled(cleanups.splice(0).map((cleanup) => cleanup()))
 })
+
+// Reading or writing a file directly takes a Linux Relay host, which checks
+// through /proc that what it opened is inside the root. On any other host the
+// Relay refuses, so only what is refused before the file is opened runs there.
+const itOnLinux = it.runIf(process.platform === "linux")
 
 describe("browser file transfers", () => {
   it("refuses a capability issued for a different file", async () => {
@@ -86,7 +91,7 @@ describe("browser file transfers", () => {
     expect((await send(relay.port, request)).status).toBe(401)
   })
 
-  it.runIf(process.platform === "linux")(
+  itOnLinux(
     "never lets a save that checks the file is unchanged replace an upload",
     async () => {
       const relay = await startRelay()
@@ -177,6 +182,44 @@ describe("backup download links", () => {
     expect(resumed.body).toEqual(archive.subarray(4096))
     expect(other.status).toBe(401)
   })
+
+  it("records a download as its person's, from the CLI when a CLI asked", async () => {
+    const relay = await startRelay()
+    await mkdir(join(relay.dataDirectory, "backups"), { recursive: true })
+    await writeFile(
+      join(relay.dataDirectory, "backups", `${backupId}.zip`),
+      randomBytes(1024)
+    )
+    const credentialId = randomUUID()
+
+    for (const subject of ["user-1", `cli/${credentialId}/user-1`]) {
+      const response = await send(relay.port, {
+        method: "GET",
+        path: `/v1/browser/backups/${backupId}?token=${relay.backupToken(backupId, subject)}`,
+      })
+      expect(response.status).toBe(200)
+    }
+
+    const recorded = {
+      backupId,
+      bytes: 1024,
+      outcome: "completed",
+      permission: "backup.download",
+      subject: "user-1",
+    }
+    await vi.waitFor(async () => {
+      const downloads = (await relay.audits())
+        .filter((audit) => audit.event === "browser.backup.download")
+        .map((audit) => audit.details)
+      expect(downloads).toHaveLength(2)
+      expect(downloads).toEqual(
+        expect.arrayContaining([
+          recorded,
+          { ...recorded, cliCredentialId: credentialId, source: "cli" },
+        ])
+      )
+    })
+  })
 })
 
 interface SignedRequest {
@@ -185,7 +228,97 @@ interface SignedRequest {
   readonly path: string
 }
 
-async function startRelay(options: { instanceExists?: boolean } = {}) {
+describe("file preview links", () => {
+  const previewPath = (token: string, path = "clips/intro.mp4") =>
+    `/v1/browser/previews/${instanceId}?path=${encodeURIComponent(path)}&token=${encodeURIComponent(token)}`
+
+  async function relayWithClip() {
+    const relay = await startRelay()
+    await mkdir(join(relay.instanceRoot, "clips"), { recursive: true })
+    const clip = randomBytes(4096)
+    await writeFile(join(relay.instanceRoot, "clips/intro.mp4"), clip)
+    await writeFile(join(relay.instanceRoot, "clips/page.html"), "<script>")
+    return { clip, relay }
+  }
+
+  it("refuses a link for a different file", async () => {
+    const { relay } = await relayWithClip()
+
+    const response = await send(relay.port, {
+      method: "GET",
+      path: previewPath(
+        relay.previewToken({ path: "clips/other.mp4" }),
+        "clips/intro.mp4"
+      ),
+    })
+
+    expect(response.status).toBe(401)
+  })
+
+  it("refuses a file transfer capability, which needs a proof", async () => {
+    const { relay } = await relayWithClip()
+
+    const response = await send(relay.port, {
+      method: "GET",
+      path: previewPath(relay.previewToken({ operation: "file" })),
+    })
+
+    expect(response.status).toBe(401)
+  })
+
+  it("refuses to change a file through a link", async () => {
+    const { relay } = await relayWithClip()
+
+    const response = await send(relay.port, {
+      body: "replaced",
+      method: "PUT",
+      path: previewPath(relay.previewToken()),
+    })
+
+    expect(response.status).toBe(405)
+    expect(
+      await readFile(join(relay.instanceRoot, "clips/intro.mp4"))
+    ).toHaveLength(4096)
+  })
+
+  it("never serves a page or script inline", async () => {
+    const { relay } = await relayWithClip()
+
+    const response = await send(relay.port, {
+      method: "GET",
+      path: previewPath(
+        relay.previewToken({ path: "clips/page.html" }),
+        "clips/page.html"
+      ),
+    })
+
+    expect(response.status).toBe(415)
+    expect(response.body.toString()).not.toContain("<script>")
+  })
+
+  itOnLinux("stops working once the person's access changes", async () => {
+    const { relay } = await relayWithClip()
+    const token = relay.previewToken()
+    expect(
+      (await send(relay.port, { method: "HEAD", path: previewPath(token) }))
+        .status
+    ).toBe(200)
+
+    await relay.reviseAccess()
+
+    expect(
+      (await send(relay.port, { method: "GET", path: previewPath(token) }))
+        .status
+    ).toBe(401)
+  })
+})
+
+async function startRelay(
+  options: {
+    instanceExists?: boolean
+    pendingFileAuthentications?: number
+  } = {}
+) {
   const dataDirectory = await mkdtemp(join(tmpdir(), "kiln-transfers-"))
   const instanceRoot = join(dataDirectory, "instances", instanceId)
   await mkdir(instanceRoot, { recursive: true })
@@ -225,7 +358,7 @@ async function startRelay(options: { instanceExists?: boolean } = {}) {
     })
   )
   const config = testRelayConfig(dataDirectory)
-  const identity = { fingerprint: relayId } as RelayIdentity
+  const identity = { id: relayId } as RelayIdentity
   const gate = new TransferGate()
   const backups = backupLinks({ config, gate, identity, state })
   const filesystem = new FilesystemDriver(config)
@@ -243,7 +376,7 @@ async function startRelay(options: { instanceExists?: boolean } = {}) {
       browserLimits: {
         ...config.browserLimits,
         fileReplayEntries: 100,
-        pendingFileAuthentications: 16,
+        pendingFileAuthentications: options.pendingFileAuthentications ?? 16,
       },
       proxyMode: "none",
     },
@@ -296,7 +429,53 @@ async function startRelay(options: { instanceExists?: boolean } = {}) {
     instanceRoot,
     lanes,
     port: address.port,
-    backupToken: (backupId: string) =>
+    // A preview link's capability, as Hearth signs it for a media player.
+    previewToken: (
+      input: {
+        action?: string
+        expiresInMs?: number
+        operation?: "file" | "preview"
+        path?: string
+      } = {}
+    ) => {
+      const issuedAt = Date.now()
+      return signToken(issuerKeys.privateKey, {
+        actions: [input.action ?? "instance.files.download"],
+        audience: relayId,
+        authorizationRevision: authority.minimumRevision,
+        capabilityId: `preview-${randomBytes(6).toString("hex")}`,
+        expiresAt: issuedAt + (input.expiresInMs ?? 10 * 60_000),
+        instanceId,
+        issuedAt,
+        issuer,
+        issuerGeneration: authority.issuerGeneration,
+        keyThumbprint: "unused",
+        loginSessionId: "login-1",
+        operation: input.operation ?? "preview",
+        origin,
+        path: input.path ?? "clips/intro.mp4",
+        subject: "user-1",
+        version: 2,
+      } satisfies RelayBrowserCapability)
+    },
+    // Hearth raises the person's floor, as when their access is taken away.
+    reviseAccess: () =>
+      runtime.runPromise(
+        state.reviseBrowserAuthorization(
+          issuer,
+          [
+            {
+              minimumRevision: authority.minimumRevision + 1,
+              scope: { kind: "login_session", loginSessionId: "login-1" },
+              subject: "user-1",
+            },
+          ],
+          undefined,
+          Date.now()
+        )
+      ),
+    audits: () => runtime.runPromise(state.listAudits({ limit: 100 })),
+    backupToken: (backupId: string, subject = "user-1") =>
       signToken(issuerKeys.privateKey, {
         action: "backup.download",
         audience: relayId,
@@ -306,13 +485,14 @@ async function startRelay(options: { instanceExists?: boolean } = {}) {
         filename: "backup.zip",
         issuedAt: Date.now(),
         issuer,
-        subject: "user-1",
+        subject,
         version: 1,
       }),
     signedRequest: async (input: {
       action?: string
       capabilityPath?: string
       method: "GET" | "HEAD" | "PUT"
+      operation?: "file" | "preview"
       path: string
     }): Promise<SignedRequest> => {
       const browserKeys = generateKeyPairSync("ec", { namedCurve: "P-256" })
@@ -324,7 +504,7 @@ async function startRelay(options: { instanceExists?: boolean } = {}) {
         y: String(jwk.y),
       }
       const issuedAt = Date.now()
-      const capability: RelayBrowserCapabilityV2 = {
+      const capability: RelayBrowserCapability = {
         actions: [
           input.action ??
             (input.method === "PUT"
@@ -343,7 +523,7 @@ async function startRelay(options: { instanceExists?: boolean } = {}) {
           .update(JSON.stringify(publicKeyJwk))
           .digest("base64url"),
         loginSessionId: "login-1",
-        operation: "file",
+        operation: input.operation ?? "file",
         origin,
         path: input.capabilityPath ?? input.path,
         subject: "user-1",
@@ -400,7 +580,11 @@ function send(
         method: string
         path: string
       }
-): Promise<{ body: Buffer; status: number }> {
+): Promise<{
+  body: Buffer
+  headers: IncomingMessage["headers"]
+  status: number
+}> {
   return new Promise((resolve, reject) => {
     const request = httpRequest(
       {
@@ -416,6 +600,7 @@ function send(
         response.once("end", () =>
           resolve({
             body: Buffer.concat(chunks),
+            headers: response.headers,
             status: response.statusCode ?? 0,
           })
         )

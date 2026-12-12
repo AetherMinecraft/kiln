@@ -154,14 +154,40 @@ published to npm.
 ```sh
 kiln login
 kiln login https://hearth.example.com --name workstation --no-open
+kiln login --email me@example.com
 ```
 
-Login honors `KILN_URL` and the selected saved profile before the build's default URL. Official builds default to `https://kiln.site`; fork builds can set their own default. In a terminal the command opens a
+Login honors `KILN_URL`, the selected saved profile and, for a new profile, the
+active profile's URL before the build's default URL. Official builds default to `https://kiln.site`; fork builds can set their own default. In a terminal the command opens a
 browser (unless `--no-open`) and waits while you approve the sign-in. Self-hosted Hearth installations are
-selected with the positional URL or `--url`. Named profiles are available
-through `--profile`.
+selected with the positional URL or `--url`. The browser page shows every
+account signed in on that browser, links the CLI as the one you choose there
+(without switching the browser's own account), and can sign in another.
+`--email` names the account the page chooses first; it is only a hint, and
+the CLI says which account it signed in as.
+
+### Profiles
+
+Each profile is one signed-in account. `--profile <name>` picks one for a
+single command; `kiln profile` manages them:
+
+```sh
+kiln profile list                          # * marks the active profile
+kiln profile use work                      # use it for every command
+kiln profile add work --email me@work.com  # sign in to another account
+kiln profile remove work                   # sign out and forget it
+```
+
+`kiln profile add` signs in the same way as `kiln login --profile <name>`,
+on the active profile's Hearth unless given a URL, and refuses a name that
+is already saved. `kiln profile remove` signs out the same way as
+`kiln logout`, but always revokes the profile's own saved credential, never
+one from `KILN_TOKEN`.
 
 `KILN_URL` and `KILN_TOKEN` can bypass the saved profile in CI or scripts.
+A saved credential is sent only to the Hearth it was saved for: a `--url` or
+`KILN_URL` with another scheme, host or port needs `--token` or `KILN_TOKEN`
+too, and the CLI never follows a redirect from Hearth.
 Interactive logins store credentials in macOS Keychain or Windows Credential
 Manager. The profile URL and credential reference remain in the owner-only Kiln
 config file. Existing plaintext profiles migrate automatically the next time the
@@ -176,7 +202,9 @@ owner-only config file and prints a warning during login. If a manager exists
 but cannot store the credential, the warning identifies that failure instead.
 `kiln logout` tries to revoke the active credential, then removes its profile
 and deletes its system credential, even if Hearth couldn't be reached to
-revoke it.
+revoke it. No other profile becomes active: later commands say the profile
+isn't saved and list the saved ones until you choose one with
+`kiln profile use` or run `kiln login`.
 
 For non-interactive automation, set both variables without creating a local
 profile:
@@ -184,7 +212,7 @@ profile:
 ```sh
 export KILN_URL=https://hearth.example.com
 export KILN_TOKEN="$DEPLOY_KILN_TOKEN"
-kiln server info <relay-id>:<instance-id>
+kiln server info <server-id>
 ```
 
 Hearth still applies the credential mode and the account's Relay/server access
@@ -196,52 +224,232 @@ grants. Supplying a token does not grant administrative access.
 kiln relays list
 kiln relay info <relay-id>
 kiln activity list --limit 200
+kiln list
+kiln list --kind app
+kiln info <id>
+kiln logs <id> --follow
+kiln power <id> restart
+kiln deploy <id> --no-cache
+kiln rename <id> "New name"
+kiln limits <id> --memory 6GiB --cpu 2
+kiln limits <app-id> --service web --memory 1GiB
+kiln delete <id> --confirm "<name>" --storage local
+kiln delete <id> --confirm "<name>" --no-backup
 kiln servers list
 kiln servers create <relay-id> paper --name survival --memory 4GiB --disk 25GiB
-kiln server info <relay-id>:<instance-id>
-kiln server startup <relay-id>:<instance-id> --memory 6GiB --java-version 25
-kiln server brick <relay-id>:<instance-id> fabric --game-version 1.21.11
-kiln server power <relay-id>:<instance-id> restart
-kiln server logs <relay-id>:<instance-id> --follow
-kiln server console <relay-id>:<instance-id> "say deploy complete"
-kiln files list <relay-id>:<instance-id> .
-kiln files read <relay-id>:<instance-id> server.properties
-kiln files write <relay-id>:<instance-id> server.properties ./server.properties
-kiln files download <relay-id>:<instance-id> logs/latest.log ./latest.log
-kiln files upload <relay-id>:<instance-id> ./plugins/example.jar plugins/example.jar
-kiln files upload <relay-id>:<instance-id> https://example.com/example.jar plugins/example.jar
-kiln files sync <relay-id>:<instance-id> ./server --plan --json
-kiln files sync <relay-id>:<instance-id> ./server --exclude 'logs/**' --exclude '*.tmp'
-kiln files sync <relay-id>:<instance-id> ./server --atomic --json
-kiln files sync <relay-id>:<instance-id> ./server --atomic --delete-managed --manifest ./managed.json --max-delete 5
+kiln server info <server-id>
+kiln server startup <server-id> --memory 6GiB --java-version 25
+kiln server brick <server-id> fabric --game-version 1.21.11
+kiln server console <server-id> "say deploy complete"
+kiln bricks list --kind app
+kiln sources list
+kiln sources repos [<source-id>]
+kiln apps create <relay-id> docker-image --name web --variable image=nginx:alpine --variable port=80
+kiln apps create <relay-id> compose --name stack --file ./compose.yml
+kiln apps create <relay-id> dockerfile --name api --repo owner/api --new-database postgres
+kiln apps create <relay-id> --name site --repo owner/site --kiln-file follow
+kiln app auto-deploy <app-id> off
+kiln app env list <app-id>
+kiln app env set <app-id> --file - < secrets.env
+kiln app env unset <app-id> OLD_FLAG
+kiln app config <app-id> --image nginx:1.27-alpine
+kiln app source <app-id> --repo owner/site --branch main --deploy
+kiln app kiln-file follow <app-id>
+kiln databases create <relay-id> postgres --name app-db --variable version=16
+kiln database connections <database-id>
+kiln database connect <database-id> <app-id>
+kiln database disconnect <database-id> <server-id>
+kiln database import <database-id> dump.sql
+kiln groups list
+kiln group info <group-id>
+kiln group create "Survival" <server-id> <database-id>
+kiln group add <group-id> <app-id>
+kiln group remove <group-id> <app-id>
+kiln group split <group-id> <app-id> --name "Staging"
+kiln group rename <group-id> "New name"
+kiln group delete <group-id> --confirm "<group name>" --delete <app-id>
+kiln domains list <id>
+kiln domains add <server-id> play.example.com
+kiln domains add <app-id> shop.example.com --port 3000 --primary
+kiln domains add <database-id> --port 5432
+kiln domains update <app-id> shop.example.com --www redirect --proxy
+kiln domains remove <id> <hostname>
+kiln domains primary <id> <hostname>
+kiln ports list <id>
+kiln ports add <server-id> --name "Voice chat" --internal 24454 --protocol udp
+kiln ports update <server-id> primary --public 25566
+kiln ports remove <server-id> "Voice chat"
+kiln ports add <app-id> --internal 80 --public 8080
+kiln volumes list <relay-id>
+kiln volumes info <relay-id> uploads
+kiln volumes create <relay-id> uploads
+kiln mounts list <app-id>
+kiln mounts add <app-id> /data --volume uploads
+kiln mounts update <app-id> /data --read-only
+kiln files list <id> .
+kiln files read <id> server.properties
+kiln files write <id> server.properties ./server.properties
+kiln files download <server-id> logs/latest.log ./latest.log
+kiln files upload <server-id> ./plugins/example.jar plugins/example.jar
+kiln files upload <id> https://example.com/example.jar plugins/example.jar
+kiln files sync <server-id> ./server --plan --json
+kiln files sync <server-id> ./server --exclude 'logs/**' --exclude '*.tmp'
+kiln files sync <server-id> ./server --atomic --json
+kiln files sync <server-id> ./server --atomic --delete-managed --manifest ./managed.json --max-delete 5
 kiln backups list --limit 200
-kiln backups create server <relay-id>:<instance-id> --storage local --name "Before update"
-kiln backups create server <relay-id>:<instance-id> --storage <destination-uuid>
-kiln backups create server <relay-id>:<instance-id> --storage local --mode full
+kiln backups list <server-id> --status available
+kiln backups list <relay-id> --volume uploads
+kiln backups create server <server-id> --storage local --name "Before update"
+kiln backups create database <database-id> --storage <destination-id>
+kiln backups create server <server-id> --storage local --mode full
+kiln backups create volume <relay-id> uploads --storage local
+kiln backups create app <app-id> --storage local --stopped
+kiln backups sync
+kiln backup restore <backup-id>
 kiln backup download <backup-id>
-kiln server delete <relay-id>:<instance-id> --confirm "<server name>" --storage local
+kiln backup download <backup-id> ./backup.zip --force
+kiln backup delete <backup-id> --confirm <backup-id>
 ```
 
-Deleting a server asks for its exact name with `--confirm` and your account
-password, prompted for in a terminal or piped with `--password-stdin`, and
-`--storage` for where its final backup goes.
+Every instance is addressed by its 12-character ID alone. The generic verbs
+(`list`, `info`, `power`, `deploy`, `rename`, `limits`, `delete`, `logs`,
+`console`, `files`, `ports`) take any kind; the kind nouns (`kiln servers list`,
+`kiln app deploy <id>`, `kiln database limits <id>`) are the same with the
+kind checked. A kind without a verb, such as a tunnel's limits, is refused by
+Hearth with its reason. Files are a game server's and an App's; a database
+has none to browse. Ports are a game server's and an App's. A game server's
+Brick and startup and its console are a game server's alone.
 
-Disk quotas must be at least `0.1GiB`, matching the Relay allocation minimum.
-Server backups default to incremental restic snapshots and accept exactly one
-Relay-local or S3-compatible destination. Full archives can use multiple
-destinations.
+`kiln servers create`, `kiln apps create` and `kiln databases create` make
+an instance on a Relay from a Brick; `kiln bricks list` shows the Bricks you
+can create from and the variables each takes, which `--variable` sets. An
+App whose Brick builds a file takes it from a GitHub repository with
+`--repo` (one a source of yours includes, `kiln sources repos`) or from a
+local file with `--file` (`-` for standard input), not both. `--new-database
+<brick>` makes a database for it, and `--database <id>` connects one. A
+repository with a [Kiln file](../../docs/kiln-file.md) takes no Brick:
+`--repo` with `--kiln-file follow` or `--kiln-file init` makes the App the
+file describes, with the databases it names: `--kiln-database
+key=<database-id>` uses one already on the Relay for one of them, and
+`--no-group` keeps the App and those made with it out of a group. An App
+whose source couldn't be saved, whose first deployment couldn't be asked
+for, whose Kiln file's routes couldn't be saved, or that couldn't be put in
+a group is still made: the command exits 0 and warns on stderr, and
+`--json` answers `sourceError`, `deployError`, `routeError` and
+`groupError`.
 
-Uploads and downloads use the Relay SFTP endpoint and verify its advertised
-SSH host-key fingerprint. HTTPS upload sources are downloaded directly by the
-Relay through the authenticated control channel and reject private or reserved
-network destinations. Other file operations use the versioned CLI API.
-Read-only credentials can discover authorized resources, follow logs, and read
-files, but cannot create or delete servers, change startup settings, power
-servers, send console commands, modify files, or upload.
+A variable's value is written as it is, `port=80` or `debug=true`: Hearth
+reads it as the Brick's input holds it. `kiln app auto-deploy <id> on|off`
+turns deploying each push to an App's branch on or off, and `kiln app info`
+shows which it is. `kiln app env list|set|unset` changes an App's
+environment one variable at a time and lists the names, never a value; a
+value given on the command line lands in shell history, so `--file -`
+reads `KEY=VALUE` lines from standard input. Each says which names it set,
+removed, found already that value or not set, and a change that changes
+nothing saves nothing. `kiln app config` shows what an App runs, its start
+command, health check and published ports, and changes what it runs
+(`--image`, `--compose`, `--dockerfile`), its start command and health check,
+saying when an App that runs a Compose file doesn't use its start command,
+health check and ports; its ports change with `kiln ports`. `kiln app source` makes a GitHub repository its
+source, and `kiln app kiln-file follow|unfollow` has it follow the Kiln
+file there or stop. Each waits for the App's next deployment (`kiln deploy
+<id>`), except following a Kiln file, which deploys.
+
+`kiln database connections <id>` lists the game servers, Apps and other
+databases a database is connected to, among those you may see, and whether
+each has joined its network; it takes the database's network permission.
+`kiln database connect <id> <instance-id>` and `disconnect` change one, on
+the same Relay, as the database's Network page does: its containers join at
+once, and one without them yet joins when it next deploys or starts, as the
+command says.
+
+`kiln database import <id> <dump>` runs a SQL dump into a database as its
+Settings page does, from a file or from standard input with `-`: a text
+dump from mysqldump, mariadb-dump or pg_dump, or a PostgreSQL custom-format
+dump (`pg_dump -Fc`). It streams the dump through Hearth to the database's
+Relay and waits for the import to finish; it takes the database's import
+permission.
+
+`kiln groups list` and `kiln group info <group-id>` show groups of game
+servers, Apps and databases, with the members you may see. `kiln group
+create`, `add`, `remove`, `split` and `rename` change them as a group's
+page does, naming members by their instance IDs; an instance is in one
+group at most, and a group ends when its last member leaves. `kiln group
+delete` asks the group's name and your password, and deletes the members
+named with `--delete` along with it; the rest stay, in no group.
+
+`kiln domains` lists, adds, changes, removes and stars a game server's, an
+App's or a database's domains: a game server's join addresses (with
+`--port` or `--redirect-to`, web routes), an App's web routes, a database's
+public names. A join address or a database's name is generated when the
+hostname is left out. `list` shows whether each name goes through
+Cloudflare's proxy and a web route's options that differ from a new
+route's. `add` and `update` set a web route's label, `www`, HTTPS redirect,
+path stripping and redirect, and Cloudflare's proxy where Kiln keeps the
+name's DNS record; `update` also moves a web route's port or service, or a
+database's public port. Removing asks nothing; a database's last public
+name closes it to the internet. Where several web routes share a hostname,
+`--path` names one (`none` for the route with no path).
+
+`kiln ports` lists, adds, changes and removes a game server's or an App's
+ports, one at a time (`kiln server ports` and `kiln app ports` with the kind
+checked); Hearth decides what each kind's port takes and refuses the rest.
+A game server's port is named by its ID or, where only one has it, its
+name, and needs `--name` when added; it gets the public port `--public`
+asks for, or one the Relay picks. Only the game port's public port moves;
+only a port added to the server is removed. A running game server restarts
+to apply a change, which the command says (`restarting` in `--json`),
+except a game port given to a running server that has none, which opens
+when it next restarts (`restartRequired`). An App's port has no name: it is
+named by its public port and protocol (`8080-tcp`) or its public port
+alone, is TCP or UDP, and is published on `--public` or its internal port.
+An App's change takes effect when it next deploys (`deployRequired`), which
+the command says with what to run. An update that leaves the port as it is
+saves nothing.
+
+Deleting asks for the instance's exact name with `--confirm` and your account
+password, prompted for in a terminal or piped with `--password-stdin` (which
+`--json` requires), and
+either `--storage` for where its final backup goes or `--no-backup` to
+delete it without one. A final backup Hearth can't take, such as an App's,
+is refused rather than skipped. A deletion that outlasts Hearth's wait goes
+on in the background; the CLI says so and succeeds.
+
+Limits take `none` for no limit; memory is at least `64MiB`, CPU at least
+`0.1` cores and disk at least `0.1GiB`, matching the Relay's allocation
+minimum. An App's are one service's, named with `--service` when it has
+several. `--limit` takes logs 1–5000, activity 1–2000, backups 1–1000. Server backups default to incremental restic snapshots and go to
+the Relay or one S3-compatible destination. `files write` writes a text
+file of at most 2 MiB, creating it in a folder that exists; larger files go
+through `files upload`. `files read` prints a file of at most 2 MiB; a game
+server's larger file comes with `files download`. `files list` shows folders
+first, then files, each by name; `--json` keeps Hearth's order.
+
+Local uploads and downloads use the Relay SFTP endpoint, which serves game
+servers' files, and verify its advertised SSH host-key fingerprint. HTTPS
+upload sources are downloaded directly by the Relay through the
+authenticated control channel and reject private or reserved network
+destinations. Everything else uses the CLI API. A backup download's signed
+link is never printed. Both downloads save into an owner-only temporary file
+that takes the destination's name once it is whole, and replace an existing
+file only with `--force` (which a filesystem without hard links needs for
+any download). Read-only credentials can discover authorized
+resources, follow logs, read files and download backups, but cannot change
+anything.
+
+Add `--json` to any command for one JSON document on stdout, with errors as
+one JSON object on stderr (help and `--version` print text). A command
+prints no progress then, except `login`, whose sign-in URL and code are one
+JSON line on stderr. The exit code is 0 on success, 1 when Hearth refuses
+(or a tunnel's change failed on a gateway), 2 for a usage error, 3 when not
+signed in, 4 when forbidden, 5 when Hearth can't be reached or doesn't
+answer in time, and 130 when interrupted. `relays list` shows no count of
+game servers (`kiln list --relay <id>` does), and `activity list` names the
+`TARGET` of any kind.
 
 ## Recursive file sync
 
-`kiln files sync <server> <local-directory>` recursively inventories the local
+`kiln files sync <server-id> <local-directory>` recursively inventories the local
 directory and the authorized server root through one host-key-pinned SFTP
 session. It creates missing remote directories, compares file sizes and
 SHA-256 hashes, uploads only changed files, and reads uploaded files back to

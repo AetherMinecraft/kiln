@@ -7,12 +7,12 @@ import { Cause, Effect, Exit, Result, Semaphore } from "effect"
 import type { FileEntryWithStats, SFTPWrapper, Stats } from "ssh2"
 
 import { CliCommandError, commandError } from "./errors.js"
-import { formatBytes, writeLine, writeTable } from "./output.js"
+import { formatBytes, line, table } from "./output.js"
 import { resolveRemotePath } from "./sftp.js"
 import {
   fileSyncManifestSchema,
   type RelayFileSyncActivate,
-  type RelayFileSyncActivationResult,
+  type CliSyncActivated,
   type RelayFileSyncCleanup,
   type RelayFileSyncPrepare,
 } from "@workspace/contracts"
@@ -58,7 +58,7 @@ export interface RemoteSyncEntry {
 export interface FileSyncController {
   activate(
     input: RelayFileSyncActivate
-  ): Effect.Effect<RelayFileSyncActivationResult, CliCommandError>
+  ): Effect.Effect<typeof CliSyncActivated.Type, CliCommandError>
   cleanup(input: RelayFileSyncCleanup): Effect.Effect<unknown, CliCommandError>
   prepare(input: RelayFileSyncPrepare): Effect.Effect<unknown, CliCommandError>
 }
@@ -514,13 +514,13 @@ export const applyAtomicFileSyncPlanEffect = Effect.fn("cli.files.sync.atomic")(
         "Relay could not activate the staged deployment."
       )
       return {
-        activated: activated.activated,
+        activated: [...activated.activated],
         bytesTransferred: uploaded.reduce(
           (total, file) => total + file.size,
           0
         ),
         createdDirectories: [...plan.createDirectories],
-        deleted: activated.deleted,
+        deleted: [...activated.deleted],
         stagingPath: plan.stagingPath,
         uploaded,
         verifiedFiles: uploaded.length,
@@ -567,50 +567,54 @@ export function createSftpFileSyncTransport(
   }
 }
 
-export function renderFileSyncHuman(output: FileSyncOutput): void {
+export function renderFileSyncHuman(output: FileSyncOutput): string {
+  let text = ""
   const { plan } = output
-  writeLine(
+  text += line(
     `File sync ${output.mode === "plan" ? "plan" : "result"} for ${output.server}`
   )
-  writeLine(`Local directory: ${plan.localDirectory}`)
-  writeLine(
+  text += line(`Local directory: ${plan.localDirectory}`)
+  text += line(
     `Upload: ${plan.summary.uploadFiles} files (${formatBytes(plan.summary.uploadBytes)}); unchanged: ${plan.summary.unchangedFiles}; create directories: ${plan.summary.createDirectories}.`
   )
   if (plan.atomic) {
-    writeLine(`Atomic staging: ${plan.stagingPath ?? "unavailable"}.`)
+    text += line(`Atomic staging: ${plan.stagingPath ?? "unavailable"}.`)
   }
   if (plan.upload.length > 0) {
     const visible = plan.upload.slice(0, 200)
-    writeTable(
+    text += table(
       ["PATH", "SIZE", "REASON"],
       visible.map((file) => [file.path, formatBytes(file.size), file.reason])
     )
     if (visible.length < plan.upload.length) {
-      writeLine(`Showing ${visible.length} of ${plan.upload.length} uploads.`)
+      text += line(
+        `Showing ${visible.length} of ${plan.upload.length} uploads.`
+      )
     }
   }
   if (plan.deletions.length > 0) {
     const visible = plan.deletions.slice(0, 200)
-    writeTable(
+    text += table(
       ["DELETE MANAGED PATH", "SIZE"],
       visible.map((file) => [file.path, formatBytes(file.size)])
     )
     if (visible.length < plan.deletions.length) {
-      writeLine(
+      text += line(
         `Showing ${visible.length} of ${plan.deletions.length} managed deletions.`
       )
     }
   }
   if (output.result.status === "planned") {
-    writeLine("Plan only; no remote files changed.")
+    text += line("Plan only; no remote files changed.")
   } else {
-    writeLine(
+    text += line(
       `Uploaded and verified ${output.result.verifiedFiles} files (${formatBytes(output.result.bytesTransferred)}).`
     )
     if (output.result.deleted.length > 0) {
-      writeLine(`Deleted ${output.result.deleted.length} managed files.`)
+      text += line(`Deleted ${output.result.deleted.length} managed files.`)
     }
   }
+  return text
 }
 
 async function readLocalInventory(

@@ -32,7 +32,7 @@ const allowFileAccess = async () => [
 describeLinux("Relay SFTP server", () => {
   it("stops writing through a handle opened before the server was replaced", async () => {
     const dataDirectory = await temporaryDirectory()
-    const instanceId = "c".repeat(40)
+    const instanceId = "c".repeat(12)
     const instanceDirectory = resolve(dataDirectory, "instances", instanceId)
     await mkdir(instanceDirectory, { recursive: true })
     const instance = testInstance({ id: instanceId })
@@ -105,7 +105,7 @@ describeLinux("Relay SFTP server", () => {
 
   it("never lets a save that checks the file is unchanged replace an SFTP write", async () => {
     const dataDirectory = await temporaryDirectory()
-    const instanceId = "d".repeat(40)
+    const instanceId = "d".repeat(12)
     const instanceDirectory = resolve(dataDirectory, "instances", instanceId)
     const path = resolve(instanceDirectory, "server.properties")
     await mkdir(instanceDirectory, { recursive: true })
@@ -197,7 +197,7 @@ describeLinux("Relay SFTP server", () => {
 
   it("intersects file operations with the paired Hearth grant", async () => {
     const dataDirectory = await temporaryDirectory()
-    const instanceId = "b".repeat(40)
+    const instanceId = "b".repeat(12)
     const instanceDirectory = resolve(dataDirectory, "instances", instanceId)
     await mkdir(instanceDirectory, { recursive: true })
     await writeFile(resolve(instanceDirectory, "readable.txt"), "read only")
@@ -259,6 +259,51 @@ describeLinux("Relay SFTP server", () => {
     }
   })
 
+  it("sends Hearth a CLI token, and never a guessed password", async () => {
+    const dataDirectory = await temporaryDirectory()
+    const token = `kiln_cli_${"a".repeat(43)}`
+    const asked: Array<unknown> = []
+    const server = await attachSftpServer({
+      lanes: new OperationLanes(),
+      clientActions: allowFileAccess,
+      // As in production, where nothing else lets anyone in.
+      config: { ...testConfig(dataDirectory), sftpDevAuthentication: false },
+      control: {
+        requestClients: async (_operation, payload) => {
+          asked.push(payload)
+          return [
+            {
+              clientId: "hearth-test",
+              payload: {
+                instances: [
+                  { actions: ["instance.files.list"], id: "e".repeat(12) },
+                ],
+                userId: "user-test",
+                username: "user@example.test",
+              },
+            },
+          ]
+        },
+      },
+      docker: { findInstance: async () => null },
+    })
+    try {
+      for (const guess of ["", "dev123", "hunter2", `x${token}`]) {
+        await expect(connect(server.port, guess)).rejects.toThrow(
+          "All configured authentication methods failed"
+        )
+      }
+      expect(asked).toEqual([])
+      const client = await connect(server.port, token)
+      client.end()
+      expect(asked).toEqual([
+        { credential: token, username: "user@example.test" },
+      ])
+    } finally {
+      await server.close()
+    }
+  })
+
   it("rejects an email claimed by more than one connected Hearth", async () => {
     const dataDirectory = await temporaryDirectory()
     await mkdir(resolve(dataDirectory, "instances"), { recursive: true })
@@ -266,7 +311,7 @@ describeLinux("Relay SFTP server", () => {
       instances: [
         {
           actions: ["instance.files.list", "instance.files.read"],
-          id: "a".repeat(40),
+          id: "a".repeat(12),
         },
       ],
       userId: "user-test",

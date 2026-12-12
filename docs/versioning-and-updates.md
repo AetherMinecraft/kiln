@@ -56,6 +56,20 @@ release.
 administrators. The Game servers page is at `/infra/servers`; `/servers`
 redirects there.
 
+The dialog opens with what Hearth already knows: each target's version,
+whether Hearth reaches it, and the releases it already has. Whether each
+target can be updated fills in as its Relay answers, so a slow Relay holds
+back only its own row's action; a Relay Hearth knows is away shows as offline
+without being asked, and the dialog reads it again when it comes back.
+Meanwhile Hearth checks for newer releases, asking GitHub at most every five
+minutes however many people open it, and the dialog shows "Checking for
+updates…" until that answers, or that the check failed. The check button asks
+GitHub now, then reads everything the dialog shows again. The changelog reads
+Hearth's copy too, and reloads when the check finds a newer release. Hearth
+also checks by itself every 15 minutes, so the sidebar's update button shows a
+new release without anyone opening the dialog. Hearth refuses to start an update when its latest
+release is no longer the one the person confirmed.
+
 One-click updates are enabled only when all of these are true:
 
 1. The target is a Hearth or Relay image from the configured distribution.
@@ -72,7 +86,9 @@ volume, and one with another keeps it unless someone pairing it chooses to
 replace it (see [Installation IDs](self-hosting.md#installation-ids)).
 Containers created before installation IDs existed have no label and stay
 updatable; their replacement gets the label. With `KILN_INSTALLATION_ID` set,
-the label must match exactly.
+or Kiln installed on the Relay, the label must match exactly, except that
+the Relay's own container may have none: the installer starts it without
+one.
 
 Exact version tags, digest pins, locally built images, and unsupported registries
 remain externally managed. Kiln explains why their update button is disabled.
@@ -82,6 +98,26 @@ external deployment.
 
 Hearth itself does not receive the Docker socket. A co-located Relay performs
 its update. Relay updates use the Relay's own socket.
+
+## Hearth first
+
+A Relay updates to the release Hearth runs, never past it. Hearth supports
+Relays one release behind it, for as long as it takes to update them, but a
+Relay ahead of Hearth may not connect to it. While Hearth runs an older
+release than the latest, Relays show "Updates after the Panel" and Hearth
+refuses to start their updates.
+
+- **Update all** starts with Hearth, together with the co-located Relay that
+  performs Hearth's update. That Relay's updater replaces Hearth first, and
+  if Hearth's update fails, it keeps its own version too.
+- The page reloads as soon as the new Hearth is ready, without waiting for
+  other updates. The reloaded updater then starts the Relays Update all held
+  back, from the same browser tab.
+- Every other open page reloads too, after a five-second countdown, once its
+  realtime stream reconnects to the new Hearth: the stream names Hearth's
+  build first, and a page built for another one is running code, and asking
+  for chunks, that the new Hearth no longer has.
+- If Hearth's update fails, the other Relays aren't updated.
 
 ## Container replacement
 
@@ -112,13 +148,42 @@ answered, learns how each update went from the Relays. Each update carries the
 ID of the browser request that started it, so the Updates dialog finds its own
 updates in the Relays' reports when that request's reply was lost. A Relay finishes an update it
 accepted even if Hearth disconnects. A Relay that goes away mid-update is
-shown updating for up to 15 minutes. Hearth's existing Relay connection state
+shown updating for up to 15 minutes.
+
+The Relay also counts each update it ran in `relay.update.finished`, by
+`kiln.update.component`, `kiln.update.outcome` (`succeeded`, `rolled_back`
+when the helper put the target back as it was, or `failed`), and
+`kiln.update.to_version`. The first Relay process to find an update finished
+counts it and leaves a marker beside its record, so it's counted once: for a
+Relay's own update, by its replacement, or by the Relay put back, however
+long the Relay was down after it finished. Updates recorded before the count
+existed are never counted. Hearth's existing Relay connection state
 continues to mark instances offline while Hearth is unavailable.
 
 A Relay in platform mode updates the Hearth it installed the same way. Its
 passes over Kiln's services leave Hearth alone while the updater holds it, and
 recreate Hearth only from the image the updater left, so an update is never
 undone. See [Self-hosting](self-hosting.md).
+
+## Database snapshot
+
+Hearth runs its migrations at startup, before it serves anything. Before
+running new ones, it copies each of its tables, and its definition, into the
+same database. If a migration fails, Hearth restores the copies, so the
+database is as it was before the update, and exits. The updater then sees
+the failed health check and starts the rollback copy, which runs on the
+restored database.
+
+- A start that stops partway, while migrating or restoring, leaves its
+  snapshot. The next Hearth to start, of either release, restores it before
+  anything else.
+- A new database, with no migrations applied yet, takes no snapshot.
+- Taking the snapshot and restoring it count toward the updater's wait for
+  Hearth's health check. Both copy the whole database, which takes seconds
+  for a typical one.
+- A Hearth redeployed outside Kiln, such as from Coolify, restores its
+  database the same way, but nothing brings back the previous container:
+  redeploy the previous image.
 
 Coolify remains free to manage the same containers. Kiln does not call the
 Coolify API and does not modify its project configuration. A later Coolify
@@ -156,7 +221,7 @@ records the next line, that metadata takes precedence over the bootstrap setting
 See [forking and publishing](forking.md) for repository settings, package identity,
 GHCR visibility and npm trust.
 
-When a release changes the Relay control protocol, update Hearth first. The
-transitional Hearth release must continue speaking the previous Relay protocol
-long enough to update the fleet; Relay updates remain blocked until the running
-Hearth recognizes the manifest protocol.
+Hearth also refuses Relay updates whose manifest names a Relay protocol it
+doesn't speak. Updating Hearth first makes that rare: a release that changes
+the protocol only needs its Hearth to keep speaking the previous one long
+enough to update the fleet (see [Hearth first](#hearth-first)).

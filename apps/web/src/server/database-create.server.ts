@@ -5,26 +5,35 @@ import {
   databaseNameIssue,
   databaseUsernameIssue,
   relayManagedDatabaseSchema,
+  relaySubject,
 } from "@workspace/contracts"
-import type { DatabaseEngine } from "@workspace/contracts"
+import type { BrickVariableValue } from "@workspace/contracts"
 import { Effect } from "effect"
 import { z } from "zod"
 
+import { InvalidRequestError, StateConflictError } from "@/effect/errors"
 import {
   createManagedDatabaseRecordEffect,
   deleteManagedDatabaseRecordEffect,
   managedDatabaseNameExistsEffect,
+  setManagedDatabaseImageEffect,
 } from "@/effect/managed-databases"
 import { promiseEffect } from "@/effect/promise"
 import { runAppEffect } from "@/effect/runtime"
 import { requireRelayPermission } from "@/lib/access-control"
-import type { AuthenticatedUser } from "@/lib/auth-session"
+import { reserveInstanceId } from "@/lib/instance-ids.server"
 import {
   abandonPreparedProvisioning,
   claimPreparedProvisioning,
 } from "@/lib/provisioning.server"
 import { exclusive, relayKey, resourceKey, shared } from "@/operations/lanes"
-import { operation, signedIn } from "@/operations/operation"
+import { requiredDatabaseBrick } from "@/server/database-bricks.server"
+import {
+  asking,
+  operation,
+  runOperationPromise,
+  type PersonCaller,
+} from "@/operations/operation"
 import {
   databaseRpc,
   publishDatabaseChange,
@@ -32,78 +41,119 @@ import {
 } from "@/server/managed-database-access"
 
 export interface CreateDatabaseInput {
+  /** The Brick it runs, of Kiln's own catalog, by its source or its ID. */
+  brick: string
   /** Generated when left out. Ignored by an engine with no named databases. */
   databaseName?: string
-  engine: DatabaseEngine
-  /** Settled by the operation creating it with something else. */
-  id?: string
+  /**
+   * Reserved before the operation runs (`reserveInstanceId`), so a retry and
+   * every turn the operation takes name the same database.
+   */
+  id: string
   name: string
   relayId: string
   /** Generated when left out. */
   username?: string
+  /** Its Brick's answers, such as its version. */
+  variables?: Readonly<Record<string, BrickVariableValue>>
 }
 
 const cancelledSchema = z.object({ cancelled: z.boolean() })
 
-// Holds the database it creates, by the ID it settles first, and its Relay
+// Holds the database it creates, by its reserved ID, and its Relay
 // shared, so the Relay isn't removed meanwhile. The Relay is read once
 // admitted, so one removed since can't gain the database.
 export const createDatabase = operation<CreateDatabaseInput>()({
   name: "database.create",
   doing: "Creating this database",
-  authorize: ({ input, user }) =>
-    signedIn(user).pipe(
-      Effect.tap((person) =>
+  authorize: (args) =>
+    asking(args).pipe(
+      Effect.tap(({ person }) =>
         promiseEffect(() =>
           requireRelayPermission({
             permission: "database.create",
-            relayId: input.relayId,
+            relayId: args.input.relayId,
             user: person,
           })
         )
-      ),
-      Effect.map((person) => ({
-        id: input.id ?? randomBytes(20).toString("hex"),
-        user: person,
-      }))
+      )
     ),
-  locks: ({ context, input }) => [
-    exclusive(resourceKey("database", input.relayId, context.id)),
+  locks: ({ input }) => [
+    exclusive(resourceKey("database", input.relayId, input.id)),
     shared(relayKey(input.relayId)),
   ],
-  run: ({ context, input }) =>
-    promiseEffect(() => createDatabaseHandler(context.user, input, context.id)),
-  audit: ({ context, input }) => ({
-    id: context.id,
+  run: ({ actor, context: { person }, input }) =>
+    promiseEffect(() =>
+      createDatabaseHandler(
+        { credentialId: actor.credentialId, user: person },
+        input,
+        input.id
+      )
+    ),
+  audit: ({ input }) => ({
+    id: input.id,
     kind: "database",
     relayId: input.relayId,
   }),
 })
 
-async function createDatabaseHandler(
-  user: AuthenticatedUser,
+/**
+ * Creates a database for whoever asked, from a page or the CLI. Its ID is
+ * reserved once, outside the operation, for the person's request, so the
+ * same request sent again names the same database, which then exists.
+ */
+export async function createDatabaseFor(
+  caller: PersonCaller,
+  {
+    idempotencyKey,
+    ...data
+  }: Omit<CreateDatabaseInput, "id"> & {
+    idempotencyKey: string
+  }
+) {
+  const id = await reserveInstanceId(
+    "database",
+    `database.create:${caller.user.id}:${idempotencyKey}`
+  )
+  return runOperationPromise(createDatabase, { ...data, id }, caller)
+}
+
+/**
+ * Creates a database under an ID reserved for it, for whoever already holds
+ * it and its Relay: the operation above, or a copy being made of another.
+ */
+export async function createDatabaseHandler(
+  caller: PersonCaller,
   data: CreateDatabaseInput,
   id: string
 ) {
+  const subject = relaySubject(caller)
   const relay = await requiredRelay(data.relayId)
+  // Its engine is its Brick's type.
+  const { definition, engine, source } = await requiredDatabaseBrick(data.brick)
+  // A database listens on its Brick's first port.
+  const internalPort = definition.deploy?.ports?.[0]?.port
+  if (typeof internalPort !== "number") {
+    throw new Error("This database Brick doesn't say which port it listens on")
+  }
   const nameExists = await runAppEffect(
     "managedDatabases.name.preflight",
     managedDatabaseNameExistsEffect(relay.id, data.name)
   )
   if (nameExists) {
-    throw new Error(
-      `A database named "${data.name}" already exists on ${relay.name}`
-    )
+    throw new StateConflictError({
+      message: `A database named "${data.name}" already exists on ${relay.name}`,
+    })
   }
   const username = data.username ?? `kiln_${randomBytes(6).toString("hex")}`
   const password = randomBytes(36).toString("base64url")
   const databaseName =
-    (databaseEngineHasNamedDatabase(data.engine) ? data.databaseName : null) ??
-    `kiln_${id.slice(0, 12)}`
+    (databaseEngineHasNamedDatabase(engine) ? data.databaseName : null) ??
+    `kiln_${id}`
   const issue =
-    databaseNameIssue(data.engine, databaseName) ??
-    databaseUsernameIssue(data.engine, username)
-  if (issue) throw new Error(issue)
+    databaseNameIssue(engine, databaseName) ??
+    databaseUsernameIssue(engine, username)
+  if (issue) throw new InvalidRequestError({ message: issue })
   // The Relay creates it in the background; it opens on its provisioning
   // page at once.
   const cancel = () =>
@@ -112,7 +162,7 @@ async function createDatabaseHandler(
       "database.provision.cancel",
       { databaseId: id },
       30_000,
-      user.id
+      subject
     ).then((result) => cancelledSchema.parse(result).cancelled)
   const unregister = () =>
     runAppEffect(
@@ -124,10 +174,13 @@ async function createDatabaseHandler(
   await runAppEffect(
     "managedDatabases.record.create",
     createManagedDatabaseRecordEffect({
-      createdBy: user.id,
+      brickId: definition.metadata.id,
+      brickSource: source,
+      createdBy: caller.user.id,
       databaseId: id,
       databaseName,
-      engine: data.engine,
+      engine,
+      internalPort,
       name: data.name,
       password,
       relayId: relay.id,
@@ -141,18 +194,31 @@ async function createDatabaseHandler(
         "database.provision.prepare",
         {
           databaseName,
-          engine: data.engine,
           id,
           idempotencyKey: randomUUID(),
           name: data.name,
           password,
+          recipe: source,
+          recipeDefinition: definition,
           username,
+          variables: data.variables ?? {},
         },
         30_000,
-        user.id
+        subject
       )
     ).pipe(
       Effect.map((value) => relayManagedDatabaseSchema.parse(value)),
+      // The image its Brick resolved to with its answers, which its Relay
+      // worked out. Part of preparing it: a job left unclaimed because
+      // this failed would hold its name with nothing to finish it.
+      Effect.tap((prepared) =>
+        promiseEffect(() =>
+          runAppEffect(
+            "managedDatabases.record.image",
+            setManagedDatabaseImageEffect(relay.id, id, prepared.image)
+          )
+        )
+      ),
       Effect.tapError(() => abandonPreparedProvisioning(cancel, unregister))
     )
   )
@@ -164,7 +230,7 @@ async function createDatabaseHandler(
         "database.provision.claim",
         { databaseId: id },
         30_000,
-        user.id
+        subject
       ),
     unconfirmed: "If it stays waiting, delete it and create it again.",
     unregister,

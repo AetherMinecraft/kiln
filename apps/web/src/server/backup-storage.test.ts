@@ -2,6 +2,7 @@ import { assert, describe, it } from "@effect/vitest"
 
 import type { BackupStorageRecord } from "@/backups/destinations/s3"
 
+import { ownsBackupPassword } from "@/lib/destination-access"
 import { visibleBackupStorage } from "./backup-storage"
 
 const storage = [
@@ -17,6 +18,18 @@ describe("backup storage visibility", () => {
       ["platform", "own"]
     )
   })
+
+  it("shows a destination's backup password to its owner alone", () => {
+    const shown = (userId: string, canManagePlatformStorage: boolean) =>
+      storage
+        .filter((each) =>
+          ownsBackupPassword(each, userId, canManagePlatformStorage)
+        )
+        .map(({ id }) => id)
+    assert.deepEqual(shown("user-a", false), ["own"])
+    assert.deepEqual(shown("admin", true), ["platform"])
+    assert.deepEqual(shown("user-a", true), ["platform", "own"])
+  })
 })
 
 function backupStorage(
@@ -31,6 +44,7 @@ function backupStorage(
     endpoint: "https://s3.example.com",
     forcePathStyle: false,
     id: overrides.id,
+    kind: "s3",
     lastError: null,
     lastVerifiedAt: null,
     name: overrides.id,

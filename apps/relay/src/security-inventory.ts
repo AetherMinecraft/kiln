@@ -13,7 +13,7 @@ import {
   writeFile,
 } from "node:fs/promises"
 import { availableParallelism, hostname, loadavg } from "node:os"
-import { dirname, extname, join, relative } from "node:path"
+import { join, relative } from "node:path"
 import { promisify } from "node:util"
 import {
   relaySecurityInventoryChunkBytes,
@@ -31,6 +31,7 @@ import type { RelayConfig } from "./config.js"
 import { DockerEngine, type DockerContainerInspect } from "./docker-engine.js"
 import { promiseEffect, recoverPromise } from "./effect/promise.js"
 import { kilnContainerOwner } from "./kiln-containers.js"
+import { relayRoleCommand } from "./relay-executable.js"
 import { relayOwnerLabels, relayOwnsLabels } from "./relay-resources.js"
 
 // Inventories the software on the Relay's host and in the images its
@@ -111,6 +112,9 @@ export class SecurityInventory {
   // One inventory at a time; requests for others wait their turn.
   readonly #permit = Semaphore.makeUnsafe(1)
   #scanner: Promise<string | null> | null = null
+  // Counts cancellations: an inventory asked for before the latest one
+  // doesn't start, or stops where it is.
+  #generation = 0
 
   constructor(config: SecurityInventoryConfig) {
     this.#config = config
@@ -159,6 +163,8 @@ export class SecurityInventory {
   async inventory(
     input: RelaySecurityInventoryRequest
   ): Promise<RelaySecurityInventoryResponse> {
+    // Before anything is awaited, so a cancel during the reads below counts.
+    const generation = this.#generation
     const paths = this.#paths(input.target)
     let meta = await this.#meta(paths.meta)
     const stale =
@@ -170,15 +176,18 @@ export class SecurityInventory {
       const collected = await recoverPromise(
         () =>
           this.#enqueue(() =>
-            this.#collect(input.target, paths, input.collectedAfter)
+            this.#collect(input.target, paths, input.collectedAfter, generation)
           ),
-        (cause) => ({
-          error: (cause instanceof Error ? cause.message : String(cause)).slice(
-            0,
-            1_000
-          ),
-          status: "failed" as const,
-        })
+        (cause) =>
+          generation !== this.#generation
+            ? cancelledInventory
+            : {
+                error: (cause instanceof Error
+                  ? cause.message
+                  : String(cause)
+                ).slice(0, 1_000),
+                status: "failed" as const,
+              }
       )
       if (collected.status !== "ready") return collected
       meta = collected.meta
@@ -259,14 +268,43 @@ export class SecurityInventory {
     return this.#scanner
   }
 
+  /**
+   * Stops the inventory running now, removing its helper, and those waiting
+   * their turn. Hearth asks when someone pauses scans.
+   */
+  async cancel(): Promise<{ readonly cancelled: number }> {
+    this.#generation += 1
+    const helpers = await Effect.runPromise(
+      this.#engine.listContainers({
+        all: true,
+        filters: { label: [`${HELPER_LABEL}=true`] },
+      })
+    )
+    let cancelled = 0
+    for (const helper of helpers) {
+      if (!relayOwnsLabels(this.#config, helper.Labels)) continue
+      const removed = await Effect.runPromise(
+        this.#engine.removeContainer(helper.Id, { force: true }).pipe(
+          Effect.as(true),
+          Effect.catch(() => Effect.succeed(false))
+        )
+      )
+      if (removed) cancelled += 1
+    }
+    return { cancelled }
+  }
+
   async #collect(
     target: RelaySecurityTarget,
     paths: InventoryPaths,
-    collectedAfter: number | null
+    collectedAfter: number | null,
+    generation: number
   ): Promise<
     | { readonly meta: InventoryMeta; readonly status: "ready" }
     | Exclude<RelaySecurityInventoryResponse, { status: "ready" }>
   > {
+    const cancelled = () => generation !== this.#generation
+    if (cancelled()) return cancelledInventory
     // A request that waited its turn may find another collected it.
     const existing = await this.#meta(paths.meta)
     if (
@@ -321,28 +359,26 @@ export class SecurityInventory {
           )
         )
       )
-    // Beside the Relay's own entry, which is TypeScript in development.
-    const main = process.argv[1] ?? ""
-    const development = extname(main) === ".ts"
-    const entry = join(
-      dirname(main),
-      `security-inventory-helper${extname(main)}`
-    )
+    // Node's heap stays within the helper's memory. This replaces the
+    // Relay's own options, so they come along.
+    const helperNodeOptions = [
+      process.env.NODE_OPTIONS,
+      `--max-old-space-size=${HELPER_HEAP_MEGABYTES}`,
+    ]
+      .filter(Boolean)
+      .join(" ")
     const scan = async (): Promise<
       | { readonly meta: InventoryMeta; readonly status: "ready" }
       | Exclude<RelaySecurityInventoryResponse, { status: "ready" }>
     > => {
+      if (cancelled()) return cancelledInventory
       const create = (ioWeight: { readonly BlkioWeight?: number }) =>
         Effect.runPromise(
           this.#engine.createContainer(helperName, {
             Image: relay.Image,
-            // Node from the Relay's own image runs Syft, then slims its
-            // output, both within the helper's caps.
-            Entrypoint: [process.execPath],
-            Cmd: [
-              ...(development ? ["--import", "tsx"] : []),
-              `--max-old-space-size=${HELPER_HEAP_MEGABYTES}`,
-              entry,
+            // The Relay's own image runs Syft, then slims its output, both
+            // within the helper's caps.
+            ...relayRoleCommand("security-inventory-helper", [
               "scan",
               target.kind === "host"
                 ? `dir:${HOST_ROOT}`
@@ -354,9 +390,10 @@ export class SecurityInventory {
               target.kind === "host"
                 ? this.#config.nodeName || "host"
                 : target.image || target.imageId,
-            ],
+            ]),
             WorkingDir: process.cwd(),
             Env: [
+              `NODE_OPTIONS=${helperNodeOptions}`,
               "SYFT_CHECK_FOR_APP_UPDATE=false",
               // Packages, not every file's digest.
               "SYFT_FILE_METADATA_SELECTION=none",
@@ -394,6 +431,9 @@ export class SecurityInventory {
           })
         )
       const helper = await this.#startHelper(helperName, create)
+      // A cancel while Docker created the helper found none to remove; the
+      // cleanup below removes it.
+      if (cancelled()) return cancelledInventory
       const exitCode = await Effect.runPromise(
         this.#engine.waitContainer(helper.Id, "not-running").pipe(
           Effect.timeoutOrElse({
@@ -402,6 +442,7 @@ export class SecurityInventory {
           })
         )
       )
+      if (cancelled()) return cancelledInventory
       if (exitCode !== 0) {
         return {
           error: await this.#failure(helper.Id, exitCode),
@@ -582,6 +623,11 @@ export class SecurityInventory {
     )
   }
 }
+
+const cancelledInventory = {
+  error: "The inventory was cancelled",
+  status: "failed",
+} as const
 
 // As provisioning judges it: a load average of one per core or more.
 function busy(): boolean {

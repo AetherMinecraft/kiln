@@ -2,6 +2,7 @@
  * Hearth's operation lanes (docs/hearth-operations.md): the same in-memory
  * kernel each Relay runs, one per process, since Hearth runs as one.
  */
+import type { PermissionScopeType, ResourceType } from "@workspace/contracts"
 import { createHash } from "node:crypto"
 
 import {
@@ -13,24 +14,17 @@ import {
 } from "@workspace/operations"
 import { Deferred, Effect, Exit } from "effect"
 
-import { publishOperationsChange } from "./realtime"
-
 export { exclusive, shared, type LaneLock }
 
-/** What a run in the lanes is, for refusals and the operator. */
+/** What a run in the lanes is, for refusals and slow-wait logs. */
 export interface LaneOccupant {
   readonly id: string
   readonly name: string
   readonly doing: string
-  readonly durable: boolean
-  readonly initiator: Initiator
-  readonly actorId: string | null
-  readonly admittedAt: number
   startedAt: number | null
 }
 
 export type { Initiator } from "./current"
-import type { Initiator } from "./current"
 
 // A development reload loads this module again in the same process, whose
 // operations still hold their locks; the process keeps one set of lanes.
@@ -63,17 +57,15 @@ export const hearthLanes = state.lanes
 /** Everything in the lanes, by its kernel label. */
 export const laneOccupants: ReadonlyMap<string, LaneOccupant> = state.occupants
 
-// The operator's view of the lanes follows them, coalesced. Noted as the
-// operation is admitted, in the same step, so nothing comes between.
+// Noted as the operation is admitted, in the same step, so nothing comes
+// between.
 export const occupy = (label: string, occupant: LaneOccupant): void => {
   state.occupants.set(label, occupant)
-  publishOperationsChange()
 }
 
 export const vacate = (label: string) =>
   Effect.sync(() => {
     state.occupants.delete(label)
-    publishOperationsChange()
   })
 
 /**
@@ -96,7 +88,7 @@ export const lanesOpen = Effect.suspend(() => Deferred.await(state.ready))
  * whole resource, such as deleting it, takes it exclusively.
  */
 export const resourceKey = (
-  kind: "app" | "database" | "instance" | "volume",
+  kind: ResourceType | "volume",
   relayId: string,
   id: string
 ) => `${kind}:${relayId}/${id}`
@@ -107,6 +99,12 @@ export const resourceKey = (
  */
 export const relayKey = (id: string) => `relay:${id}`
 
+/**
+ * A group of instances: who is in it and what it is called. Its members
+ * have keys of their own.
+ */
+export const instanceGroupKey = (id: string) => `instance-group:${id}`
+
 /** Hearth itself: updating it replaces its container. */
 export const hearthKey = "hearth"
 
@@ -115,7 +113,7 @@ export const hearthKey = "hearth"
  * invitations and owner.
  */
 export const accessKey = (
-  kind: "app" | "database" | "instance" | "relay",
+  kind: PermissionScopeType,
   relayId: string,
   id: string
 ) =>
@@ -127,12 +125,21 @@ export const accessKey = (
 /** A person's account and what they may do. */
 export const userKey = (id: string) => `user:${id}`
 
+// A value people choose, as a lane key may carry it.
+const hashed = (value: string) =>
+  createHash("sha256").update(value).digest("hex").slice(0, 32)
+
 /**
  * An address someone is invited at, before or without an account. Hashed:
- * lane keys reach spans, logs and the Operations page, an address mustn't.
+ * lane keys reach spans and logs, an address mustn't.
  */
-export const emailKey = (email: string) =>
-  `email:${createHash("sha256").update(email).digest("hex").slice(0, 32)}`
+export const emailKey = (email: string) => `email:${hashed(email)}`
+
+/**
+ * A domain managed outside Kiln, by its normalized name. Hashed, as an
+ * address is: lane keys reach spans and logs, a domain mustn't.
+ */
+export const domainKey = (domain: string) => `domain:${hashed(domain)}`
 
 /**
  * A part of something with a key of its own, such as a game server's DNS
@@ -140,6 +147,12 @@ export const emailKey = (email: string) =>
  * so taking the whole exclusively waits for, or turns away, every part.
  */
 export const partKey = (whole: string, part: string) => `${whole}#${part}`
+
+/**
+ * Kiln's settings, held by everything that saves one or sends them to a
+ * Relay, so a Relay that joins during a save is sent what the save left.
+ */
+export const settingsKey = partKey(hearthKey, "settings")
 
 /**
  * How a change holds what it changes (docs/hearth-operations.md):

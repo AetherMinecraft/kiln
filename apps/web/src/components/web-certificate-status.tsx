@@ -1,15 +1,13 @@
 import * as React from "react"
-import { useMutation, useQuery } from "@tanstack/react-query"
+import { useMutation } from "@tanstack/react-query"
 
 import { showToast } from "@workspace/ui/components/sonner"
 
 import type { IdentityStatusPresentation } from "@/components/identity-name"
 import { StatusIndicator } from "@/components/status-indicator"
 import type { WebHostnameResourceRef } from "@/components/web-hostname-dns"
-import { resourceWebHostnamesQueryOptions } from "@/lib/query-options"
 import {
   checkWebCertificate,
-  type ResourceWebHostnames,
   type WebHostnameCertificate,
 } from "@/server/domains"
 
@@ -39,26 +37,29 @@ export function certificatePresentation(
   }
 }
 
-/** Has the hostname's Relay check it again now, saying what it found. */
-export function useCheckWebCertificate(
-  resource: WebHostnameResourceRef,
-  hostname: string
-) {
+/**
+ * Has a hostname's Relay check it again now, saying what it found. Each
+ * kind of instance is asked about as what it is.
+ */
+export function useCheckWebCertificate(resource: WebHostnameResourceRef) {
+  const { relayId, resourceId, resourceType } = resource
   const { isPending, mutate } = useMutation({
-    mutationFn: () =>
+    mutationFn: (hostname: string) =>
       checkWebCertificate({
         data:
-          resource.resourceType === "app"
-            ? { ...resource, hostname, resourceType: "app" }
-            : { ...resource, hostname, resourceType: "instance" },
+          resourceType === "app"
+            ? { hostname, relayId, resourceId, resourceType }
+            : resourceType === "database"
+              ? { hostname, relayId, resourceId, resourceType }
+              : { hostname, relayId, resourceId, resourceType },
       }),
-    onError: (cause) =>
+    onError: (cause, hostname) =>
       showToast({
         description: cause instanceof Error ? cause.message : String(cause),
         message: `Couldn't check ${hostname}`,
         type: "error",
       }),
-    onSuccess: ({ asked, certificate }) =>
+    onSuccess: ({ asked, certificate }, hostname) =>
       showToast(
         certificate === null
           ? { message: `${hostname} has its certificate`, type: "success" }
@@ -77,49 +78,8 @@ export function useCheckWebCertificate(
                 }
       ),
   })
-  return {
-    check: React.useCallback(() => mutate(), [mutate]),
-    checking: isPending,
-  }
+  return { check: mutate, checking: isPending }
 }
-
-/** A web route's certificate, while one of its names still waits on one. */
-export const WebCertificateStatus = React.memo(function WebCertificateStatus({
-  hostnames,
-  resource,
-}: {
-  hostnames: ReadonlyArray<string>
-  resource: WebHostnameResourceRef
-}) {
-  const key = hostnames.join(" ")
-  const select = React.useCallback(
-    ({ canChange, certificates }: ResourceWebHostnames) => {
-      const names = key.split(" ")
-      // The name furthest from a certificate.
-      const waiting = certificates
-        .filter((pending) => names.includes(pending.hostname))
-        .sort((left, right) => severity(right) - severity(left))[0]
-      return waiting ? { ...waiting, canChange } : null
-    },
-    [key]
-  )
-  const { data: waiting } = useQuery({
-    ...resourceWebHostnamesQueryOptions(
-      resource.relayId,
-      resource.resourceType,
-      resource.resourceId
-    ),
-    select,
-  })
-  return waiting ? (
-    <CertificateStatus
-      canChange={waiting.canChange}
-      certificate={waiting}
-      hostname={waiting.hostname}
-      resource={resource}
-    />
-  ) : null
-})
 
 /** The status of one hostname's certificate, which checks again when clicked. */
 export const CertificateStatus = React.memo(function CertificateStatus({
@@ -133,16 +93,12 @@ export const CertificateStatus = React.memo(function CertificateStatus({
   hostname: string
   resource: WebHostnameResourceRef
 }) {
-  const { check, checking } = useCheckWebCertificate(resource, hostname)
+  const { check, checking } = useCheckWebCertificate(resource)
   return (
     <StatusIndicator
       busy={checking}
       status={certificatePresentation(certificate, canChange)}
-      onActivate={canChange ? check : undefined}
+      onActivate={canChange ? () => check(hostname) : undefined}
     />
   )
 })
-
-function severity({ failed, waitingFor }: WebHostnameCertificate): number {
-  return (waitingFor === "certificate" ? 1 : 0) + (failed ? 2 : 0)
-}

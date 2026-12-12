@@ -1,26 +1,29 @@
 import { randomUUID } from "node:crypto"
 
 import {
-  builtinTailscaleBrickId,
   relayProxyConfigurationSchema,
-  relayProxyConfigurationV1Feature,
   relaySnapshotSchema,
+  webRouteHostnames,
+  type ResourceType,
 } from "@workspace/contracts"
+import type { WebHostnameResource } from "@/effect/addresses"
 import { Effect } from "effect"
+import { z } from "zod"
 
 import { listCloudflareZonesEffect } from "@/effect/cloudflare-api"
 import {
+  addManualDomainEffect,
   deleteDomainConnectionEffect,
   listDomainConnectionsEffect,
+  listManualDomainsEffect,
   listUsableVanityDomainsEffect,
   loadDomainConnectionCredentialEffect,
   loadDomainConnectionEffect,
-  loadInstanceDomainAssignmentsEffect,
+  removeManualDomainEffect,
   requireConnectionUnusedEffect,
   saveDomainConnectionEffect,
   type DomainConnection,
   type ManagedDomain,
-  retryInstanceDomainsNowEffect,
 } from "@/effect/domains"
 import { wakePollingWorker } from "@/lib/polling-worker"
 import { listAppRecordsEffect } from "@/effect/managed-apps"
@@ -28,8 +31,11 @@ import { recoverPromise } from "@/effect/promise"
 import { runAppEffect } from "@/effect/runtime"
 import {
   listWebHostnamesEffect,
+  listGameAddressesEffect,
+  vanityLabelOf,
+  retryAddressesNowEffect,
   webHostnameProxied,
-} from "@/effect/web-hostnames"
+} from "@/effect/addresses"
 import { isPlatformAdmin } from "@/lib/access-control"
 import type { AuthenticatedUser } from "@/lib/auth-session"
 import { promiseEffect } from "@/effect/promise"
@@ -37,19 +43,26 @@ import {
   domainHasActiveSrvRecord,
   managedDomainConnectAddress,
 } from "@/lib/domain-address"
+import { domainCatalogKey } from "@/lib/dns-operations"
 import { publishDomainChange } from "@/lib/domain-realtime.server"
-import { domainInZone, validateBlacklistPatterns } from "@/lib/domain-schemas"
+import {
+  domainInZone,
+  domainNameSchema,
+  validateBlacklistPatterns,
+} from "@/lib/domain-schemas"
 import { kilnRootDomain } from "@/lib/environment"
 import { listInstanceDirectoryEffect } from "@/lib/instance-directory"
-import { relayInstanceRouteId } from "@/lib/relay-fleet"
-import { relayConnectionFeatures, relayRpc } from "@/lib/relay-connection"
-import { activeRelay, listPersistedRelays } from "@/lib/relay-registry"
+import { relayConnected, relayRpc } from "@/lib/relay-connection"
+import {
+  activeRelay,
+  listPersistedRelays,
+  type PersistedRelay,
+} from "@/lib/relay-registry"
 import { relayJsonEffect } from "@/lib/relay-client"
-import { shortIdRouteIdentifier } from "@/lib/short-id-route"
 import { requireEligibleResourceUser } from "@/server/auth"
 import { resourceAccess } from "@/server/domain-resource-access.server"
 import { outsideOperation } from "@/operations/current"
-import { exclusive, partKey } from "@/operations/lanes"
+import { domainKey, exclusive, partKey } from "@/operations/lanes"
 import {
   operation,
   runOperationPromise,
@@ -57,15 +70,17 @@ import {
 } from "@/operations/operation"
 import { requireFastReservedPatterns } from "@/server/reserved-names"
 import {
+  attachManualHostnamesEffect,
   invalidateManagedDomainAddressesEffect,
-  provisionInstanceDomainEffect,
-} from "@/server/domains.server"
+  resyncAddressesEffect,
+  type RoutedHostname,
+} from "@/server/addresses.server"
 import { pendingWebCertificate } from "@/server/web-certificates.server"
-import { resyncWebHostnamesEffect } from "@/server/web-hostnames.server"
 import type {
   DeleteDomainConnectionInput,
   DiscoverDomainsInput,
   ManagedDomainOverview,
+  ManualDomainOverview,
   SaveDomainConnectionInput,
   WebHostnameOverview,
 } from "@/server/domains"
@@ -107,10 +122,7 @@ export async function getDomainSettingsHandler() {
       "domains.domains.usable",
       listUsableVanityDomainsEffect(user.id)
     ),
-    runAppEffect(
-      "domains.assignments.all",
-      loadInstanceDomainAssignmentsEffect()
-    ),
+    runAppEffect("domains.assignments.all", listGameAddressesEffect()),
     runAppEffect("webHostnames.list", listWebHostnamesEffect()),
     listPersistedRelays(),
     runAppEffect("instances.directory.list", listInstanceDirectoryEffect()),
@@ -128,30 +140,30 @@ export async function getDomainSettingsHandler() {
     }
   }
   const visibleAssignments = assignments.filter((assignment) =>
-    access.instance(assignment.relayId, assignment.instanceId, false)
+    access.instance(assignment.relayId, assignment.resourceId, false)
   )
   const domainCounts = new Map<string, number>()
   for (const assignment of visibleAssignments) {
-    const key = serverKey(assignment.relayId, assignment.instanceId)
+    const key = serverKey(assignment.relayId, assignment.resourceId)
     domainCounts.set(key, (domainCounts.get(key) ?? 0) + 1)
   }
   const managedDomains = visibleAssignments.map(
     (assignment): ManagedDomainOverview => {
-      const key = serverKey(assignment.relayId, assignment.instanceId)
-      const server = resources.server(assignment.relayId, assignment.instanceId)
+      const key = serverKey(assignment.relayId, assignment.resourceId)
+      const server = resources.server(assignment.relayId, assignment.resourceId)
       return {
         address: managedDomainConnectAddress(assignment),
         canManage: access.instance(
           assignment.relayId,
-          assignment.instanceId,
+          assignment.resourceId,
           true
         ),
-        domain: assignment.domain,
+        domain: assignment.vanityDomain ?? "",
         domainCount: domainCounts.get(key) ?? 1,
         id: assignment.id,
-        instanceId: assignment.instanceId,
+        instanceId: assignment.resourceId,
         lastError: assignment.lastError,
-        port: assignment.publicPort,
+        port: assignment.publicPort ?? 0,
         primary: assignment.primary,
         relayId: assignment.relayId,
         relayName: resources.relayName(assignment.relayId),
@@ -159,48 +171,45 @@ export async function getDomainSettingsHandler() {
           brickId: server?.brickId,
           game: server?.game,
           implementation: server?.implementation,
-          name: server?.name ?? assignment.instanceId.slice(0, 8),
-          routeId: resources.serverRoute(
-            assignment.relayId,
-            assignment.instanceId
-          ),
+          name: server?.name ?? assignment.resourceId,
         },
         srvActive: domainHasActiveSrvRecord(assignment),
-        status: assignment.status,
+        status: assignment.status === "external" ? "error" : assignment.status,
         supportsSrv: assignment.supportsSrv,
-        vanityLabel: assignment.vanityLabel,
-        zoneName: zoneNames.get(assignment.domain) ?? null,
+        vanityLabel: vanityLabelOf(
+          assignment.hostname,
+          assignment.vanityDomain
+        ),
+        zoneName: zoneNames.get(assignment.vanityDomain ?? "") ?? null,
       }
     }
   )
 
   const webHostnames = hostnames.flatMap((row): Array<WebHostnameOverview> => {
-    const isApp = row.resourceType === "app"
-    const readable = isApp
-      ? access.app(row.relayId, row.resourceId, false)
-      : access.instance(row.relayId, row.resourceId, false)
-    if (!readable) return []
-    const canManage = isApp
-      ? access.app(row.relayId, row.resourceId, true)
-      : access.instance(row.relayId, row.resourceId, true)
+    if (!access.hostname(row, false)) return []
+    const canManage = access.hostname(row, true)
     return [
       {
         // The listed connections are the person's to manage.
         canAdopt:
           canManage &&
+          row.connectionId !== null &&
           row.status === "external" &&
           row.existingRecord !== null &&
           connectionNames.has(row.connectionId),
         canManage,
         certificate: pendingWebCertificate(row, row.hostname),
-        connectionName: connectionNames.get(row.connectionId) ?? null,
-        existingRecord:
-          row.status === "external" ? row.existingRecord : null,
+        connectionName:
+          row.connectionId === null
+            ? null
+            : (connectionNames.get(row.connectionId) ?? null),
+        existingRecord: row.status === "external" ? row.existingRecord : null,
         generated: row.generated,
         hostname: row.hostname,
         id: row.id,
         lastError: row.lastError,
-        proxied: webHostnameProxied(row),
+        // A name managed elsewhere has no record of Kiln's to proxy.
+        proxied: row.connectionId === null ? null : webHostnameProxied(row),
         relayId: row.relayId,
         routed: row.routed,
         relayName: resources.relayName(row.relayId),
@@ -209,12 +218,20 @@ export async function getDomainSettingsHandler() {
           row.relayId,
           row.resourceId
         ),
-        status: row.status,
+        // Under a domain managed elsewhere: held by Kiln, pointed by hand.
+        status:
+          row.connectionId === null && row.status !== "removing"
+            ? "manual"
+            : row.status,
         target: row.target,
-        vanity: row.vanityDomain !== null,
+        vanity: row.vanityDomain !== null && row.connectionId !== null,
         zoneName:
-          zoneNameFor(row.hostname, connections, row.connectionId) ??
-          (row.vanityDomain ? (zoneNames.get(row.vanityDomain) ?? null) : null),
+          row.connectionId === null
+            ? null
+            : (zoneNameFor(row.hostname, connections, row.connectionId) ??
+              (row.vanityDomain
+                ? (zoneNames.get(row.vanityDomain) ?? null)
+                : null)),
       },
     ]
   })
@@ -223,11 +240,33 @@ export async function getDomainSettingsHandler() {
     .filter((domain) => domain.ownerId === null && domain.enabled)
     .map((domain) => ({ domain: domain.domain, isDefault: domain.isDefault }))
 
+  // Domains managed elsewhere: the person's, and Kiln's for administrators.
+  const manualNames = new Map<string, number>()
+  for (const row of hostnames) {
+    if (row.connectionId === null && row.vanityDomain) {
+      manualNames.set(
+        row.vanityDomain,
+        (manualNames.get(row.vanityDomain) ?? 0) + 1
+      )
+    }
+  }
+  const manualDomains = (
+    await runAppEffect(
+      "domains.manual.list",
+      listManualDomainsEffect(admin ? [null, user.id] : [user.id])
+    )
+  ).map((domain): ManualDomainOverview => ({
+    domain: domain.domain,
+    names: manualNames.get(domain.domain) ?? 0,
+    platform: domain.ownerId === null,
+  }))
+
   return {
     canManagePlatform: admin,
     connections: connections.map(publicConnection),
     hearthDomain: kilnRootDomain(),
     managedDomains,
+    manualDomains,
     platformDomains,
     userId: user.id,
     webHostnames,
@@ -253,31 +292,9 @@ export async function getManualWebHostnamesHandler(): Promise<
   ])
   const resources = resourceDirectory(relays, directory, apps)
   const kept = new Set(hostnames.map((row) => row.hostname))
-  const perRelay = await Promise.all(
-    relays
-      .filter((relay) =>
-        relayConnectionFeatures(relay.id).has(relayProxyConfigurationV1Feature)
-      )
-      .map((relay) =>
-        recoverPromise(
-          async () => {
-            const { routes } = relayProxyConfigurationSchema.parse(
-              await relayRpc(
-                await activeRelay(relay.id),
-                "relay.proxy.config.read",
-                {},
-                5_000
-              )
-            )
-            return routes.map((route) => ({ ...route, relayId: relay.id }))
-          },
-          // An unreachable Relay's rows wait for the next refresh.
-          () => []
-        )
-      )
-  )
+  const perRelay = (await readRelayRoutes(relays)).routes
   const seen = new Set<string>()
-  return perRelay.flat().flatMap((route): Array<WebHostnameOverview> => {
+  return perRelay.flatMap((route): Array<WebHostnameOverview> => {
     const hostname = route.hostname.toLowerCase()
     const { id, kind } = route.owner
     const key = `${route.relayId}:${kind}:${id}:${hostname}`
@@ -327,6 +344,57 @@ export async function getManualWebHostnamesHandler(): Promise<
   })
 }
 
+/**
+ * The web routes each Relay's proxy serves, every path of every name. An
+ * unreachable Relay's are left out, to wait for the next read.
+ */
+async function readRelayRoutes(relays: ReadonlyArray<PersistedRelay>): Promise<{
+  routes: Array<{
+    hostname: string
+    owner: { id: string; kind: "app" | "server" }
+    relayId: string
+  }>
+  /** The Relays whose routes couldn't be read, by name. */
+  unread: Array<string>
+}> {
+  const perRelay = await Promise.all(
+    relays
+      .filter((relay) => relayConnected(relay.id))
+      .map((relay) =>
+        recoverPromise(
+          async () => {
+            const { routes } = relayProxyConfigurationSchema.parse(
+              await relayRpc(
+                await activeRelay(relay.id),
+                "relay.proxy.config.read",
+                {},
+                5_000
+              )
+            )
+            return {
+              routes: routes.map((route) => ({ ...route, relayId: relay.id })),
+              unread: null,
+            }
+          },
+          () => ({ routes: [], unread: relay.name })
+        )
+      )
+  )
+  const read = new Set(
+    relays.filter((relay) => relayConnected(relay.id)).map((relay) => relay.id)
+  )
+  return {
+    routes: perRelay.flatMap(({ routes }) => routes),
+    unread: [
+      ...perRelay.flatMap(({ unread }) => (unread === null ? [] : [unread])),
+      // One that isn't connected now has nothing to read.
+      ...relays
+        .filter((relay) => relay.enabled && !read.has(relay.id))
+        .map((relay) => relay.name),
+    ],
+  }
+}
+
 type InstanceDirectoryRecord = Effect.Success<
   ReturnType<typeof listInstanceDirectoryEffect>
 >[number]
@@ -341,35 +409,16 @@ function resourceDirectory(
   const servers = new Map(
     directory.map((record) => [serverKey(record.relayId, record.id), record])
   )
-  // Match the Game Servers table: a short ID routes on its own unless another
-  // game server shares it.
-  const shortIdCounts = new Map<string, number>()
-  for (const record of directory) {
-    if (record.brickId === builtinTailscaleBrickId) continue
-    const shortId = record.id.slice(0, 8)
-    shortIdCounts.set(shortId, (shortIdCounts.get(shortId) ?? 0) + 1)
-  }
-  const appIds = apps.map((app) => ({ id: app.appId }))
   const appsByKey = new Map(
     apps.map((app) => [serverKey(app.relayId, app.appId), app])
   )
   const server = (relayId: string, instanceId: string) =>
     servers.get(serverKey(relayId, instanceId))
-  const serverRoute = (relayId: string, instanceId: string) => {
-    const shortId = instanceId.slice(0, 8)
-    // Otherwise the Relay-qualified full ID, which names exactly one server
-    // even where short IDs collide or the server is missing from the
-    // directory.
-    return server(relayId, instanceId) && shortIdCounts.get(shortId) === 1
-      ? shortId
-      : relayInstanceRouteId(relayId, instanceId)
-  }
   return {
     relayName: (relayId: string) => relayNames.get(relayId) ?? "Unknown Relay",
     server,
-    serverRoute,
     webResource(
-      resourceType: "app" | "instance",
+      resourceType: ResourceType,
       relayId: string,
       resourceId: string
     ): WebHostnameOverview["resource"] {
@@ -378,8 +427,15 @@ function resourceDirectory(
         return {
           id: resourceId,
           kind: "app",
-          name: app?.name ?? resourceId.slice(0, 8),
-          routeId: shortIdRouteIdentifier(appIds, { id: resourceId }),
+          name: app?.name ?? resourceId,
+        }
+      }
+      // A public database's name, from the instance directory.
+      if (resourceType === "database") {
+        return {
+          id: resourceId,
+          kind: "database",
+          name: server(relayId, resourceId)?.name ?? resourceId,
         }
       }
       const record = server(relayId, resourceId)
@@ -388,8 +444,7 @@ function resourceDirectory(
         id: resourceId,
         implementation: record?.implementation,
         kind: "server",
-        name: record?.name ?? resourceId.slice(0, 8),
-        routeId: serverRoute(relayId, resourceId),
+        name: record?.name ?? resourceId,
       }
     },
   }
@@ -548,6 +603,7 @@ const saveConnection = operation<SaveDomainConnectionInput>()({
     ),
   locks: ({ context }) => [
     exclusive(partKey(connectionKey(context.id), "settings")),
+    exclusive(domainCatalogKey),
   ],
   run: ({ context, input }) =>
     saveDomainConnectionEffect({
@@ -664,25 +720,13 @@ async function resyncDomainsFor(user: AuthenticatedUser) {
       .filter((instance) => access.instance(relay.id, instance.id, true))
       .map((instance) => ({ ...instance, relayId: relay.id }))
   )
-  const [[, failures], hostnames] = await Promise.all([
-    runAppEffect(
-      "domains.instances.resync",
-      Effect.partition(instances, provisionInstanceDomainEffect, {
-        concurrency: 1,
-      })
-    ),
-    runAppEffect(
-      "webHostnames.resync",
-      resyncWebHostnamesEffect((row) =>
-        row.resourceType === "app"
-          ? access.app(row.relayId, row.resourceId, true)
-          : access.instance(row.relayId, row.resourceId, true)
-      )
-    ),
-  ])
-  // Domains still waiting on work, as deletes left by a removed Relay, are
+  const { serverFailures: failures, ...hostnames } = await runAppEffect(
+    "domains.resync",
+    resyncAddressesEffect(instances, (row) => access.hostname(row, true))
+  )
+  // Ones still waiting on work, as deletes left by a removed Relay, are
   // retried now rather than after their wait.
-  await runAppEffect("domains.retryNow", retryInstanceDomainsNowEffect())
+  await runAppEffect("domains.retryNow", retryAddressesNowEffect())
   wakePollingWorker("Domains.dns")
   publishDomainChange()
   if (failures.length > 0) {
@@ -727,4 +771,197 @@ async function savedApiToken(
 
 function serverKey(relayId: string, id: string): string {
   return `${relayId}:${id}`
+}
+
+/**
+ * The hostnames an instance's web routes answer on now, as its Relay keeps
+ * them. Read once its DNS is held, so taking names in sees the latest save.
+ */
+const routedNow = (resource: WebHostnameResource) =>
+  promiseEffect(async () => {
+    const state = z
+      .object({
+        routes: z.array(
+          z
+            .object({
+              hostname: z.string(),
+              path: z.string().nullable(),
+              www: z.enum(["none", "redirect", "serve"]).optional(),
+            })
+            .passthrough()
+        ),
+      })
+      .passthrough()
+      .parse(
+        await relayRpc(
+          await activeRelay(resource.relayId),
+          "instance.network.routes.read",
+          { id: resource.resourceId, kind: resource.resourceType },
+          15_000
+        )
+      )
+    return new Set(
+      state.routes.flatMap((route) =>
+        webRouteHostnames(route).map((hostname) => hostname.toLowerCase())
+      )
+    ) as ReadonlySet<string>
+  })
+
+// Domains managed elsewhere: Kiln holds the names under one and writes no
+// records. Each is its own lane (`domainKey`), so adding and removing one
+// never interleave.
+
+export const manualDomainInputSchema = z.strictObject({
+  domain: domainNameSchema,
+  // Kiln's, which administrators manage and anyone may use under their
+  // rules; otherwise the person's own.
+  platform: z.boolean().optional(),
+})
+
+type ManualDomainInput = z.infer<typeof manualDomainInputSchema>
+
+const addManualDomain = operation<ManualDomainInput>()({
+  name: "domain.manual.add",
+  doing: "Adding this domain",
+  authorize: ({ input, user }) =>
+    signedIn(user).pipe(
+      Effect.flatMap((person) =>
+        input.platform && !isPlatformAdmin(person)
+          ? Effect.fail(
+              new Error("Only an administrator can add one of Kiln's domains")
+            )
+          : Effect.succeed(input.platform ? null : person.id)
+      )
+    ),
+  locks: ({ input }) => [
+    exclusive(domainKey(input.domain)),
+    exclusive(domainCatalogKey),
+  ],
+  run: ({ context: ownerId, input }) =>
+    addManualDomainEffect(input.domain, ownerId).pipe(
+      // What its Relays already route under it is now held for the
+      // instances that route it, each in its own DNS lane, as a save of its
+      // routes would: this operation holds only the domain.
+      Effect.andThen(
+        promiseEffect(() =>
+          outsideOperation(async () => {
+            const read = await readRelayRoutes(await listPersistedRelays())
+            const routes = read.routes
+              .filter((route) =>
+                domainInZone(route.hostname.toLowerCase(), input.domain)
+              )
+              .map((route): RoutedHostname => ({
+                hostname: route.hostname.toLowerCase(),
+                resource: {
+                  relayId: route.relayId,
+                  resourceId: route.owner.id,
+                  // The Relay calls a game server's routes a server's.
+                  resourceType: route.owner.kind === "app" ? "app" : "instance",
+                },
+              }))
+            const attached = await runAppEffect(
+              "addresses.attachManual",
+              attachManualHostnamesEffect(input.domain, routes, routedNow)
+            )
+            // A Relay away now has its names taken in as it reconnects.
+            return { ...attached, unreadRelays: read.unread }
+          })
+        )
+      )
+    ),
+  audit: ({ input }) => ({ id: input.domain, kind: "domain" }),
+  publish: ({ exit }) => {
+    if (exit._tag === "Success") publishDomainChange()
+  },
+})
+
+export async function addManualDomainHandler(data: ManualDomainInput) {
+  const user = await requireEligibleResourceUser()
+  return runOperationPromise(addManualDomain, data, { user })
+}
+
+export const removeManualDomainInputSchema = z.strictObject({
+  domain: domainNameSchema,
+})
+
+const removeManualDomain = operation<{ domain: string }>()({
+  name: "domain.manual.remove",
+  doing: "Removing this domain",
+  authorize: ({ input, user }) =>
+    Effect.gen(function* () {
+      const person = yield* signedIn(user)
+      const [domain] = (yield* listManualDomainsEffect("all")).filter(
+        (candidate) => candidate.domain === input.domain
+      )
+      return (
+        domain !== undefined &&
+        (domain.ownerId === null
+          ? isPlatformAdmin(person)
+          : domain.ownerId === person.id || isPlatformAdmin(person))
+      )
+    }),
+  locks: ({ context: allowed, input }) =>
+    allowed ? [exclusive(domainKey(input.domain))] : [],
+  run: ({ context: allowed, input }) =>
+    allowed ? removeManualDomainEffect(input.domain) : Effect.void,
+  audit: ({ context: allowed, input }) =>
+    allowed ? { id: input.domain, kind: "domain" } : null,
+  publish: ({ context: allowed, exit }) => {
+    if (allowed && exit._tag === "Success") publishDomainChange()
+  },
+})
+
+export async function removeManualDomainHandler(data: { domain: string }) {
+  const user = await requireEligibleResourceUser()
+  await runOperationPromise(removeManualDomain, data, { user })
+}
+
+/**
+ * Takes in the hostnames a Relay routes under domains managed elsewhere, as
+ * it connects: one that was away when such a domain was added routes names
+ * no instance holds yet. A name another instance holds is left for someone
+ * to settle, as when the domain was added.
+ */
+export async function attachManualRoutesOfRelay(relayId: string) {
+  const relay = (await listPersistedRelays()).find(
+    (candidate) => candidate.enabled && candidate.id === relayId
+  )
+  if (!relay) return
+  const domains = await runAppEffect(
+    "domains.manual.list",
+    listManualDomainsEffect("all")
+  )
+  if (domains.length === 0) return
+  const { routes } = await readRelayRoutes([relay])
+  const byDomain = new Map<string, Array<RoutedHostname>>()
+  for (const route of routes) {
+    const hostname = route.hostname.toLowerCase()
+    let domain: string | null = null
+    for (const candidate of domains) {
+      if (
+        domainInZone(hostname, candidate.domain) &&
+        candidate.domain.length > (domain?.length ?? 0)
+      ) {
+        domain = candidate.domain
+      }
+    }
+    if (domain === null) continue
+    const names = byDomain.get(domain) ?? []
+    names.push({
+      hostname,
+      resource: {
+        relayId: route.relayId,
+        resourceId: route.owner.id,
+        resourceType: route.owner.kind === "app" ? "app" : "instance",
+      },
+    })
+    byDomain.set(domain, names)
+  }
+  for (const [domain, names] of byDomain) {
+    await runAppEffect(
+      "addresses.attachManual",
+      attachManualHostnamesEffect(domain, names, routedNow)
+    )
+  }
+  if (byDomain.size > 0) publishDomainChange()
 }

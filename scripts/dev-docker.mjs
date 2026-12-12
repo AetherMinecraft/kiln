@@ -77,15 +77,12 @@ const webPort = developmentPort("KILN_DEV_WEB_PORT", 3000)
 // Not 3306, which a stack from before shared services may still hold.
 const mysqlPort = developmentPort("KILN_DEV_MYSQL_PORT", 3307)
 const sftpPort = developmentPort("KILN_DEV_SFTP_PORT", 2022)
-const hearthUrl = orbstack
+const defaultHearthUrl = orbstack
   ? `https://${stack}.orb.local`
   : `http://localhost:${webPort}`
+const hearthUrl = process.env.KILN_URL?.trim() || defaultHearthUrl
 const relayHost = orbstack ? `relay.${stack}.orb.local` : "relay"
 const relayUrl = orbstack ? `https://${relayHost}` : `https://${relayHost}:4100`
-const composeFiles = [
-  resolve(worktreeRoot, "compose.dev.yaml"),
-  ...(orbstack ? [resolve(worktreeRoot, "compose.dev.orbstack.yaml")] : []),
-]
 const sharedComposeFile = resolve(worktreeRoot, "compose.dev.shared.yaml")
 const resources = stackResources(stack)
 
@@ -98,6 +95,14 @@ if (command === "setup") {
 
 requireEnvironment()
 const settings = parseEnvironment(readFileSync(environmentFile, "utf8"))
+const hostFilesOverlay =
+  process.env.KILN_DEV_HOST_FILES_OVERLAY?.trim() ||
+  settings.get("KILN_DEV_HOST_FILES_OVERLAY")?.trim()
+const composeFiles = [
+  resolve(worktreeRoot, "compose.dev.yaml"),
+  ...(hostFilesOverlay ? [resolve(worktreeRoot, hostFilesOverlay)] : []),
+  ...(orbstack ? [resolve(worktreeRoot, "compose.dev.orbstack.yaml")] : []),
+]
 if (["start", "up", "down", "destroy", "refresh"].includes(command)) {
   requireProjectOwnership()
 }
@@ -189,9 +194,10 @@ switch (command) {
     fail(`Unknown development Docker command: ${command}`)
 }
 
-// Web tests, including the real-MySQL suites, on the box's MySQL. They run as
-// this stack's user, which can make its own test databases and no others, and
-// which destroy drops, so a run can't bring them back afterwards.
+// Hearth's real-MySQL suites, or the tests it is given, on the box's MySQL.
+// They run as this stack's user, which can make its own test databases and
+// no others, and which destroy drops, so a run can't bring them back
+// afterwards.
 async function test() {
   await withStackLock(stack, () =>
     withBoxLock(() => {
@@ -1182,9 +1188,6 @@ function setupEnvironment() {
   if (!usableSecret(values.get("KILN_RELAY_BOOTSTRAP_TOKEN"))) {
     replacements.set("KILN_RELAY_BOOTSTRAP_TOKEN", secret(48))
   }
-  if (!usableSecret(values.get("KILN_PLATFORM_BACKUP_KEY"))) {
-    replacements.set("KILN_PLATFORM_BACKUP_KEY", secret(48))
-  }
   chmodSync(environmentFile, 0o600)
   if (replacements.size === 0) return
 
@@ -1210,9 +1213,6 @@ function requireEnvironment() {
   }
   if (!usableSecret(values.get("KILN_RELAY_BOOTSTRAP_TOKEN"))) {
     missing.push("KILN_RELAY_BOOTSTRAP_TOKEN")
-  }
-  if (!usableSecret(values.get("KILN_PLATFORM_BACKUP_KEY"))) {
-    missing.push("KILN_PLATFORM_BACKUP_KEY")
   }
   if (missing.length > 0) {
     fail(
@@ -1290,22 +1290,11 @@ function projectName() {
 }
 
 function developmentNetwork() {
-  const configured = process.env.KILN_DEV_NETWORK?.trim() || "auto"
-  if (configured === "localhost" || configured === "orbstack") return configured
-  if (configured !== "auto")
-    fail("KILN_DEV_NETWORK must be auto, localhost, or orbstack.")
-  const result = spawnSync(
-    "docker",
-    ["info", "--format", "{{.OperatingSystem}}"],
-    {
-      cwd: worktreeRoot,
-      encoding: "utf8",
-      env: process.env,
-    }
-  )
-  return result.status === 0 && /orbstack/iu.test(result.stdout)
-    ? "orbstack"
-    : "localhost"
+  const configured = process.env.KILN_DEV_NETWORK?.trim()
+  if (configured === "orbstack") return configured
+  if (!configured || configured === "auto" || configured === "localhost")
+    return "localhost"
+  fail("KILN_DEV_NETWORK must be auto, localhost, or orbstack.")
 }
 
 function developmentPort(name, fallback) {

@@ -16,8 +16,16 @@ User-facing name, then what the code calls it:
   `/server/$serverId`, the picker kind `"server"`), and `instance` in the Relay
   protocol, contracts, permissions (`instance.*`), and storage. CLI commands
   keep `server` (`kiln servers list`, `kiln server info`).
+  Both spellings and the conversion between them are defined once, in
+  `packages/contracts/src/instance-kind.ts`: take a kind's type from there
+  and convert with `scopeType` or `instanceKind`, never by comparing strings.
 - **App**: `app`. **Database**: `database`.
 - **Relay**: `relay`, the host node that runs the containers.
+- **Tunnel**: `tunnel` (`kiln_tunnel`), one instance. Hearth calls its
+  part on one Relay a **gateway** (`gateway`, `kiln_tunnel_gateway`); the
+  Relay still calls a gateway a `tunnel`, in its `tunnel.*` requests, the
+  shared requests' `kind: "tunnel"`, and its labels, folders and state,
+  where `tailnetId` names its tunnel.
 - **Hearth**: the web panel (`apps/web`).
 
 - Write "game server" in user-facing copy wherever a server sits beside Apps,
@@ -27,6 +35,13 @@ User-facing name, then what the code calls it:
 - Never call a Relay or its host a "server" in copy; say "Relay" or "node".
 - "Instance" in copy means any managed resource (game server, database, app),
   as in "All instances".
+- Every instance, Relays included, has one 12-character ID, reserved in
+  Hearth's instance directory and never shortened. A Relay's fingerprint only
+  authenticates it. See [Instance IDs](docs/instance-ids.md).
+- Every kind of instance is moving onto one foundation. Build what every
+  kind has once, as an instance feature, and never add another per-kind copy
+  of it. See [Instances](docs/instances.md) for the target, where each part
+  stands, and the order of the work.
 
 <!-- intent-skills:start -->
 
@@ -64,6 +79,10 @@ Before editing files for a substantial task:
   names stable and put IDs in attributes. Give long-lived loops and workers no
   span of their own, span each unit of work instead, and use metrics, not
   spans, for hot paths.
+- `vp run typecheck` also reports Effect's diagnostics (`@effect/tsgo`,
+  configured in the root `tsconfig.json`). Fix what it reports; silence a
+  justified exception with `// @effect-diagnostics-next-line <rule>:off` and
+  a comment saying why.
 - Avoid patching framework/library internals unless explicitly given permission.
 - Use Sonner for transient feedback and shared tooltips
 - Every change the Relay makes to a game server, App, database, or shared
@@ -135,8 +154,9 @@ How to write them:
   it, or fake it at that single boundary.
 - Web code that touches MySQL runs against a real database with
   `apps/web/src/test/database.ts`; assert rows and results. CI runs these
-  suites on MySQL and MariaDB; locally run `pnpm dev:docker:test` on the box's
-  shared MySQL. Hearth's SQL must work on both, so write
+  suites on MySQL, and on MariaDB too: those under `src/effect` for a pull
+  request, all of them on `main`. Locally run `pnpm dev:docker:test` on the
+  box's shared MySQL. Hearth's SQL must work on both, so write
   `LOCK IN SHARE MODE`, `JSON_UNQUOTE(JSON_EXTRACT(...))` and
   `JSON_EXTRACT(?, '$')`, not `FOR SHARE`, `->>` or `CAST(? AS JSON)`.
 - Relay code that drives Docker uses the stateful fake in
@@ -165,15 +185,20 @@ guide doesn't cover, search through the source code in `node_modules/effect/src`
 ## Development and pull requests
 
 - Follow [Development](docs/development.md) for prerequisites, commands,
-  worktree naming, optional OrbStack access, and cleanup.
+  worktree naming, local dev access, and cleanup.
 - Before changing core components, start `pnpm dev:docker` and confirm Hearth
   loads at the printed URL. Validate user-visible changes in the browser.
   Docs-only work does not need a stack.
-- Validate the changed behavior. Before pushing, run `pnpm verify`, the same
-  checks as CI including real-MySQL tests, builds, and generated routes. Use
-  individual verification stages or targeted tests while iterating. Follow
+- Validate the changed behavior with checks proportionate to the change.
+  For simple changes, run only relevant checks; use `pnpm verify` when the
+  scope or risk warrants the full suite. Follow
   [Contributing](CONTRIBUTING.md) for PR conventions. When asked to deliver a PR,
   commit, push, and open it ready for review. Never merge it yourself.
+- CI tests each PR merged with the latest `main`, so a branch built on an
+  older `main` can pass locally and fail in CI. Rebase onto `origin/main`
+  before `pnpm verify` and before each push; for a stack, sync the whole
+  stack. After each push, review amendments included, check CI before
+  pushing again.
 - After merge, follow the cleanup instructions in the development guide.
 
 ## References

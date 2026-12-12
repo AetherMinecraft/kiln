@@ -1,5 +1,6 @@
 import type {
   KilnNotification,
+  MigratedNotificationResource,
   NotificationContent,
   NotificationResource,
 } from "@/lib/notifications"
@@ -17,6 +18,16 @@ const resourcePaths = {
 
 export function notificationResourceHref(resource: NotificationResource) {
   return `/${resourcePaths[resource.type]}/${encodeURIComponent(resource.id)}`
+}
+
+/**
+ * Where something that was moved or duplicated is found: an instance's own
+ * page, or a volume's Relay's volumes, since a volume has no page.
+ */
+export function migratedResourceHref(resource: MigratedNotificationResource) {
+  return resource.type === "volume"
+    ? `/relay/${encodeURIComponent(resource.relayId)}/volumes`
+    : notificationResourceHref({ ...resource, type: resource.type })
 }
 
 function resourceInfoHref(resource: NotificationResource) {
@@ -37,9 +48,9 @@ export function securityReportHref(
 ): string | null {
   const only = resources.length === 1 ? resources[0] : undefined
   if (!platformAdmin) return only ? notificationResourceHref(only) : null
-  if (!only) return "/kiln/security"
+  if (!only) return "/kiln/info/security"
   const scope = securityScopeKey(only.type, only.relayId, only.id)
-  return `/kiln/security?scope=${encodeURIComponent(scope)}`
+  return `/kiln/info/security?scope=${encodeURIComponent(scope)}`
 }
 
 /**
@@ -56,6 +67,8 @@ export function notificationHref(
       return "/infra/updates"
     case "kiln.updated":
       return "/infra/updates/changelog"
+    case "kiln.backup-overdue":
+      return "/kiln/info/security"
     case "access.invited":
       return content.outcome === "accepted"
         ? notificationResourceHref(content.resource)
@@ -63,7 +76,8 @@ export function notificationHref(
     case "access.removed":
       return null
     case "resource.disk-limit":
-    case "app.image-update":
+    case "instance.image-update":
+    case "instance.brick-update":
       return resourceInfoHref(content.resource)
     case "app.deployed":
       return content.status === "failed"
@@ -71,8 +85,8 @@ export function notificationHref(
         : notificationResourceHref(content.resource)
     case "security.report":
       return securityReportHref(content.resources, platformAdmin)
-    case "server.migration":
-      return notificationResourceHref(
+    case "resource.migration":
+      return migratedResourceHref(
         content.outcome === "completed" ? content.destination : content.source
       )
   }

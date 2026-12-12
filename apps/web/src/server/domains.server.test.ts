@@ -4,25 +4,26 @@ import { afterAll, afterEach, vi } from "vite-plus/test"
 import { relayInstanceSchema } from "@workspace/contracts"
 
 import { AppCache } from "@/effect/cache"
-import type { InstanceDomainAssignment } from "@/effect/domains"
 import { disposeAppRuntime } from "@/effect/runtime"
 import { TestDatabase, describeMysql, resetDatabase } from "@/test/database"
 import { insertRows, selectRows } from "@/test/seed"
 import { betterAuthSecrets } from "@/lib/environment"
-import { beginInstanceDomainRenameEffect } from "@/effect/domains"
-import { insertWebHostnameEffect } from "@/effect/web-hostnames"
+import {
+  beginInstanceDomainRenameEffect,
+  insertWebHostnameEffect,
+} from "@/effect/addresses"
 
 import { encryptWithKeyring } from "../../keyring.mjs"
 
 import {
   provisionInstanceDomain,
-  reconcileDueInstanceDomainsEffect,
+  reconcileDueAddressesEffect,
   removeInstanceDomainEffect,
-  removeRelayManagedDomainsEffect,
-} from "./domains.server"
+  removeRelayAddressesEffect,
+} from "./addresses.server"
 
 const relayId = "relay-one"
-const instanceId = "b".repeat(40)
+const instanceId = "b".repeat(12)
 
 const disabledCache = Layer.succeed(AppCache)({
   backend: "disabled",
@@ -33,7 +34,7 @@ const disabledCache = Layer.succeed(AppCache)({
 })
 
 // A domain, and the name it holds.
-const insertAssignment = (assignment: InstanceDomainAssignment) =>
+const insertAssignment = (assignment: TestAssignment) =>
   Effect.all([
     insertRows("hostname_claim", {
       hostname: `${assignment.vanityLabel}.${assignment.domain}`,
@@ -45,22 +46,38 @@ const insertAssignment = (assignment: InstanceDomainAssignment) =>
     insertDomainRow(assignment),
   ])
 
-const insertDomainRow = (assignment: InstanceDomainAssignment) =>
-  insertRows("instance_domain", {
+const insertDomainRow = (assignment: TestAssignment) =>
+  Effect.all([
+    insertDomainAddress(assignment),
+    assignment.primary
+      ? insertRows("instance_primary_address", {
+          address_kind: "join",
+          address_ref: assignment.id,
+          chosen_at: 0,
+          instance_id: assignment.instanceId,
+          instance_type: "instance",
+        })
+      : Effect.void,
+  ])
+
+const insertDomainAddress = (assignment: TestAssignment) =>
+  insertRows("instance_address", {
     id: assignment.id,
-    is_primary: assignment.primary,
+    game: true,
     relay_id: assignment.relayId,
-    instance_id: assignment.instanceId,
+    resource_type: "instance",
+    resource_id: assignment.instanceId,
     integration_id: assignment.integrationId,
-    vanity_label: assignment.vanityLabel,
-    domain: assignment.domain,
-    public_host: assignment.publicHost,
+    zone_id: assignment.zoneId,
+    hostname: `${assignment.vanityLabel}.${assignment.domain}`,
+    vanity_domain: assignment.domain,
+    target: assignment.publicHost,
     public_port: assignment.publicPort,
     supports_srv: assignment.supportsSrv,
     srv_service: assignment.srvService,
     srv_protocol: assignment.srvProtocol,
-    address_record_id: assignment.addressRecordId,
-    address_record_type: assignment.addressRecordType,
+    record_id: assignment.addressRecordId,
+    record_type: assignment.addressRecordType,
     srv_record_id: assignment.srvRecordId,
     status: assignment.status,
     created_at: 0,
@@ -99,7 +116,7 @@ const insertCredential = (
       updated_at: 0,
     })
     yield* insertRows(
-      "domain_zone",
+      "domain",
       domains.map((domain, index) => ({
         domain,
         integration_id: "cloudflare",
@@ -113,21 +130,35 @@ const insertCredential = (
     )
   })
 
-const assignmentRows = selectRows<{
-  domain: string
-  id: string
-  is_primary: number
-  vanity_label: string
-}>("instance_domain")
+// A game server's addresses, as rows of the one address table.
+const addressRows = Effect.map(
+  selectRows<{
+    game: number
+    hostname: string
+    id: string
+    relay_id: string
+    resource_id: string
+    status: string
+    vanity_domain: string
+  }>("instance_address"),
+  (rows) => rows.filter((row) => row.game)
+)
+
+const assignmentRows = Effect.map(addressRows, (rows) =>
+  rows.map((row) => ({
+    domain: row.vanity_domain,
+    id: row.id,
+    vanity_label: row.hostname.slice(0, -(row.vanity_domain.length + 1)),
+  }))
+)
 
 const claimedNames = Effect.map(
   selectRows<{ hostname: string }>("hostname_claim"),
   (rows) => rows.map((row) => row.hostname).sort()
 )
 
-const assignmentStatuses = Effect.map(
-  selectRows<{ status: string }>("instance_domain"),
-  (rows) => rows.map((row) => row.status)
+const assignmentStatuses = Effect.map(addressRows, (rows) =>
+  rows.map((row) => row.status)
 )
 
 const optOutKeys = Effect.map(
@@ -137,9 +168,8 @@ const optOutKeys = Effect.map(
   (rows) => rows.map((row) => `${row.relay_id}:${row.instance_id}`)
 )
 
-const assignmentKeys = Effect.map(
-  selectRows<{ relay_id: string; instance_id: string }>("instance_domain"),
-  (rows) => rows.map((row) => `${row.relay_id}:${row.instance_id}`)
+const assignmentKeys = Effect.map(addressRows, (rows) =>
+  rows.map((row) => `${row.relay_id}:${row.resource_id}`)
 )
 
 // Cloudflare is the external system: a DNS zone holding the given records
@@ -269,7 +299,7 @@ describeMysql("renaming a game server's domain", () => {
             hostname: "play.kiln.site",
             id: "00000000-0000-4000-8000-0000000000ac",
             relayId,
-            resourceId: "a".repeat(40),
+            resourceId: "a".repeat(12),
             resourceType: "app",
             vanityDomain: "kiln.site",
             zoneId: "zone-id",
@@ -282,7 +312,7 @@ describeMysql("renaming a game server's domain", () => {
             id: testAssignment().id,
             vanityLabel: "creative",
           })
-          yield* reconcileDueInstanceDomainsEffect(0)
+          yield* reconcileDueAddressesEffect(0)
 
           assert.deepEqual(
             (yield* assignmentRows).map((row) => row.vanity_label),
@@ -299,12 +329,12 @@ describeMysql("renaming a game server's domain", () => {
 
           // Retried once its wait is up, with Cloudflare back.
           dns.refuseUpdate.clear()
-          yield* reconcileDueInstanceDomainsEffect(0)
+          yield* reconcileDueAddressesEffect(0)
           assert.deepEqual(yield* claimedNames, [
             "creative.kiln.site",
             "play.kiln.site",
           ])
-          yield* reconcileDueInstanceDomainsEffect(31_000)
+          yield* reconcileDueAddressesEffect(31_000)
 
           assert.deepEqual(dns.names(), [
             "_minecraft._tcp.creative.kiln.site",
@@ -355,7 +385,7 @@ describeMysql("removing a game server's domain", () => {
           // Removing its Relay with its records too.
           yield* insertAssignment(failed)
           lose(failed.id, "play")
-          yield* removeRelayManagedDomainsEffect(relayId, true)
+          yield* removeRelayAddressesEffect(relayId, true)
           assert.deepEqual(dns.names(), [])
           assert.deepEqual(yield* claimedNames, [])
         }).pipe(Effect.provide(disabledCache))
@@ -392,7 +422,7 @@ describeMysql("removing a game server's domain", () => {
         // Its name stays held until the delete finishes.
         assert.deepEqual(yield* claimedNames, ["play.kiln.site"])
         dns.refuseDelete.clear()
-        yield* reconcileDueInstanceDomainsEffect(0)
+        yield* reconcileDueAddressesEffect(0)
 
         assert.deepEqual(dns.records(), [])
         assert.deepEqual(yield* assignmentKeys, [])
@@ -417,7 +447,6 @@ function testInstance() {
     publicHost: "new-relay.example.com",
     publicPort: 32_002,
     service: "test-server",
-    shortId: "bbbbbbbb",
     status: "running",
     version: "1.21.11",
   })
@@ -426,26 +455,28 @@ function testInstance() {
     relayId,
     relayName: "Relay one",
     relayStatus: "connected" as const,
-    routeId: `${relayId}-${instance.shortId}`,
   }
 }
 
-function testAssignment(): InstanceDomainAssignment {
+// A game server's address, as the rows below are written.
+type TestAssignment = ReturnType<typeof testAssignment>
+
+function testAssignment() {
   return {
-    addressRecordId: "address-record",
-    addressRecordType: "A",
+    addressRecordId: "address-record" as string | null,
+    addressRecordType: "A" as string | null,
     domain: "kiln.site",
     id: "00000000-0000-4000-8000-000000000001",
     instanceId,
     integrationId: "cloudflare",
-    lastError: null,
+    lastError: null as string | null,
     next: null,
     primary: true,
     publicHost: "203.0.113.10",
     publicPort: 25_565,
     relayId,
     srvProtocol: "tcp",
-    srvRecordId: "srv-record",
+    srvRecordId: "srv-record" as string | null,
     srvService: "minecraft",
     status: "active",
     supportsSrv: true,

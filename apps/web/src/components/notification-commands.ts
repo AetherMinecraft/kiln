@@ -11,14 +11,14 @@ import {
 import {
   deploymentsHref,
   notificationHref,
-  notificationResourceHref,
+  migratedResourceHref,
 } from "@/lib/notification-links"
 import type { KilnNotification } from "@/lib/notifications"
 import { redeployAppDeployment } from "@/server/app-deployments"
 import {
-  deployAppImageUpdate,
-  skipAppImageUpdate,
-} from "@/server/app-image-updates"
+  deployInstanceUpdate,
+  skipInstanceUpdate,
+} from "@/server/instance-updates"
 import { decideResourceInvitation } from "@/server/resource-access"
 
 /** What a notification offers beside it, the same in a row and a toast. */
@@ -60,6 +60,8 @@ export function notificationCommands(
   switch (content.kind) {
     case "kiln.updated":
       return [link("changelog", "Changelog", "/infra/updates/changelog")]
+    case "kiln.backup-overdue":
+      return open(notificationHref(content, platformAdmin))
     case "kiln.release":
       return [
         link("changelog", "Changelog", "/infra/updates/changelog"),
@@ -111,9 +113,19 @@ export function notificationCommands(
       return []
     case "resource.disk-limit":
       return open(notificationHref(content, platformAdmin), "Limits")
-    case "app.image-update": {
-      const app = {
-        appId: content.resource.id,
+    // Taken or passed over from its page, which shows what it would change.
+    case "instance.brick-update":
+      return open(notificationHref(content, platformAdmin), "Updates")
+    case "instance.image-update": {
+      // A game server is an `instance` to notifications, a `server` here.
+      const instance = {
+        instanceId: content.resource.id,
+        kind:
+          content.resource.type === "app"
+            ? ("app" as const)
+            : content.resource.type === "database"
+              ? ("database" as const)
+              : ("server" as const),
         relayId: content.resource.relayId,
       }
       return [
@@ -122,7 +134,9 @@ export function notificationCommands(
           label: "Skip",
           pendingLabel: "Skipping…",
           run: () =>
-            skipAppImageUpdate({ data: { ...app, digest: content.digest } }),
+            skipInstanceUpdate({
+              data: { ...instance, digest: content.digest },
+            }),
         },
         {
           key: "deploy",
@@ -130,7 +144,7 @@ export function notificationCommands(
           pendingLabel: "Deploying…",
           primary: true,
           run: async () => {
-            await deployAppImageUpdate({ data: app })
+            await deployInstanceUpdate({ data: instance })
             // It runs once any deployment running ends.
             showToast({ message: "Update deploy queued", type: "success" })
           },
@@ -164,9 +178,9 @@ export function notificationCommands(
         notificationHref(content, platformAdmin),
         platformAdmin ? "Review" : "Open"
       )
-    case "server.migration":
+    case "resource.migration":
       return open(
-        notificationResourceHref(
+        migratedResourceHref(
           content.outcome === "completed" ? content.destination : content.source
         )
       )

@@ -89,10 +89,7 @@ import {
   type DataTableSearchStore,
 } from "@/lib/data-table-search"
 import type { DataTableSource } from "@/lib/data-table-source"
-import {
-  activityQueryOptions,
-} from "@/lib/query-options"
-import { relayInstanceRouteId } from "@/lib/relay-fleet"
+import { activityQueryOptions } from "@/lib/query-options"
 import type { ActivityData, ActivityEntry } from "@/server/activity"
 
 export interface ActivityFilters {
@@ -249,7 +246,8 @@ const typeDetails: Record<
   ActivityType,
   { icon: React.ComponentType<{ className?: string }>; label: string }
 > = {
-  server: { icon: ServerKindIcon, label: "Game Server" },
+  // Changes to any kind of instance, not game servers alone.
+  server: { icon: ServerKindIcon, label: "Instance" },
   power: { icon: CircleGauge, label: "Power" },
   console: { icon: TerminalSquare, label: "Console" },
   files: { icon: FolderClock, label: "Files" },
@@ -1520,9 +1518,7 @@ const ActivityWhere = React.memo(function ActivityWhere({
       return (
         <Link
           to="/server/$serverId/console"
-          params={{
-            serverId: relayInstanceRouteId(relay.id, target.id.slice(0, 8)),
-          }}
+          params={{ serverId: target.id }}
           preload="intent"
           className={className}
         >
@@ -1584,6 +1580,8 @@ const ActivityUser = React.memo(function ActivityUser({
       avatarClassName="size-8"
       email={actor.email}
       name={actor.name}
+      // The Kiln system acts without an account to open.
+      openable={actor.id !== systemActorId}
       userId={actor.id}
     />
   )

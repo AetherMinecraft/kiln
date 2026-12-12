@@ -11,11 +11,15 @@ import {
   databaseTailscaleMember,
   instanceTailscaleMember,
   isRelayFileRoot,
+  volumeIdFromTransferRoot,
   type BackupTaskInput,
   type RelayControlOperation,
+  type HostedScopeType,
+  type ResourceType,
 } from "@workspace/contracts"
 import { Predicate } from "effect"
 
+import { composeVolumeId } from "./volumes.js"
 import {
   exclusive,
   laneKeys,
@@ -61,7 +65,7 @@ export function instanceReadLocks(instanceId: string): Array<LaneLock> {
   return [shared(laneKeys.instance(instanceId))]
 }
 
-/** Replacing a game server: delete, reinstall, restore, or recreation. */
+/** Replacing a game server: delete, redeploy, restore, or recreation. */
 export function instanceReplaceLocks(instanceId: string): Array<LaneLock> {
   return [exclusive(laneKeys.instance(instanceId))]
 }
@@ -72,6 +76,11 @@ export function appLifecycleLocks(appId: string): Array<LaneLock> {
 
 export function appFileLocks(appId: string): Array<LaneLock> {
   return [shared(laneKeys.app(appId)), exclusive(laneKeys.appFiles(appId))]
+}
+
+/** Reading an App while it keeps running, as opening a shell in it does. */
+export function appReadLocks(appId: string): Array<LaneLock> {
+  return [shared(laneKeys.app(appId))]
 }
 
 export function appReplaceLocks(appId: string): Array<LaneLock> {
@@ -135,7 +144,7 @@ export function databaseReadLocks(databaseId: string): Array<LaneLock> {
 }
 
 /** The kinds of resource whose power the Relay changes. */
-export type PowerResourceKind = "app" | "database" | "instance"
+export type PowerResourceKind = HostedScopeType
 
 /**
  * A power action on any kind: the resource shared and its lifecycle
@@ -148,6 +157,8 @@ export function resourcePowerLocks(
 ): Array<LaneLock> {
   if (kind === "instance") return instancePowerLocks(id, action)
   if (kind === "app") return appLifecycleLocks(id)
+  // A tunnel changes as a whole, as applying or removing it does.
+  if (kind === "tunnel") return instanceReplaceLocks(id)
   return databaseLifecycleLocks(id)
 }
 
@@ -165,7 +176,7 @@ export function containerCommandLocks(
 
 /** The lane key a resource is replaced under, for its power intent. */
 export function resourceLaneKey(kind: PowerResourceKind, id: string): string {
-  if (kind === "instance") return laneKeys.instance(id)
+  if (kind === "instance" || kind === "tunnel") return laneKeys.instance(id)
   if (kind === "app") return laneKeys.app(id)
   return laneKeys.database(id)
 }
@@ -199,7 +210,7 @@ export function fileRootWriteLocks(
  * A backup reads its target as it runs and a restore replaces it. Exports,
  * prunes, and deletes touch only stored artifacts.
  *
- * An App's folder or a volume backed up live is read beside other work. One
+ * A volume backed up live is read beside other work. One
  * backed up stopped, as a final backup always is, also holds the lifecycle
  * of each App it stops, so nothing starts them meanwhile; a volume's are
  * the Apps that own or use it, and it holds the volume alone, so no App
@@ -218,10 +229,6 @@ export function backupTaskLocks(
   const stopped =
     input.kind === "create" &&
     (input.consistency === "stopped" || input.reason === "final_delete")
-  if (kind === "app") {
-    if (restore) return appReplaceLocks(id)
-    return stopped ? appLifecycleLocks(id) : [shared(laneKeys.app(id))]
-  }
   if (kind === "volume") {
     const locks = (apps: ReadonlyArray<string>) => [
       // Stopped, nothing may mount it meanwhile, even an App that begins
@@ -248,21 +255,6 @@ export function backupTaskLocks(
   // Kiln's own database is dumped beside writes to it, as they are beside
   // each other, but never while a pass restarts or repairs it.
   return [restore ? exclusive(laneKeys.platform) : shared(laneKeys.platform)]
-}
-
-/**
- * Briefly exclude deployments while a live App backup checks its start-time
- * coverage. The batch already holds shared target locks; deployments take
- * volumes shared too, so a lifecycle holder never waits on those read locks.
- * Stopped backups already hold the lifecycle through their stopped window.
- */
-export function backupCoverageLocks(input: BackupTaskInput): Array<LaneLock> {
-  return input.kind === "create" &&
-    input.appCoverage &&
-    input.consistency !== "stopped" &&
-    input.reason !== "final_delete"
-    ? [exclusive(laneKeys.appLifecycle(input.appCoverage.appId))]
-    : []
 }
 
 /**
@@ -317,15 +309,31 @@ export function fileRootCommitLocks(rootId: string): Array<LaneLock> {
  * full ID.
  */
 export function transferPackLocks(rootId: string): Array<LaneLock> {
+  // A volume is archived beside what uses it, as a live backup of it is.
+  const volumeId = volumeIdFromTransferRoot(rootId)
+  if (volumeId) return [shared(laneKeys.volume(volumeId))]
   return fileRootTransferLocks(rootId)
 }
 
 /**
- * Installing a transfer writes a whole tree into a root, so it runs alone:
- * no SFTP session or upload can change the folder under it.
+ * Installing a transfer replaces what a root holds, so it runs alone: no
+ * SFTP session or upload can change the folder under it.
  */
 export function transferInstallLocks(rootId: string): Array<LaneLock> {
   if (isRelayFileRoot(rootId)) return [exclusive(laneKeys.hostFiles)]
+  // A database's dump is run into it, as an import is.
+  const databaseId = databaseIdFromFileRoot(rootId)
+  if (databaseId) return databaseLocks(databaseId)
+  // Nothing begins mounting a volume while it's filled: not the App it is
+  // filled as, which is held whole, or any other.
+  const appVolume = appVolumeFromFileRoot(rootId)
+  const volumeId = appVolume?.volumeId ?? volumeIdFromTransferRoot(rootId)
+  if (volumeId) {
+    return [
+      ...(appVolume ? appReplaceLocks(appVolume.appId) : []),
+      exclusive(laneKeys.volume(volumeId)),
+    ]
+  }
   const appId = appIdFromFileRoot(rootId)
   if (appId) return appReplaceLocks(appId)
   return instanceReplaceLocks(rootId)
@@ -335,17 +343,14 @@ export function transferInstallLocks(rootId: string): Array<LaneLock> {
  * A Tailscale stack's members as saved now, for planning a change to it.
  * The change checks, once it runs, that they're still what it planned for.
  */
-export type TailscaleStackReader = (
+export type TunnelReader = (
   stackId: string
 ) => Promise<
   ReadonlyArray<{ readonly enabled: boolean; readonly memberId: string }>
 >
 
 /** Whether a resource is frozen for its deletion. */
-export type FrozenResourceCheck = (
-  kind: "app" | "database" | "instance",
-  id: string
-) => boolean
+export type FrozenResourceCheck = (kind: ResourceType, id: string) => boolean
 
 /**
  * The locks of a stack's members, from those saved and, for an apply, those
@@ -444,7 +449,7 @@ export function controlRequestLocks(
   payload: Readonly<Record<string, unknown>>,
   resolveInstance: InstanceResolver,
   resolveAppVolumes: AppVolumesResolver,
-  readTailscaleStack?: TailscaleStackReader,
+  readTunnel?: TunnelReader,
   isFrozen?: FrozenResourceCheck
 ): ReadonlyArray<LaneLock> | Promise<ReadonlyArray<LaneLock>> | null {
   const instance = (
@@ -461,8 +466,11 @@ export function controlRequestLocks(
     return id === null ? null : locks(id)
   }
   // With every volume the App mounts, held shared.
-  const appWithVolumes = (locks: (id: string) => Array<LaneLock>) => {
-    const id = stringField(payload, "appId")
+  const appWithVolumes = (
+    locks: (id: string) => Array<LaneLock>,
+    field = "appId"
+  ) => {
+    const id = stringField(payload, field)
     if (id === null) return null
     return Promise.resolve(resolveAppVolumes(id)).then((volumeIds) => [
       ...locks(id),
@@ -488,17 +496,16 @@ export function controlRequestLocks(
     case "relay.system.inspect":
     case "relay.update.status":
     case "relay.resources.read":
+    case "relay.capacity.read":
     case "relay.volumes.read":
     case "relay.docker.storage":
     case "relay.rename":
     case "relay.audit.list":
-    case "relay.networking.read":
-    case "relay.tailscale.read":
-    case "relay.tailscale.stack.list":
-    case "relay.tailscale.stack.state":
+    case "tunnel.list":
+    case "tunnel.state":
     case "relay.host.read":
-    case "relay.database.read":
     case "relay.proxy.read":
+    case "relay.web.reach":
     case "relay.proxy.config.read":
     case "relay.pairing.create":
     case "relay.pairing.list":
@@ -511,10 +518,13 @@ export function controlRequestLocks(
     // one at a time in their own helper.
     case "relay.security.targets":
     case "relay.security.inventory":
+    case "relay.security.cancel":
     // Asks the package manager what's new, changing only its package lists.
     case "relay.host.packages.read":
-    case "relay.platform.logs":
     case "relay.platform.database.read":
+    // Reads Kiln's installation record, which changes only from the
+    // Relay's command line or under its own lock.
+    case "relay.platform.recovery.read":
     case "relay.installation.read":
     case "browser.authorization.revise":
     case "brick.catalog":
@@ -525,9 +535,7 @@ export function controlRequestLocks(
     case "database.data.read":
     case "app.list":
     case "app.resources.read":
-    case "app.network.routes.read":
-    case "app.deployment.read":
-    case "app.image.check":
+    case "instance.image.check":
     case "instance.resources.read":
     case "instance.files.list":
     case "instance.files.directory.list":
@@ -539,8 +547,10 @@ export function controlRequestLocks(
     case "instance.files.database.read":
     case "instance.console.history":
     case "instance.logs.share":
-    case "instance.logs.latest":
+    case "instance.deployment.read":
     case "instance.network.routes.read":
+    case "instance.network.routes.check":
+    case "instance.network.primaries.carried":
     // Port leases are their own reservation, with their own lock.
     case "instance.network.ports.reserve":
     case "instance.network.ports.release":
@@ -556,30 +566,13 @@ export function controlRequestLocks(
       return null
 
     // Terminals are interactive sessions, coordinated by their own registry.
-    case "relay.terminal.attach":
-    case "relay.terminal.heartbeat":
-    case "relay.terminal.detach":
-    case "relay.terminal.write":
-    case "relay.terminal.claim":
-    case "relay.terminal.restart":
-    case "relay.platform.terminal.attach":
-    case "relay.platform.terminal.heartbeat":
-    case "relay.platform.terminal.detach":
-    case "relay.platform.terminal.write":
-    case "relay.platform.terminal.claim":
-    case "relay.platform.terminal.restart":
-    case "database.terminal.attach":
-    case "database.terminal.heartbeat":
-    case "database.terminal.detach":
-    case "database.terminal.write":
-    case "database.terminal.claim":
-    case "database.terminal.restart":
-    case "app.terminal.attach":
-    case "app.terminal.heartbeat":
-    case "app.terminal.detach":
-    case "app.terminal.write":
-    case "app.terminal.claim":
-    case "app.terminal.restart":
+    // Opening one waits in its instance's lane itself.
+    case "terminal.attach":
+    case "terminal.heartbeat":
+    case "terminal.detach":
+    case "terminal.write":
+    case "terminal.claim":
+    case "terminal.restart":
       return null
 
     // Restarting or repairing Kiln's services, one change at a time, as the
@@ -592,6 +585,10 @@ export function controlRequestLocks(
     // Kiln's services and backups are found by the installation ID.
     case "relay.installation.replace":
       return [exclusive(laneKeys.platform)]
+
+    // Keeping the installation's settings, one write of the file at a time.
+    case "relay.settings.write":
+      return [exclusive(laneKeys.settings)]
 
     // The host holds the run itself, and answers that one is going.
     case "relay.host.packages.update":
@@ -614,7 +611,6 @@ export function controlRequestLocks(
     // It takes the locks its restore held, in its own step.
     case "backup.restore.resolve":
     case "backup.restore.unfinished":
-    case "backup.task.get":
     case "backup.task.list":
     // A transfer packs its source and installs its pull in lanes of its own.
     case "transfer.source.prepare":
@@ -658,16 +654,22 @@ export function controlRequestLocks(
       return null
 
     // Requests the Relay sends Hearth, never the other way.
-    case "hearth.database.terminal.output":
+    case "hearth.terminal.output":
     case "sftp.authorization.resolve":
+    case "schedule.backup.take":
+    case "backup.repository.access":
       return null
 
-    case "relay.networking.write":
     case "relay.proxy.write":
     case "relay.proxy.trial":
     // May write the bundled Traefik's routes again.
     case "relay.certificates.check":
       return [exclusive(laneKeys.routes)]
+    // Only says what to ask for next; the loop that asks takes the routes.
+    case "relay.certificates.release":
+      return []
+    case "relay.storage.sync":
+      return [exclusive(laneKeys.storage)]
     case "relay.volumes.create":
     case "relay.volumes.rename":
     case "relay.volumes.delete": {
@@ -689,30 +691,22 @@ export function controlRequestLocks(
         )
       )
     }
-    // Both rewrite the Relay's CoreDNS, as networking changes do.
-    case "relay.tailscale.install":
-    case "relay.tailscale.write":
-      return [exclusive(laneKeys.tailscale), exclusive(laneKeys.routes)]
     // DNS records change nothing of a stack's members.
-    case "relay.tailscale.stack.dns":
-      return instance(
-        (id) => [...instanceReplaceLocks(id), shared(laneKeys.tailscale)],
-        "id"
-      )
+    case "tunnel.dns":
+      return instance((id) => instanceReplaceLocks(id), "id")
     // Applying a stack joins and leaves members, and removing one leaves
     // them all, so each waits for those members' power changes, as theirs
     // wait for it. A stack runs as a game server of its own.
-    case "relay.tailscale.stack.apply":
-    case "relay.tailscale.stack.remove": {
+    case "tunnel.apply":
+    case "tunnel.remove": {
       const reference = stringField(payload, "id")
       if (reference === null) return null
       const resolved = resolveInstance(reference)
       return Promise.resolve(resolved).then(async (stackId) => [
         ...instanceReplaceLocks(stackId),
-        shared(laneKeys.tailscale),
         ...tailscaleMemberLocks(
-          (await readTailscaleStack?.(stackId)) ?? [],
-          operation === "relay.tailscale.stack.apply"
+          (await readTunnel?.(stackId)) ?? [],
+          operation === "tunnel.apply"
             ? requestedTailscaleBindings(payload)
             : null,
           isFrozen
@@ -720,19 +714,6 @@ export function controlRequestLocks(
       ])
     }
 
-    case "database.create":
-      return database(databaseLocks, "id")
-    // Checking a limit against every instance's and applying it happen
-    // together, holding the node's allocations.
-    case "database.limits.write":
-      return database((id) => [
-        ...databaseLocks(id),
-        exclusive(laneKeys.allocations),
-      ])
-    case "database.action":
-      return database((id) =>
-        resourcePowerLocks("database", id, stringField(payload, "action") ?? "")
-      )
     case "database.wipe":
     case "database.delete":
       return database(databaseDeleteLocks)
@@ -742,6 +723,10 @@ export function controlRequestLocks(
       return database(databaseLocks)
     case "database.dump.export":
       return database(databaseReadLocks)
+    // Opening or closing one saves it and removes its gate; Traefik's
+    // routes follow in a turn of their own.
+    case "database.public.write":
+      return database(databaseLocks)
     // A connection changes the database and what joins it: a game server's
     // or App's running containers, or another database's.
     case "database.network.write": {
@@ -788,12 +773,6 @@ export function controlRequestLocks(
       ]
     }
 
-    case "app.create": {
-      const databaseIds = Array.isArray(payload.databaseIds)
-        ? payload.databaseIds.filter(Predicate.isString)
-        : []
-      return app((id) => appCreateLocks(id, databaseIds), "id")
-    }
     // Stops the running build beside it, which holds the App's lifecycle,
     // so a deletion needn't wait for the build it removes.
     case "app.deployment.abort":
@@ -801,22 +780,22 @@ export function controlRequestLocks(
     // Clears its routes once the App is gone, in a nested step; it waits
     // for any restore of a volume it mounts or owns.
     case "app.delete":
-      return appWithVolumes(appReplaceLocks)
-    // A deploy only checks and records the deployment; its worker takes the
-    // App's lifecycle lock for the build itself. App changes that reserve
-    // capacity take the node's allocations in a nested step, inside the
-    // lifecycle lock, so a deployment's container start can too.
-    case "app.limits.write":
-    case "app.deploy":
-      return app(appLifecycleLocks)
-    // Starting it reads what it mounts (see appStartLocks), as scheduled
-    // App power does.
-    case "app.action":
-      return appWithVolumes(appLifecycleLocks)
-    case "app.network.routes.write":
-      return app((id) => [...appLifecycleLocks(id), exclusive(laneKeys.routes)])
+      return appWithVolumes((id) => [
+        ...appReplaceLocks(id),
+        shared(laneKeys.storage),
+      ])
     // Apart from the App's lifecycle, so saving its configuration never
     // waits behind a deployment.
+    // Makes the volumes its Compose file's keys are kept on, each alone,
+    // and names them as the App's, as recording what it mounts does.
+    case "app.volumes.keep":
+      return app((id) => [
+        shared(laneKeys.app(id)),
+        exclusive(laneKeys.appVolumes(id)),
+        ...stringArray(payload.keys).map((key) =>
+          exclusive(laneKeys.volume(composeVolumeId(id, key)))
+        ),
+      ])
     case "app.volumes.write":
       return app((id) => [
         shared(laneKeys.app(id)),
@@ -833,33 +812,111 @@ export function controlRequestLocks(
     // These recreate the container with new labels, as a start does.
     case "instance.network.databases.remove":
       return instance(instanceLifecycleLocks)
-    // Saved for the next restart, so it leaves the container alone but waits
-    // for one in progress, which clears what it applied. Taking the node's
-    // allocations happens in its turn, once its files are measured.
+    // Resource limits, each kind by its own locks. A game server's are
+    // saved for its next restart, so they leave the container alone but
+    // wait for one in progress, which clears what it applied; taking the
+    // node's allocations happens in its turn, once its files are measured.
+    // A database's are checked against every instance's and applied
+    // together, holding the node's allocations. An App's reserve capacity
+    // in a nested step, inside its lifecycle lock.
     case "instance.limits.write":
-      return instance(instanceLifecycleLocks)
+      switch (stringField(payload, "kind")) {
+        case "instance":
+          return instance(instanceLifecycleLocks, "id")
+        case "database":
+          return database(
+            (id) => [...databaseLocks(id), exclusive(laneKeys.allocations)],
+            "id"
+          )
+        case "app":
+          return app(appLifecycleLocks, "id")
+        default:
+          return null
+      }
     case "instance.rename":
       return instance((id) => [
         shared(laneKeys.instance(id)),
         exclusive(laneKeys.instanceMetadata(id)),
       ])
+    // Power for a game server, database or App, each by its kind. Starting
+    // an App reads what it mounts (see appStartLocks), as scheduled App power
+    // does.
     case "instance.action": {
       const action = stringField(payload, "action") ?? ""
-      return instance((id) => resourcePowerLocks("instance", id, action))
+      switch (stringField(payload, "kind")) {
+        case "instance":
+          return instance(
+            (id) => resourcePowerLocks("instance", id, action),
+            "id"
+          )
+        case "app":
+          return appWithVolumes(appLifecycleLocks, "id")
+        case "database":
+          return database(
+            (id) => resourcePowerLocks("database", id, action),
+            "id"
+          )
+        case "tunnel": {
+          const id = stringField(payload, "id")
+          return id ? resourcePowerLocks("tunnel", id, action) : null
+        }
+        default:
+          return null
+      }
     }
+    // Deploying again, each kind by its own locks. A game server's and a
+    // database's replace the container, so each waits for everything else
+    // on it. An App's only
+    // checks and records the deployment; its worker takes the App's
+    // lifecycle lock for the build itself.
+    case "instance.deploy":
+      switch (stringField(payload, "kind")) {
+        case "instance":
+          return instance(instanceReplaceLocks, "id")
+        case "database":
+          return database(databaseLocks, "id")
+        case "app":
+          return app(appLifecycleLocks, "id")
+        // Its containers made again, as applying it does.
+        case "tunnel": {
+          const id = stringField(payload, "id")
+          return id ? instanceReplaceLocks(id) : null
+        }
+        default:
+          return null
+      }
     case "instance.console.write":
     case "instance.console.complete":
       return instance(instanceLifecycleLocks)
     case "instance.network.ports.write":
-    case "instance.network.routes.write":
       return instance((id) => [
         ...instanceLifecycleLocks(id),
         exclusive(laneKeys.routes),
       ])
+    // The carried primary routes Hearth has taken, beside the routes.
+    case "instance.network.primaries.forget":
+      return [exclusive(laneKeys.routes)]
+    // An instance's web routes, whatever kind's they are: held with its
+    // lifecycle, and with every route on the Relay, which they mustn't
+    // collide with.
+    case "instance.network.routes.write":
+      switch (stringField(payload, "kind")) {
+        case "instance":
+          return instance(
+            (id) => [...instanceLifecycleLocks(id), exclusive(laneKeys.routes)],
+            "id"
+          )
+        case "app":
+          return app(
+            (id) => [...appLifecycleLocks(id), exclusive(laneKeys.routes)],
+            "id"
+          )
+        default:
+          return null
+      }
     case "instance.files.write":
     case "instance.files.put":
     case "instance.files.upload-url":
-    case "instance.files.mutate":
     case "instance.files.mutate.result":
     case "instance.files.database.write":
       return fileRoot()

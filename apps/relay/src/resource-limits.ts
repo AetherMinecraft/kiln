@@ -3,12 +3,20 @@ import { availableParallelism, totalmem } from "node:os"
 import {
   CPU_LIMIT_MILLIS_PER_CORE,
   relayDiskAllocationAvailableBytes,
+  ResourceKind,
+  scopeType,
+  type RelayCapacity,
+  type RelayCapacityInstance,
+  type ResourceLimitKey,
   type ResourceLimits,
+  type ResourceType,
 } from "@workspace/contracts"
+import { Schema } from "effect"
 
 export { widestResourceLimits } from "@workspace/contracts"
 
 import type { RelayConfig } from "./config.js"
+import { RelayRefusalError } from "./effect/errors.js"
 import {
   WORKLOAD_SLICE_LABEL,
   type ContainerSpec,
@@ -116,7 +124,13 @@ function diskLimitLabel(
 
 export interface ResourceAllocation {
   readonly id: string
+  /** The limits that count against the node. */
   readonly limits: ResourceLimits
+}
+
+/** One entry the node counts: a source's, or a reservation in its place. */
+interface CountedAllocation extends ResourceAllocation {
+  readonly kind: string
 }
 
 /**
@@ -157,23 +171,24 @@ export class ResourceAllocations {
 
   /** The memory instances' limits may assign, after the node's reserve. */
   get assignableMemoryBytes(): number {
-    const total = totalmem()
-    const reserved =
+    return Math.max(totalmem() - this.#reservedMemoryBytes(), 0)
+  }
+
+  /** What's left free for Kiln and the OS, which no limit may assign. */
+  #reservedMemoryBytes(): number {
+    return (
       this.#config.reservedMemoryBytes ??
       Math.min(
         this.#config.mode === "platform"
           ? PLATFORM_RESERVED_MEMORY_BYTES
           : NODE_RESERVED_MEMORY_BYTES,
-        total / 2
+        totalmem() / 2
       )
-    return Math.max(total - reserved, 0)
+    )
   }
 
   /** Where new workloads run from now on, and the limit in force. */
-  setWorkloadLimit(
-    slice: string | null,
-    limitBytes: number | null
-  ): void {
+  setWorkloadLimit(slice: string | null, limitBytes: number | null): void {
     this.#workloadSlice = slice
     this.#workloadLimitBytes = limitBytes
   }
@@ -233,34 +248,125 @@ export class ResourceAllocations {
     kind: string,
     id: string
   ): Promise<ReadonlyArray<ResourceLimits>> {
+    return (await this.#counted()).flatMap((entry) =>
+      entry.kind === kind && entry.id === id ? [] : [entry.limits]
+    )
+  }
+
+  /** The node's capacity, counted as every limit is checked. */
+  async capacity(nodeDiskBytes: number): Promise<RelayCapacity> {
+    return relayCapacity({
+      cores: availableParallelism(),
+      entries: await this.#counted(),
+      memoryBytes: totalmem(),
+      nodeDiskBytes,
+      reservedMemoryBytes: this.#reservedMemoryBytes(),
+    })
+  }
+
+  // An instance's reservation counts in place of what its containers report.
+  async #counted(): Promise<ReadonlyArray<CountedAllocation>> {
     const key = (entryKind: string, entryId: string) =>
       `${entryKind}:${entryId}`
     // One reservation counts per instance, its newest.
     const reserved = new Map(
       this.#reservations.map((reservation) => [
         key(reservation.kind, reservation.id),
-        reservation.limits,
+        reservation,
       ])
     )
-    reserved.delete(key(kind, id))
     const lists = await Promise.all(
-      [...this.#sources].map(async ([sourceKind, source]) =>
-        (await source()).flatMap((allocation) =>
-          (sourceKind === kind && allocation.id === id) ||
-          reserved.has(key(sourceKind, allocation.id))
-            ? []
-            : [allocation.limits]
-        )
+      [...this.#sources].map(async ([kind, source]) =>
+        (await source()).map((allocation) => ({ ...allocation, kind }))
       )
     )
-    return [...lists.flat(), ...reserved.values()]
+    const reported = lists.flat()
+    return [
+      ...reported.filter((entry) => !reserved.has(key(entry.kind, entry.id))),
+      ...reserved.values(),
+    ]
+  }
+}
+
+/** How the node's capacity stands, as `relay.capacity.read` answers. */
+function relayCapacity(input: {
+  readonly cores: number
+  readonly entries: ReadonlyArray<CountedAllocation>
+  readonly memoryBytes: number
+  readonly nodeDiskBytes: number
+  readonly reservedMemoryBytes: number
+}): RelayCapacity {
+  const { entries } = input
+  const total = (key: ResourceLimitKey) =>
+    sumLimit(
+      entries.map((entry) => entry.limits),
+      key
+    )
+  const memoryPoolBytes = Math.max(
+    input.memoryBytes - input.reservedMemoryBytes,
+    0
+  )
+  // An App counts each container; it's listed once, with their sum.
+  const instances = new Map<string, RelayCapacityInstance>()
+  for (const entry of entries) {
+    const type = scopeTypeOfAllocation(entry.kind)
+    if (!type) continue
+    const id = `${type}:${entry.id}`
+    const listed = instances.get(id)
+    instances.set(id, {
+      id: entry.id,
+      kind: type,
+      limits: listed ? addedLimits(listed.limits, entry.limits) : entry.limits,
+    })
+  }
+  return {
+    cpu: {
+      allocatedMillis: total("cpuMillis"),
+      cores: input.cores,
+      limitMillis: input.cores * CPU_LIMIT_MILLIS_PER_CORE,
+    },
+    disk: {
+      allocatedBytes: total("diskBytes"),
+      assignableBytes: relayDiskAllocationAvailableBytes(
+        input.nodeDiskBytes,
+        total("diskBytes")
+      ),
+      poolBytes: relayDiskAllocationAvailableBytes(input.nodeDiskBytes, 0),
+    },
+    instances: [...instances.values()],
+    memory: {
+      allocatedBytes: total("memoryBytes"),
+      assignableBytes: Math.max(memoryPoolBytes - total("memoryBytes"), 0),
+      poolBytes: memoryPoolBytes,
+    },
+  }
+}
+
+// The kind each source registers under, as the Relay protocol spells it.
+function scopeTypeOfAllocation(kind: string): ResourceType | null {
+  return isResourceKind(kind) ? scopeType(kind) : null
+}
+
+const isResourceKind = Schema.is(ResourceKind)
+
+// Two sets of limits held together. No limit adds nothing.
+function addedLimits(left: ResourceLimits, right: ResourceLimits) {
+  const added = (key: ResourceLimitKey) =>
+    left[key] === null && right[key] === null
+      ? null
+      : (left[key] ?? 0) + (right[key] ?? 0)
+  return {
+    cpuMillis: added("cpuMillis"),
+    diskBytes: added("diskBytes"),
+    memoryBytes: added("memoryBytes"),
   }
 }
 
 /**
- * Refuses limits the node can't honor. Memory and disk are reserved: every
- * container's limit counts against the node's total. CPU is shared, so a
- * limit only has to fit the node's cores.
+ * Refuses limits the node can't honor, in words for whoever asked, who can
+ * ask for less. Memory and disk are reserved: every container's limit
+ * counts against the node's total. CPU is shared, so a limit only has to
+ * fit the node's cores.
  */
 export function assertResourceLimitsFit(input: {
   /** The memory instances may assign on this node. */
@@ -283,7 +389,7 @@ export function assertResourceLimitsFit(input: {
     limits.cpuMillis !== null &&
     limits.cpuMillis > cores * CPU_LIMIT_MILLIS_PER_CORE
   ) {
-    throw new Error(
+    throw tooMuch(
       `CPU limit exceeds the node's ${cores} ${cores === 1 ? "core" : "cores"}`
     )
   }
@@ -294,7 +400,7 @@ export function assertResourceLimitsFit(input: {
     const available =
       input.assignableMemoryBytes - sumLimit(input.others, "memoryBytes")
     if (limits.memoryBytes > available) {
-      throw new Error(
+      throw tooMuch(
         `Memory limit exceeds the node's assignable capacity (${formatAllocationBytes(Math.max(available, 0))} available)`
       )
     }
@@ -306,16 +412,19 @@ export function assertResourceLimitsFit(input: {
       input.currentDiskBytes ?? 0
     )
     if (limits.diskBytes > available) {
-      throw new Error(
+      throw tooMuch(
         `Disk limit exceeds the node's assignable capacity (${formatAllocationBytes(available)} available after the 10 GiB node reserve)`
       )
     }
   }
 }
 
+const tooMuch = (message: string) =>
+  RelayRefusalError.make({ code: "invalid_input", message })
+
 function sumLimit(
   limits: ReadonlyArray<ResourceLimits>,
-  key: "diskBytes" | "memoryBytes"
+  key: ResourceLimitKey
 ): number {
   return limits.reduce((total, current) => total + (current[key] ?? 0), 0)
 }

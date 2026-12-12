@@ -2,6 +2,11 @@ import { generateKeyPairSync } from "node:crypto"
 
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test"
 import { Effect } from "effect"
+import {
+  appVolumeFileRootId,
+  databaseFileRootId,
+  relayFileRootId,
+} from "@workspace/contracts"
 
 const fakes = vi.hoisted(() => ({
   decryptCredentials: vi.fn(),
@@ -12,7 +17,6 @@ const fakes = vi.hoisted(() => ({
   refreshUser: vi.fn(),
   requirePermissions: vi.fn(),
   revisions: vi.fn(),
-  features: new Set<string>(),
 }))
 
 vi.mock("@/lib/access-control", () => ({
@@ -22,7 +26,6 @@ vi.mock("@/lib/access-control", () => ({
 }))
 
 vi.mock("@/lib/environment", () => ({
-  browserCapabilityMinimumVersion: () => 1,
   configuredKilnInstallationId: () => "kiln-test",
   kilnPublicUrl: () => new URL("https://hearth.example.com"),
 }))
@@ -30,7 +33,6 @@ vi.mock("@/lib/environment", () => ({
 vi.mock("@/lib/relay-connection", () => ({
   relayBrowserAuthorizationReady: fakes.relayBrowserAuthorizationReady,
   relayConnectionBrowserMetadata: fakes.relayBrowserMetadata,
-  relayConnectionFeatures: () => fakes.features,
   relayRpc: fakes.relayRpc,
 }))
 
@@ -52,6 +54,7 @@ import type {
 import {
   issueBrowserCapabilitiesForRequest,
   issueFileCapabilityForRequest,
+  prepareFileTransferCapabilityForUser,
 } from "@/server/relay-capability-service"
 
 const user = {
@@ -72,8 +75,9 @@ const relay = {
   createdAt: "2026-01-01T00:00:00.000Z",
   createdBy: "user-one",
   enabled: true,
+  fingerprint: "F".repeat(43),
   hostname: "relay.example.com",
-  id: "relay-one",
+  id: "1".repeat(12),
   issuerGeneration: 1,
   lastConnectedAt: null,
   lastError: null,
@@ -110,7 +114,7 @@ const material = {
     clientId: "client-one",
     clientPrivateKeyCiphertext: "encrypted-private-key",
     clientPublicKeyPem: credentials.clientPublicKeyPem,
-    relayId: "relay-one",
+    relayId: "1".repeat(12),
     relayPublicKeyPem: credentials.relayPublicKeyPem,
   },
   relay,
@@ -138,24 +142,17 @@ beforeEach(() => {
     browserOrigin: "https://relay-live.example.com",
     mode: "none",
   })
-  fakes.features.clear()
 })
 
 describe("Relay capability issuance orchestration", () => {
   describe("host file capabilities", () => {
-    const hostId = "H".repeat(43)
+    const hostId = "7".repeat(12)
     let granted: string[]
     beforeEach(() => {
       granted = ["relay.files.read"]
       fakes.loadRelay.mockReturnValue(
         Effect.succeed({ ...material, relay: { ...relay, id: hostId } })
       )
-      for (const feature of [
-        "browser-capability-v2",
-        "file-request-replay-v1",
-        "relay-host-files-v1",
-      ])
-        fakes.features.add(feature)
       fakes.requirePermissions.mockImplementation(
         (input: { instanceId?: string; permissions: string[] }) =>
           !input.instanceId &&
@@ -166,7 +163,7 @@ describe("Relay capability issuance orchestration", () => {
     })
     const issue = (
       action: "instance.files.download" | "instance.files.upload",
-      instanceId = hostId
+      instanceId = relayFileRootId(hostId)
     ) =>
       issueFileCapabilityForRequest({
         action,
@@ -174,7 +171,6 @@ describe("Relay capability issuance orchestration", () => {
         relayId: hostId,
         path: "etc/os-release",
         publicKeyJwk,
-        optInV2: true,
         authenticate: () => Promise.resolve({ sessionId: "session-one", user }),
       })
     it("uses host permissions and keeps another Relay's root outside the capability", async () => {
@@ -184,39 +180,115 @@ describe("Relay capability issuance orchestration", () => {
         )
       ).toMatchObject({
         actions: ["relay.files.download"],
-        instanceId: hostId,
+        instanceId: relayFileRootId(hostId),
         resourceKind: "relay",
         operation: "file",
       })
       await expect(
-        issue("instance.files.download", "J".repeat(43))
+        issue("instance.files.download", relayFileRootId("8".repeat(12)))
       ).rejects.toThrow()
       await expect(issue("instance.files.upload")).rejects.toThrow()
-      granted = ["instance.files.read", "app.files.read"]
+      granted = ["instance.files.read"]
       await expect(issue("instance.files.download")).rejects.toThrow()
     })
   })
 
-  describe("Kiln's own logs", () => {
+  describe("a CLI's download", () => {
+    const appId = "a".repeat(12)
+    const root = appVolumeFileRootId(appId, "f".repeat(40))
+    let granted: string[]
     beforeEach(() => {
-      for (const feature of [
-        "browser-capability-v2",
-        "browser-lease-renewal-v1",
-        "console-resources-v1",
-        "relay-platform-v2",
-      ]) {
-        fakes.features.add(feature)
-      }
+      granted = ["instance.files.read"]
+      fakes.requirePermissions.mockImplementation(
+        (input: { appId?: string; permissions: string[] }) =>
+          input.appId === appId &&
+          input.permissions.every((permission) => granted.includes(permission))
+            ? Effect.void
+            : Effect.fail(new Error("Permission denied"))
+      )
     })
+    const issue = (rootId = root) =>
+      prepareFileTransferCapabilityForUser({
+        credentialId: "credential-one",
+        direction: "download",
+        path: "uploads/photo.jpg",
+        publicKeyJwk,
+        relayId: relay.id,
+        rootId,
+        user,
+      })
+
+    it("downloads one file of the root, for its App's file readers alone", async () => {
+      expect(decodeCapabilityPayload((await issue()).capability)).toMatchObject(
+        {
+          actions: ["instance.files.download"],
+          instanceId: root,
+          path: "uploads/photo.jpg",
+          resourceKind: "app",
+          operation: "file",
+        }
+      )
+      // Another App's volume is that App's to read.
+      await expect(
+        issue(appVolumeFileRootId("b".repeat(12), "f".repeat(40)))
+      ).rejects.toThrow()
+      granted = ["app.read"]
+      await expect(issue()).rejects.toThrow()
+    })
+  })
+
+  describe("a CLI's dump upload", () => {
+    const databaseId = "d".repeat(12)
+    let granted: string[]
+    beforeEach(() => {
+      granted = ["database.dump.import"]
+      fakes.requirePermissions.mockImplementation(
+        (input: { databaseId?: string; permissions: string[] }) =>
+          input.databaseId === databaseId &&
+          input.permissions.every((permission) => granted.includes(permission))
+            ? Effect.void
+            : Effect.fail(new Error("Permission denied"))
+      )
+    })
+    const issue = (id = databaseId) =>
+      prepareFileTransferCapabilityForUser({
+        credentialId: "credential-one",
+        direction: "upload",
+        path: "import-0f6c1b2e-7d3a-4c4b-9a51-2f8e6d1c3b7a",
+        publicKeyJwk,
+        relayId: relay.id,
+        rootId: databaseFileRootId(id),
+        user,
+      })
+
+    it("uploads one dump to the database's dump folder, for its importers alone", async () => {
+      expect(decodeCapabilityPayload((await issue()).capability)).toMatchObject(
+        {
+          actions: ["database.dump.import"],
+          instanceId: databaseFileRootId(databaseId),
+          path: "import-0f6c1b2e-7d3a-4c4b-9a51-2f8e6d1c3b7a",
+          resourceKind: "database",
+          operation: "file",
+        }
+      )
+      await expect(issue("e".repeat(12))).rejects.toThrow()
+      // Exporting its dumps doesn't let one in.
+      granted = ["database.dump.export", "database.read"]
+      await expect(issue()).rejects.toThrow()
+    })
+  })
+
+  describe("Kiln's own logs", () => {
+    beforeEach(() => {})
 
     const issueKilnLogs = (current: AuthenticatedUser) =>
       issueBrowserCapabilitiesForRequest({
         authenticate: () =>
           Promise.resolve({ sessionId: "session-one", user: current }),
         publicKeyJwk,
-        relayId: "relay-one",
-        requests: [{ kind: "console", optInV2: true, write: false }],
-        resource: { id: "relay-one", kind: "platform", stream: "hearth" },
+        relayId: "1".repeat(12),
+        requests: [{ kind: "console", write: false }],
+        resource: { id: "1".repeat(12), kind: "platform", stream: "hearth" },
       })
 
     it("refuses them to anyone but platform administrators, whatever they hold on the Relay", async () => {
@@ -228,8 +300,6 @@ describe("Relay capability issuance orchestration", () => {
 
   it("refuses to sign when access is revoked during capability issuance", async () => {
     const revoked = new Error("Console access denied")
-    fakes.features.add("browser-capability-v2")
-    fakes.features.add("browser-lease-renewal-v1")
     fakes.requirePermissions
       .mockReturnValueOnce(Effect.void)
       .mockReturnValue(Effect.fail(revoked))
@@ -238,8 +308,8 @@ describe("Relay capability issuance orchestration", () => {
       issueBrowserCapabilitiesForRequest({
         authenticate: () => Promise.resolve({ sessionId: "session-one", user }),
         publicKeyJwk,
-        relayId: "relay-one",
-        requests: [{ kind: "console", optInV2: true, write: true }],
+        relayId: "1".repeat(12),
+        requests: [{ kind: "console", write: true }],
         resource: { id: "instance-one", kind: "instance" },
       })
     ).rejects.toBe(revoked)

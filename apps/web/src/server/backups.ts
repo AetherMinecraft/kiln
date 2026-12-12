@@ -3,9 +3,12 @@ import { getRequest } from "@tanstack/react-start/server"
 import { z } from "zod"
 
 import {
+  appIdSchema,
   backupConsistencySchema,
+  backupDownloadFormatSchema,
   backupTargetSchema,
   relayIdSchema,
+  instanceIdSchema,
 } from "@workspace/contracts"
 
 import {
@@ -16,11 +19,7 @@ import {
 import { runOperationPromise } from "@/operations/operation"
 import { requireEligibleResourceUser } from "@/server/auth"
 import {
-  backUpApp,
-  backUpDatabase,
-  backUpInstance,
-  backUpPlatform,
-  backUpResource,
+  backUpTargets,
   cancelBackup as cancelBackupOperation,
   changeBackupExcludes,
   changeBackupLimits,
@@ -42,76 +41,39 @@ import {
   getBackupRunsPageHandler,
 } from "@/server/backups.server"
 
-const instanceBackupInputSchema = z.strictObject({
-  instanceId: z.string().min(1).max(120),
-  maxBytes: z
-    .number()
-    .int()
-    .positive()
-    .max(Number.MAX_SAFE_INTEGER)
-    .nullable()
-    .optional(),
-  mode: z.enum(["full", "incremental"]).optional(),
-  name: z.string().trim().min(1).max(120),
-  relayId: relayIdSchema,
-  storageIds: z.array(z.uuid().nullable()).min(1).max(16),
-})
-
-const databaseBackupInputSchema = z.strictObject({
-  databaseId: z.string().min(1).max(120),
-  maxBytes: z
-    .number()
-    .int()
-    .positive()
-    .max(Number.MAX_SAFE_INTEGER)
-    .nullable()
-    .optional(),
-  name: z.string().trim().min(1).max(120),
-  relayId: relayIdSchema,
-  storageIds: z.array(z.uuid().nullable()).min(1).max(16),
-})
-
-const platformBackupInputSchema = z.strictObject({
-  maxBytes: z
-    .number()
-    .int()
-    .positive()
-    .max(Number.MAX_SAFE_INTEGER)
-    .nullable()
-    .optional(),
-  name: z.string().trim().min(1).max(120),
-  relayId: relayIdSchema,
-  storageIds: z.array(z.uuid().nullable()).min(1).max(16),
-})
-
-// An App's folder, or a volume: one Kiln made, or `<App ID>/<key>` for one
-// an App's Compose project declares.
-const resourceBackupInputSchema = z.strictObject({
-  consistency: backupConsistencySchema.optional(),
-  maxBytes: z
-    .number()
-    .int()
-    .positive()
-    .max(Number.MAX_SAFE_INTEGER)
-    .nullable()
-    .optional(),
-  name: z.string().trim().min(1).max(120),
-  relayId: relayIdSchema,
-  storageIds: z.array(z.uuid().nullable()).min(1).max(16),
-  target: backupTargetSchema.extend({ kind: z.enum(["app", "volume"]) }),
-})
-
-const appIdSchema = z.string().regex(/^[a-f0-9]{40}$/u)
-
 const appBackupsInputSchema = z.strictObject({
   appId: appIdSchema,
   relayId: relayIdSchema,
 })
 
-const createAppBackupsInputSchema = appBackupsInputSchema.extend({
+// Several things chosen together: each a backup of its own, as one run.
+const backupRunInputSchema = z.strictObject({
+  // For the volumes among them.
   consistency: backupConsistencySchema.default("live"),
+  // For those among them that can be incremental.
+  mode: z.enum(["full", "incremental"]).optional(),
   name: z.string().trim().min(1).max(120),
-  storageIds: z.array(z.uuid().nullable()).min(1).max(16),
+  storageIds: z.array(instanceIdSchema.nullable()).min(1).max(16),
+  targets: z
+    .array(
+      z.strictObject({
+        id: z.string().min(1).max(120),
+        kind: z.enum(["database", "instance", "platform", "volume"]),
+        relayId: relayIdSchema,
+      })
+    )
+    .min(1)
+    .max(64)
+    .refine(
+      (targets) =>
+        new Set(
+          targets.map(({ id, kind, relayId }) =>
+            // Kiln's own is one target on a Relay, whatever it is called.
+            [relayId, kind, kind === "platform" ? "" : id].join("\u0000")
+          )
+        ).size === targets.length,
+      { message: "Choose each target once" }
+    ),
 })
 
 const resolveRestoreInputSchema = z.strictObject({
@@ -137,7 +99,7 @@ const renameBackupInputSchema = z.strictObject({
 
 const copyBackupInputSchema = z.strictObject({
   backupId: z.uuid(),
-  storageId: z.uuid(),
+  storageId: instanceIdSchema,
 })
 
 const backupDownloadInputSchema = z.strictObject({
@@ -146,6 +108,8 @@ const backupDownloadInputSchema = z.strictObject({
   afterExport: z.boolean().default(false),
   artifactId: z.uuid().optional(),
   backupId: z.uuid(),
+  // An incremental backup's; left out, its target's usual one.
+  format: backupDownloadFormatSchema.optional(),
   expiresInSeconds: z
     .number()
     .int()
@@ -157,7 +121,12 @@ const backupDownloadInputSchema = z.strictObject({
 
 const backupRestoreInputSchema = z.strictObject({
   backupId: z.uuid(),
+  // Another Relay, for a backup kept in a bucket; omitted, its own.
+  relayId: relayIdSchema.optional(),
   safetyBackup: z.boolean().default(true),
+  // Another resource of the backup's kind to restore into, as when its own
+  // is gone; omitted, the backup's own.
+  targetId: backupTargetSchema.shape.id.optional(),
 })
 
 // A target's retention: the most backups it keeps, the most space they take,
@@ -194,10 +163,13 @@ const backupPolicyInputSchema = z.strictObject({
   target: backupTargetSchema,
 })
 
-export type InstanceBackupInput = z.infer<typeof instanceBackupInputSchema>
-export type DatabaseBackupInput = z.infer<typeof databaseBackupInputSchema>
-export type PlatformBackupInput = z.infer<typeof platformBackupInputSchema>
-export type ResourceBackupInput = z.infer<typeof resourceBackupInputSchema>
+const backupExportStateInputSchema = backupIdInputSchema.extend({
+  format: backupDownloadFormatSchema,
+})
+
+export type BackupExportStateInput = z.infer<
+  typeof backupExportStateInputSchema
+>
 export type BackupIdInput = z.infer<typeof backupIdInputSchema>
 export type BackupRunForQueryInput = z.infer<typeof backupRunForQuerySchema>
 export type BackupRemovalInput = z.infer<typeof backupRemovalInputSchema>
@@ -212,39 +184,7 @@ export type BackupPolicyInput = z.infer<typeof backupPolicyInputSchema>
 // Each server function authenticates, then hands the user to its handler in
 // ./backups.server.
 
-export const createInstanceBackup = createServerFn({ method: "POST" })
-  .validator(instanceBackupInputSchema)
-  .handler(async ({ data }) =>
-    runOperationPromise(backUpInstance, data, {
-      user: await requireEligibleResourceUser(),
-    })
-  )
-
-export const createDatabaseBackup = createServerFn({ method: "POST" })
-  .validator(databaseBackupInputSchema)
-  .handler(async ({ data }) =>
-    runOperationPromise(backUpDatabase, data, {
-      user: await requireEligibleResourceUser(),
-    })
-  )
-
-export const createPlatformBackup = createServerFn({ method: "POST" })
-  .validator(platformBackupInputSchema)
-  .handler(async ({ data }) =>
-    runOperationPromise(backUpPlatform, data, {
-      user: await requireEligibleResourceUser(),
-    })
-  )
-
-export const createResourceBackup = createServerFn({ method: "POST" })
-  .validator(resourceBackupInputSchema)
-  .handler(async ({ data }) =>
-    runOperationPromise(backUpResource, data, {
-      user: await requireEligibleResourceUser(),
-    })
-  )
-
-// An App's backup settings: its folder and the volumes its Compose project
+// An App's backup settings: the volumes its Compose project
 // owns, each with its newest backup, and what it mounts that isn't covered.
 export const getAppBackups = createServerFn({ method: "GET" })
   .validator(appBackupsInputSchema)
@@ -254,11 +194,11 @@ export const getAppBackups = createServerFn({ method: "GET" })
     return getAppBackupsHandler(user, data)
   })
 
-// Backs up an App's folder and owned volumes together.
-export const createAppBackups = createServerFn({ method: "POST" })
-  .validator(createAppBackupsInputSchema)
+// Backs up everything chosen as one run, each a backup of its own.
+export const createBackupRun = createServerFn({ method: "POST" })
+  .validator(backupRunInputSchema)
   .handler(async ({ data }) =>
-    runOperationPromise(backUpApp, data, {
+    runOperationPromise(backUpTargets, data, {
       user: await requireEligibleResourceUser(),
     })
   )
@@ -361,7 +301,7 @@ export const getBackupDownloadUrl = createServerFn({ method: "POST" })
 // How a snapshot's export for download is coming along, polled while it's
 // prepared; downloading it once ready is getBackupDownloadUrl again.
 export const getBackupExportState = createServerFn({ method: "GET" })
-  .validator(backupIdInputSchema)
+  .validator(backupExportStateInputSchema)
   .handler(async ({ data }) =>
     getBackupExportStateHandler(await requireEligibleResourceUser(), data)
   )

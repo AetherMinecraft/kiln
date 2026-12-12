@@ -1,12 +1,15 @@
 import { randomUUID } from "node:crypto"
 
-import { Clock, Effect, Result } from "effect"
+import { Clock, Effect, Exit, Result } from "effect"
 import type { ResultSetHeader, RowDataPacket } from "mysql2/promise"
 import { z } from "zod"
 
 import {
   relayScheduleDeploymentSchema,
+  relayScheduleOverviewSchema,
+  SCHEDULED_APP_BACKUP_GROUP_MAX,
   scheduleActionAppliesToTarget,
+  scheduledAppBackupGroup,
   scheduleTargetKey,
   scheduleActionSchema,
   scheduleDefinitionSchema,
@@ -19,10 +22,7 @@ import {
 } from "@workspace/contracts/schedules"
 
 import { prepareResticRepositoryLocation } from "@/backups/destinations"
-import {
-  backupObjectKeyPrefix,
-  loadBackupStorageCredentialEffect,
-} from "@/backups/destinations/s3"
+import { repositoryRecoveryPasswords } from "@/effect/backup-passwords"
 import {
   ensureBackupRepositoryEffect,
   scheduledBackupAdmissionEffect,
@@ -37,8 +37,15 @@ import { databaseTable } from "@/lib/database-config"
 import { publishRealtimeChange } from "@/lib/realtime-source.server"
 import { relayRpc } from "@/lib/relay-connection"
 import { listPersistedRelays, type PersistedRelay } from "@/lib/relay-registry"
-import { appTargets, readRelayVolumes } from "@/server/app-backups.server"
-import type { RelayVolumes } from "@workspace/contracts"
+import {
+  readRelayVolumes,
+  scheduledAppTargets,
+} from "@/server/app-backups.server"
+import {
+  backupTargetSupportsIncremental,
+  type BackupTargetKind,
+  type RelayVolumes,
+} from "@workspace/contracts"
 import { defaultKilnBackupsSettingId } from "@/migrations/0024_default_kiln_backups"
 
 // Saving schedules and handing them to their Relays, shared by the schedule
@@ -57,15 +64,14 @@ export function insertSchedule(
     yield* refuseResourcesBeingDeleted(transaction, schedule.targets)
     yield* transaction.execute(
       `INSERT INTO ${databaseTable("schedule")}
-         (id, name, cron_expression, timezone, enabled,
+         (id, name, cron_expression, enabled,
           continue_on_failure, revision, created_by, created_at,
           updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         schedule.id,
         schedule.name,
         schedule.cron,
-        schedule.timezone,
         schedule.enabled,
         schedule.continueOnFailure === true,
         schedule.revision,
@@ -122,7 +128,6 @@ export async function seedDefaultKilnBackupSchedule(): Promise<string | null> {
     name: "Kiln backups",
     revision: 1,
     targets: [{ id: relayId, kind: "relay", name: "Kiln", relayId }],
-    timezone: "UTC",
   })
   const owner = await runAppEffect(
     "schedules.seedKilnBackups",
@@ -253,6 +258,35 @@ export function insertScheduleParts(
   })
 }
 
+/** Marks each Relay a saved schedule reaches, or did, as owed it. */
+export const oweSchedule = Effect.fnUntraced(function* (
+  transaction: DatabaseTransaction,
+  owed: {
+    readonly now: number
+    readonly relayIds: Iterable<string>
+    readonly revision: number
+    readonly scheduleId: string
+  }
+) {
+  for (const relayId of owed.relayIds) {
+    yield* transaction.execute(
+      `INSERT INTO ${databaseTable("schedule_deployment")}
+         (schedule_id, relay_id, desired_revision, status, created_at,
+          updated_at)
+       VALUES (?, ?, ?, 'pending', ?, ?)
+       ON DUPLICATE KEY UPDATE
+         status = IF(VALUES(desired_revision) >= desired_revision,
+           'pending', status),
+         last_error = IF(VALUES(desired_revision) >= desired_revision,
+           NULL, last_error),
+         desired_revision = GREATEST(desired_revision,
+           VALUES(desired_revision)),
+         updated_at = VALUES(updated_at)`,
+      [owed.scheduleId, relayId, owed.revision, owed.now, owed.now]
+    )
+  }
+})
+
 export function groupRows<TRow>(
   rows: ReadonlyArray<TRow>,
   key: (row: TRow) => string
@@ -273,7 +307,7 @@ export function jsonValue(value: unknown): unknown {
 
 export async function deploySchedule(
   schedule: ScheduleDefinition,
-  subject: string
+  subject?: string
 ) {
   const relays = new Map(
     (await listPersistedRelays()).map((relay) => [relay.id, relay])
@@ -322,8 +356,7 @@ export async function deployScheduleToRelay(
             await scheduleOwner(schedule.id),
             relay
           ),
-          // Older Relays reject unknown keys, so only send the option when on.
-          ...(schedule.continueOnFailure ? { continueOnFailure: true } : {}),
+          continueOnFailure: schedule.continueOnFailure === true,
           cron: schedule.cron,
           enabled: schedule.enabled,
           generation,
@@ -331,7 +364,6 @@ export async function deployScheduleToRelay(
           name: schedule.name,
           revision: schedule.revision,
           targets: [...targets],
-          timezone: schedule.timezone,
         }
         const result = relayScheduleDeploymentSchema.parse(
           await relayRpc(relay, "schedule.apply", projection, 15_000, subject)
@@ -405,41 +437,71 @@ async function prepareRelayScheduleActions(
   owner: string | null,
   relay: PersistedRelay
 ): Promise<Array<RelayScheduleAction>> {
-  // An App's backup is of its folder and the volumes it owns, as the Relay
-  // lists them now; asked once for every App the schedule backs up.
+  // An App's backup is of the volumes it uses, as the Relay lists them
+  // now; asked once for every App the schedule backs up.
   let listing: Promise<RelayVolumes> | null = null
-  const members = async (target: ScheduleTarget) => {
-    if (target.kind !== "app") return [target]
-    listing ??= readRelayVolumes(relay, owner ?? undefined)
-    return appTargets(target.id, await listing).map(
-      ({ id, kind }): BackupMember => ({
-        id,
-        kind,
-        relayId: target.relayId,
-        ...(kind === "volume" ? { appId: target.id } : {}),
+  const planned = new Map<string, Promise<TargetMembers>>()
+  const membersOf = (target: ScheduleTarget) => {
+    if (target.kind !== "app") {
+      return Promise.resolve({
+        appId: null,
+        members: [
+          { id: target.id, kind: target.kind, relayId: target.relayId },
+        ],
+        refusal: null,
       })
-    )
+    }
+    const known = planned.get(target.id)
+    if (known) return known
+    const made = (async (): Promise<TargetMembers> => {
+      listing ??= readRelayVolumes(relay, owner ?? undefined)
+      const { missing, targets: taken } = await scheduledAppTargets(
+        relay.id,
+        target.id,
+        await listing
+      )
+      // A volume it mounts that its Relay doesn't have is sent all the
+      // same, refused: it carries why none of the App's backups run.
+      return {
+        appId: target.id,
+        members: [...taken.map(({ id }) => id), ...missing].map((id) => ({
+          id,
+          kind: "volume" as const,
+          relayId: target.relayId,
+        })),
+        refusal:
+          missing[0] === undefined
+            ? null
+            : `A volume this App mounts is missing on its Relay (${missing[0].slice(0, 8)})`,
+      }
+    })()
+    planned.set(target.id, made)
+    return made
   }
   return Effect.runPromise(
     Effect.forEach(
       actions.map((action) => forRelayTargets(action, targets)),
       (action): Effect.Effect<RelayScheduleAction, unknown> => {
         if (action.type !== "backup") return Effect.succeed(action)
-        return Effect.forEach(
-          targets,
-          (target) =>
-            !scheduleActionAppliesToTarget(action, target)
-              ? Effect.succeed([])
-              : promiseEffect(async () =>
-                  Promise.all(
-                    (await members(target)).map((member) =>
-                      scheduledBackupExecution(action, member, owner)
-                    )
-                  )
+        return promiseEffect(async () => {
+          const taken = await Promise.all(
+            targets
+              .filter((target) => scheduleActionAppliesToTarget(action, target))
+              .map(membersOf)
+          )
+          return stepManifest(taken)
+        }).pipe(
+          Effect.flatMap((members) =>
+            Effect.forEach(
+              members,
+              ({ member, refusal }) =>
+                promiseEffect(() =>
+                  scheduledBackupExecution(action, member, owner, refusal)
                 ),
-          { concurrency: scheduleReconciliationConcurrency }
-        ).pipe(
-          Effect.map((executions) => ({ ...action, executions: executions.flat() }))
+              { concurrency: scheduleReconciliationConcurrency }
+            )
+          ),
+          Effect.map((executions) => ({ ...action, executions }))
         )
       },
       { concurrency: 1 }
@@ -447,22 +509,118 @@ async function prepareRelayScheduleActions(
   )
 }
 
+// What a schedule's target backs up, and why it can't be, when Hearth
+// already knows: an App's backup that would run short.
+interface TargetMembers {
+  /** The App it is, when it is one. */
+  appId: string | null
+  members: ReadonlyArray<BackupMember>
+  refusal: string | null
+}
+
+/**
+ * What one backup step backs up on a Relay, each thing once: a game
+ * server, a database or Kiln itself, and each volume once, whether the
+ * step names it as a target or takes it for an App that uses it, however
+ * many of the step's Apps do, naming them all. Apps that share a volume
+ * are backed up together (`scheduledAppBackupGroup`), so what refuses one
+ * of them refuses each, as does being more than one run takes. A volume
+ * target one of them uses is backed up with them, as part of their batch;
+ * one none of them uses is backed up alone.
+ */
+function stepManifest(
+  targets: ReadonlyArray<TargetMembers>
+): Array<{ member: BackupMember; refusal: string | null }> {
+  const volumes = new Map<string, BackupMember & { appIds: Array<string> }>()
+  const own: Array<{ appId: string | null; member: BackupMember }> = []
+  for (const { appId, members } of targets) {
+    for (const member of members) {
+      if (member.kind !== "volume") {
+        own.push({ appId, member })
+        continue
+      }
+      const known = volumes.get(member.id) ?? { ...member, appIds: [] }
+      if (appId !== null) known.appIds.push(appId)
+      volumes.set(member.id, known)
+    }
+  }
+  const shared = [...volumes.values()].map(
+    ({ appIds, ...volume }): BackupMember =>
+      appIds.length === 0 ? volume : { ...volume, appIds: [...appIds].sort() }
+  )
+  const executions = [
+    ...own.map(({ member }) => ({
+      targetId: member.id,
+      targetKind: member.kind,
+    })),
+    ...shared.map((volume) => ({
+      ...(volume.appIds ? { appIds: volume.appIds } : {}),
+      targetId: volume.id,
+      targetKind: volume.kind,
+    })),
+  ]
+  const refused = new Map<string, string | null>()
+  const refusalOf = (appId: string) => {
+    if (refused.has(appId)) return refused.get(appId) ?? null
+    const group = scheduledAppBackupGroup(executions, appId)
+    const why =
+      targets.find(
+        (target) =>
+          target.appId !== null &&
+          target.refusal !== null &&
+          group.apps.includes(target.appId)
+      )?.refusal ??
+      // One run takes so many backups, and names so many Apps on each.
+      (group.executions.length > SCHEDULED_APP_BACKUP_GROUP_MAX
+        ? `It shares volumes with other Apps of this step: together they are ${group.executions.length} backups, more than the ${SCHEDULED_APP_BACKUP_GROUP_MAX} one run takes`
+        : group.apps.length > SCHEDULED_APP_BACKUP_GROUP_MAX
+          ? `It shares volumes with other Apps of this step: together they are ${group.apps.length} Apps, more than the ${SCHEDULED_APP_BACKUP_GROUP_MAX} one run takes`
+          : null)
+    for (const id of group.apps) refused.set(id, why)
+    return why
+  }
+  return [
+    ...own.map(({ appId, member }) => ({
+      member,
+      refusal: appId === null ? null : refusalOf(appId),
+    })),
+    ...shared.map((member) => ({
+      member,
+      refusal: member.appIds ? refusalOf(member.appIds[0]!) : null,
+    })),
+  ]
+}
+
 async function scheduledBackupExecution(
   action: Extract<ScheduleAction, { type: "backup" }>,
   target: BackupMember,
-  owner: string | null
+  owner: string | null,
+  /** Why it doesn't run, known before it is admitted. */
+  refused: string | null = null
 ) {
   const targetKind = target.kind === "relay" ? "platform" : target.kind
+  const mode = backupTargetSupportsIncremental(targetKind)
+    ? action.mode
+    : "full"
   const execution = {
-    ...(target.appId ? { appId: target.appId } : {}),
-    mode: action.mode,
+    ...(target.appIds ? { appIds: [...target.appIds] } : {}),
+    mode,
     targetId: target.id,
     targetKind: target.kind,
+  }
+  if (refused !== null) {
+    return {
+      ...execution,
+      destination: null,
+      maxBytes: null,
+      refusal: refused,
+      repositoryId: null,
+    }
   }
   const admission = await runAppEffect(
     "schedules.backupAdmission",
     scheduledBackupAdmissionEffect({
-      mode: action.mode,
+      mode,
       owner,
       relayId: target.relayId,
       storageId:
@@ -482,10 +640,10 @@ async function scheduledBackupExecution(
       repositoryId: null,
     }
   }
-  if (action.mode === "full") {
+  if (mode === "full") {
     return {
       ...execution,
-      destination: await scheduledFullBackupDestination(action, target),
+      destination: scheduledFullBackupDestination(action),
       maxBytes: admission.maxBytes,
       refusal: null,
       repositoryId: null,
@@ -493,7 +651,8 @@ async function scheduledBackupExecution(
   }
   const { repositoryId, ...destination } = await scheduledResticDestination(
     action,
-    target
+    target,
+    targetKind
   )
   return {
     ...execution,
@@ -543,54 +702,112 @@ function forRelayTargets(
 
 /**
  * What one of a backup step's executions backs up: a schedule's target, or
- * an App's folder or a volume it owns, admitted each as a manual backup of
- * it would be.
+ * a volume its Apps use, admitted each as a manual backup of it would be.
  */
 interface BackupMember {
-  readonly appId?: string
+  /** For a volume: the step's Apps whose backups take it. */
+  readonly appIds?: ReadonlyArray<string>
   readonly id: string
-  readonly kind: Exclude<ScheduleTarget["kind"], "app"> | "app" | "volume"
+  readonly kind: Exclude<ScheduleTarget["kind"], "app"> | "volume"
   readonly relayId: string
 }
 
-async function scheduledFullBackupDestination(
-  action: Extract<ScheduleAction, { type: "backup" }>,
-  target: BackupMember
+// Where a full backup goes, as the Relay is told: its own disk, or a
+// bucket, of which it is told nothing. Hearth keeps a bucket's keys, and
+// takes each backup there when the Relay says it is due
+// (`takeScheduledBucketBackups`).
+function scheduledFullBackupDestination(
+  action: Extract<ScheduleAction, { type: "backup" }>
 ) {
-  if (action.destination.kind === "local") {
-    return { kind: "local" as const }
-  }
-  const storage = await runAppEffect(
-    "schedules.loadBackupStorageCredential",
-    loadBackupStorageCredentialEffect(action.destination.storageId)
+  return action.destination.kind === "local"
+    ? { kind: "local" as const }
+    : { kind: "s3" as const }
+}
+
+/**
+ * A schedule's step that sends full backups to a bucket, as a Relay runs it
+ * now: of what was asked for, what it backs up there, each admitted or
+ * refused as Hearth would send it. Null when the schedule has no such step
+ * for that Relay. Only the asked targets are admitted, so a step of many
+ * game servers, each asking for its own, isn't admitted whole every time;
+ * volumes take the step's Apps with them, whose use of one decides it.
+ */
+export async function scheduledBucketBackupStep(
+  scheduleId: string,
+  actionId: string,
+  /** The revision the run was started with; another is "stale". */
+  revision: number,
+  relay: PersistedRelay,
+  asked: ReadonlyArray<{ targetId: string; targetKind: string }>
+) {
+  const [[schedules], [actions], [targets]] = await Promise.all([
+    databasePool.query<ScheduleRow[]>(
+      `SELECT id, name, created_by, revision
+         FROM ${databaseTable("schedule")}
+        WHERE id = ? AND deleted_at IS NULL`,
+      [scheduleId]
+    ),
+    databasePool.query<ScheduleActionRow[]>(
+      `SELECT id, schedule_id, position, action_type, action_config
+         FROM ${databaseTable("schedule_action")}
+        WHERE schedule_id = ? AND id = ?`,
+      [scheduleId, actionId]
+    ),
+    databasePool.query<ScheduleTargetRow[]>(
+      `SELECT schedule_id, relay_id, target_kind, target_id, target_name
+         FROM ${databaseTable("schedule_target")}
+        WHERE schedule_id = ? AND relay_id = ?`,
+      [scheduleId, relay.id]
+    ),
+  ])
+  const schedule = schedules[0]
+  // Refused before what it backs up is read, which may ask the Relay.
+  if (schedule && schedule.revision !== revision) return "stale" as const
+  const stored = scheduleActionSchema.safeParse(
+    jsonValue(actions[0]?.action_config)
   )
-  if (!storage || !storage.enabled || storage.deleting) {
-    throw new Error("Backup destination is unavailable")
+  if (!schedule || targets.length === 0 || !stored.success) return null
+  const action = stored.data
+  if (
+    action.type !== "backup" ||
+    action.destination.kind !== "storage"
+  ) {
+    return null
   }
-  const installationId = kilnInstallationId()
-  const targetKind = target.kind === "relay" ? "platform" : target.kind
-  return {
-    accessKeyId: storage.accessKeyId,
-    allowPrivateNetwork: storage.allowPrivateNetwork,
-    bucket: storage.bucket,
-    endpoint: storage.endpoint,
-    forcePathStyle: storage.forcePathStyle,
-    kind: "s3" as const,
-    objectKeyPrefix: backupObjectKeyPrefix({
-      installationId,
-      objectPrefix: storage.objectPrefix,
-      relayId: target.relayId,
-      targetId: targetKind === "platform" ? installationId : target.id,
-      targetKind,
-    }),
-    region: storage.region,
-    secretAccessKey: storage.secretAccessKey,
-  }
+  const named = new Set(
+    asked.map(({ targetId, targetKind }) => `${targetKind}:${targetId}`)
+  )
+  const volumes = asked.some(({ targetKind }) => targetKind === "volume")
+  const [step] = await prepareRelayScheduleActions(
+    [action],
+    targets
+      .filter(
+        ({ target_id: id, target_kind: kind }) =>
+          named.has(`${kind}:${id}`) ||
+          (volumes && (kind === "app" || kind === "volume"))
+      )
+      .map((target) => ({
+        id: target.target_id,
+        kind: target.target_kind,
+        name: target.target_name,
+        relayId: target.relay_id,
+      })),
+    schedule.created_by,
+    relay
+  )
+  return step?.type === "backup"
+    ? {
+        action: step,
+        scheduleName: schedule.name,
+        storageId: action.destination.storageId,
+      }
+    : null
 }
 
 async function scheduledResticDestination(
   action: Extract<ScheduleAction, { type: "backup" }>,
-  target: BackupMember
+  target: BackupMember,
+  targetKind: BackupTargetKind
 ) {
   const storageId =
     action.destination.kind === "storage" ? action.destination.storageId : null
@@ -600,13 +817,14 @@ async function scheduledResticDestination(
       relayId: target.relayId,
       storageId,
       targetId: target.id,
+      targetKind,
     })
   )
   const location = await runAppEffect(
     "schedules.prepareBackupRepository",
     Effect.suspend(() =>
       prepareResticRepositoryLocation({
-        objectPrefix: repository.objectPrefix,
+        repositoryId: repository.id,
         requireEnabled: true,
         storageId: repository.storageId,
       })
@@ -614,6 +832,10 @@ async function scheduledResticDestination(
   )
   return {
     kind: "restic" as const,
+    recoveryPasswords: await runAppEffect(
+      "schedules.recoveryPasswords",
+      repositoryRecoveryPasswords(repository)
+    ),
     repository: location,
     repositoryId: repository.id,
     repositoryPassword: repository.password,
@@ -707,7 +929,6 @@ export interface ScheduleRow extends RowDataPacket {
   id: string
   name: string
   revision: number
-  timezone: string
   updated_at: number
 }
 
@@ -743,27 +964,54 @@ export interface ScheduleRunRow extends RowDataPacket {
   schedule_id: string
 }
 
+/**
+ * Every schedule with its actions and targets, from one snapshot: an edit
+ * between the reads would pair a definition with another revision's parts.
+ */
+function readScheduleDefinitions() {
+  return Effect.runPromise(
+    Effect.acquireUseRelease(
+      promiseEffect(() => databasePool.getConnection()),
+      (connection) =>
+        promiseEffect(async () => {
+          // For this transaction, whatever the server's default is.
+          await connection.query(
+            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+          )
+          await connection.query("START TRANSACTION WITH CONSISTENT SNAPSHOT")
+          const schedules = await connection.query<ScheduleRow[]>(
+            `SELECT id, name, cron_expression, enabled,
+                    continue_on_failure, revision, created_by, created_at,
+                    updated_at
+               FROM ${databaseTable("schedule")}
+              WHERE deleted_at IS NULL
+              ORDER BY updated_at DESC, id DESC`
+          )
+          const actions = await connection.query<ScheduleActionRow[]>(
+            `SELECT id, schedule_id, position, action_type, action_config
+               FROM ${databaseTable("schedule_action")}
+              ORDER BY schedule_id, position`
+          )
+          const targets = await connection.query<ScheduleTargetRow[]>(
+            `SELECT schedule_id, relay_id, target_kind, target_id, target_name
+               FROM ${databaseTable("schedule_target")}
+              ORDER BY schedule_id, relay_id, target_kind, target_name`
+          )
+          await connection.query("COMMIT")
+          return [schedules, actions, targets] as const
+        }),
+      (connection, exit) =>
+        Effect.sync(() =>
+          Exit.isSuccess(exit) ? connection.release() : connection.destroy()
+        )
+    )
+  )
+}
+
 export async function loadSchedules() {
-  const [scheduleRows, actionRows, targetRows, deploymentRows, runRows] =
+  const [[scheduleRows, actionRows, targetRows], deploymentRows, runRows] =
     await Promise.all([
-      databasePool.query<ScheduleRow[]>(
-        `SELECT id, name, cron_expression, timezone, enabled,
-                continue_on_failure, revision, created_by, created_at,
-                updated_at
-           FROM ${databaseTable("schedule")}
-          WHERE deleted_at IS NULL
-          ORDER BY updated_at DESC, id DESC`
-      ),
-      databasePool.query<ScheduleActionRow[]>(
-        `SELECT id, schedule_id, position, action_type, action_config
-           FROM ${databaseTable("schedule_action")}
-          ORDER BY schedule_id, position`
-      ),
-      databasePool.query<ScheduleTargetRow[]>(
-        `SELECT schedule_id, relay_id, target_kind, target_id, target_name
-           FROM ${databaseTable("schedule_target")}
-          ORDER BY schedule_id, relay_id, target_kind, target_name`
-      ),
+      readScheduleDefinitions(),
       databasePool.query<ScheduleDeploymentRow[]>(
         `SELECT schedule_id, relay_id, desired_revision,
                 acknowledged_revision, status, next_run_at, last_error
@@ -800,7 +1048,6 @@ export async function loadSchedules() {
         name: target.target_name,
         relayId: target.relay_id,
       })),
-      timezone: row.timezone,
     })
     return {
       ...definition,
@@ -864,6 +1111,64 @@ export function deliverPendingSchedules(): void {
 export async function stopScheduleDeliveries(): Promise<void> {
   deliveriesStopped = true
   await Promise.all(deliveries)
+}
+
+/**
+ * Marks as owed the schedules a Relay took but no longer has, as one restored
+ * or rebuilt from scratch has none, for `redeployUnacknowledgedSchedules` to
+ * send. A Relay that can't be asked is asked by the next sweep.
+ */
+export async function oweLostSchedules(): Promise<void> {
+  const [rows] = await databasePool.query<
+    Array<{ relay_id: string; schedule_id: string } & RowDataPacket>
+  >(
+    `SELECT deployment.relay_id, deployment.schedule_id
+       FROM ${databaseTable("schedule_deployment")} deployment
+       JOIN ${databaseTable("schedule")} schedule
+         ON schedule.id = deployment.schedule_id
+      WHERE deployment.status = 'applied' AND schedule.deleted_at IS NULL
+        AND EXISTS (
+          SELECT 1 FROM ${databaseTable("schedule_target")} target
+           WHERE target.schedule_id = deployment.schedule_id
+             AND target.relay_id = deployment.relay_id
+        )`
+  )
+  const taken = groupRows(rows, (row) => row.relay_id)
+  const relays = (await listPersistedRelays()).filter(
+    (relay) => relay.enabled && taken.has(relay.id)
+  )
+  await Effect.runPromise(
+    Effect.forEach(
+      relays,
+      (relay) =>
+        promiseEffect(async () => {
+          const scheduleIds = (taken.get(relay.id) ?? []).map(
+            (row) => row.schedule_id
+          )
+          const { deployments } = relayScheduleOverviewSchema.parse(
+            await relayRpc(
+              relay,
+              "schedule.overview",
+              { history: false, scheduleIds },
+              15_000
+            )
+          )
+          const had = new Set(
+            deployments.map((deployment) => deployment.scheduleId)
+          )
+          const lost = scheduleIds.filter((id) => !had.has(id))
+          if (lost.length === 0) return
+          await databasePool.query(
+            `UPDATE ${databaseTable("schedule_deployment")}
+                SET status = 'pending', updated_at = ?
+              WHERE relay_id = ? AND schedule_id IN (?)
+                AND status = 'applied'`,
+            [Date.now(), relay.id, lost]
+          )
+        }).pipe(Effect.ignore),
+      { concurrency: scheduleReconciliationConcurrency, discard: true }
+    )
+  )
 }
 
 /**

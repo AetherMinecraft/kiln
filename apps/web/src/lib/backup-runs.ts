@@ -1,6 +1,8 @@
 import {
+  appIdSchema,
   backupTargetKindSchema,
   backupTargetSchema,
+  relayIdSchema,
   type BackupTargetKind,
 } from "@workspace/contracts"
 import { z } from "zod"
@@ -19,16 +21,16 @@ const backupRunTargetKindSchema = backupTargetKindSchema
 export const backupRunScopeSchema = z.union([
   z.strictObject({
     kind: backupRunTargetKindSchema,
-    relayId: z.string().min(1).max(43),
+    relayId: relayIdSchema,
     targetId: backupTargetSchema.shape.id,
   }),
   z.strictObject({ kind: backupRunTargetKindSchema }),
 ])
 
-/** What one App owns or uses: its folder, its own volumes, and Kiln volumes. */
+/** What one App owns or uses: its own volumes and Kiln volumes. */
 export const backupRunAppSchema = z.strictObject({
-  appId: z.string().regex(/^[a-f0-9]{40}$/u),
-  relayId: z.string().min(1).max(43),
+  appId: appIdSchema,
+  relayId: relayIdSchema,
 })
 
 export const backupRunsQuerySchema = z.strictObject({
@@ -51,6 +53,8 @@ export interface BackupRunOrderKey {
 
 export interface BackupRunArtifact {
   bytes: number | null
+  /** Uploaded by its Relay, and waiting for Hearth to see it in the bucket. */
+  checking: boolean
   checksumSha256: string | null
   error: string | null
   /** Why this copy failed, when the Relay could tell; see `backupFailureCodes`. */
@@ -70,12 +74,12 @@ export interface BackupRun {
     | "restic_snapshot"
     | "tar_archive"
   backupMode: "full" | "incremental"
-  /** The backups started with it, as an App's folder's and volumes' are. */
+  /** The backups started with it, as an App's volumes are. */
   batchId: string | null
   bytes: number | null
   checksumSha256: string | null
   completedAt: string | null
-  /** An App's folder or a volume: taken live, or with what uses it stopped. */
+  /** A volume: taken live, or with what uses it stopped. */
   consistency: "live" | "stopped" | null
   createdAt: string
   filename: string | null

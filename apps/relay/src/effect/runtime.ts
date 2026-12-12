@@ -5,9 +5,14 @@ import { Headers, HttpTraceContext } from "effect/http"
 
 import { loadOrCreateRelayIdentity } from "./identity.js"
 import { makeRelayStateLayer, RelayStateStore } from "./state.js"
-import { relayBuildCommit, relayBuildVersion } from "../build-info.js"
+import {
+  relayBuildCommit,
+  relayBuildVersion,
+  relayReleaseBuild,
+} from "../build-info.js"
 import { relayStateDatabasePath, type RelayConfig } from "../config.js"
 import { savedInstallationId } from "../installation.js"
+import { platformInstallAttributes } from "../platform-state.js"
 
 declare const __KILN_TELEMETRY_DEFAULTS__: Telemetry.TelemetryDefaults
 
@@ -21,12 +26,15 @@ const telemetryDefaults: Telemetry.TelemetryDefaults =
 let runtime: ManagedRuntime.ManagedRuntime<RelayStateStore, unknown> | null =
   null
 
-export function initializeRelayRuntime(config: RelayConfig): void {
+export function initializeRelayRuntime(
+  config: RelayConfig,
+  environment: Telemetry.TelemetryEnvironment
+): void {
   if (runtime) return
   // The installation ID and Relay name are the ones saved when the Relay
   // starts; changes to either are reported from the next start. Relays of one
-  // installation are told apart by their ID, the fingerprint Hearth knows
-  // them by, which never changes.
+  // installation are told apart by their instance ID, which Hearth knows
+  // them by and never changes.
   const telemetry = Layer.unwrap(
     Effect.gen(function* () {
       const installationId = config.installationIdConfigured
@@ -38,26 +46,28 @@ export function initializeRelayRuntime(config: RelayConfig): void {
       const identity = yield* loadOrCreateRelayIdentity(config).pipe(
         Effect.orElseSucceed(() => null)
       )
+      const install = yield* platformInstallAttributes(config)
       return Telemetry.layer(
         {
           serviceName: "relay",
           serviceVersion: relayBuildVersion,
+          releaseBuild: relayReleaseBuild,
+          installationId,
           attributes: {
             ...(relayBuildCommit
               ? { "vcs.ref.head.revision": relayBuildCommit }
               : {}),
-            ...(installationId
-              ? { "kiln.installation_id": installationId }
-              : {}),
+            ...install,
             ...(identity
               ? {
-                  "service.instance.id": identity.fingerprint,
+                  "service.instance.id": identity.id,
                   "kiln.relay.name": identity.name,
                 }
               : {}),
           },
         },
-        telemetryDefaults
+        telemetryDefaults,
+        environment
       )
     })
   )

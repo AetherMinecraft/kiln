@@ -2,7 +2,6 @@ import * as React from "react"
 import {
   Archive,
   Check,
-  ChevronsUpDown,
   Cloud,
   CirclePause,
   HardDrive,
@@ -10,6 +9,7 @@ import {
   Radio,
 } from "lucide-react"
 
+import { backupTargetSupportsIncremental } from "@workspace/contracts"
 import { Button } from "@workspace/ui/components/button"
 import {
   Dialog,
@@ -20,32 +20,26 @@ import {
   DialogTitle,
 } from "@workspace/ui/components/dialog"
 import { Input } from "@workspace/ui/components/input"
+import { cn } from "@workspace/ui/lib/utils"
 
 import {
-  DrawerPopover,
-  DrawerPopoverContent,
-  DrawerPopoverTrigger,
-} from "@/components/drawer-popover"
-import {
-  InstancePickerContent,
-  type InstancePickerItem,
-} from "@/components/instance-picker"
-import { InstanceCard } from "@/components/instance-card"
+  TargetPicker,
+  type PickerGroup,
+  type PickerTarget,
+} from "@/components/target-picker"
 import { timestampedBackupName } from "@/lib/backup-name"
 import { notALoginField } from "@/lib/not-a-login-field"
 
-export interface BackupConfigurationTarget {
-  id: string
-  key: string
-  consistencyChoice?: {
-    stoppedDescription?: string | undefined
-    stoppedUnavailable: string | null
-  }
-  kind: "app" | "volume" | "database" | "instance" | "platform"
-  name: string
-  description?: string
-  relayId: string
-  relayName: string
+export interface BackupConfigurationTarget extends PickerTarget {
+  consistencyChoice?: ConsistencyChoice
+}
+
+/** Whether a backup offers being taken live or stopped. */
+interface ConsistencyChoice {
+  /** What stopping it does, when it's more than one target's. */
+  stoppedDescription?: string | undefined
+  /** Why it can't be stopped, as without permission to stop its Apps. */
+  stoppedUnavailable: string | null
 }
 
 export interface BackupConfiguration {
@@ -54,8 +48,12 @@ export interface BackupConfiguration {
   destinationKeys: ReadonlyArray<string>
   mode: "full" | "incremental"
   name: string
-  targetKey?: string
+  /** What was chosen to back up, where the dialog offers targets. */
+  targetKeys: ReadonlyArray<string>
 }
+
+/** As many targets as one run takes. */
+const MAX_TARGETS = 64
 
 interface BackupStorageOption {
   deleting: boolean
@@ -65,61 +63,103 @@ interface BackupStorageOption {
   ownerUserId: string | null
 }
 
-export function BackupConfigurationDialog({
-  allowIncremental,
-  consistencyChoice: fixedConsistencyChoice,
-  description = "Relay runs this job in its single durable queue. Servers remain online while their data is archived.",
-  error,
-  initialConsistency = "live",
-  initialDestinationKeys,
-  initialMode = "incremental",
-  initialName,
-  initialTargetKey,
-  onOpenChange,
-  onSubmit,
-  open,
-  pending = false,
-  showTarget = true,
-  singleDestination = false,
-  storage,
-  submitLabel,
-  targets,
-  title,
-}: {
-  allowIncremental?: boolean
+interface BackupConfigurationFormProps {
   /**
-   * An App's or a volume's backup, always a full archive, offers taking it
-   * live or with what uses it stopped, in place of the mode.
+   * Whether what is chosen is offered live or stopped, in place of the mode:
+   * by default, as the volumes among it are.
    */
-  consistencyChoice?: {
-    /** What stopping it does, when it's more than one target's. */
-    stoppedDescription?: string
-    /** Why it can't be stopped, as without permission to manage its Apps. */
-    stoppedUnavailable: string | null
-  }
+  consistencyChoiceFor?: (
+    chosen: ReadonlyArray<BackupConfigurationTarget>
+  ) => ConsistencyChoice | undefined
   description?: React.ReactNode
   error?: string
+  /** Rows that stand for several of `targets`: Apps and groups. */
+  groups?: ReadonlyArray<PickerGroup>
   initialConsistency?: "live" | "stopped"
   initialDestinationKeys?: ReadonlyArray<string>
   initialMode?: "full" | "incremental"
   initialName?: string
-  initialTargetKey?: string
-  onOpenChange: (open: boolean) => void
+  /**
+   * The targets chosen as it opens, as what the page is looking at. Left
+   * unsaid, the only target there is, if there is only one.
+   */
+  initialTargetKeys?: ReadonlyArray<string> | undefined
   onSubmit: (configuration: BackupConfiguration) => void
-  open: boolean
   pending?: boolean
-  showTarget?: boolean
   singleDestination?: boolean
   storage: ReadonlyArray<BackupStorageOption>
   submitLabel?: string
   targets: ReadonlyArray<BackupConfigurationTarget>
+  /** Off leaves the targets to whoever opened it. */
+  showTargets?: boolean
+  /**
+   * A step of a schedule, which backs up any of the schedule's targets,
+   * however many, or none.
+   */
+  step?: boolean
+  /** Beneath the targets, for the keys chosen. */
+  targetsNote?: (chosen: ReadonlyArray<string>) => React.ReactNode
   title: string
+}
+
+export function BackupConfigurationDialog({
+  onOpenChange,
+  open,
+  ...form
+}: BackupConfigurationFormProps & {
+  onOpenChange: (open: boolean) => void
+  open: boolean
 }) {
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent
+        className={cn(
+          "sm:max-w-xl",
+          // What is chosen adds and removes options below it. Its top stays
+          // where it would be at its tallest, so it grows downward and the
+          // list of targets, open beneath its field, never moves.
+          form.showTargets !== false &&
+            "top-[max(1rem,calc(50dvh-18.25rem))] max-h-[calc(100dvh-1rem-max(1rem,calc(50dvh-18.25rem)))] translate-y-0"
+        )}
+      >
+        <BackupConfigurationForm
+          {...form}
+          onCancel={() => onOpenChange(false)}
+        />
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+// Mounted only while the dialog is open, so each opening starts afresh.
+function BackupConfigurationForm({
+  consistencyChoiceFor = chosenConsistencyChoice,
+  description = "Relay runs this job in its single durable queue. Servers remain online while their data is archived.",
+  error,
+  groups = noGroups,
+  initialConsistency = "live",
+  initialDestinationKeys,
+  initialMode = "incremental",
+  initialName,
+  initialTargetKeys,
+  onCancel,
+  onSubmit,
+  pending = false,
+  showTargets = true,
+  singleDestination = false,
+  step = false,
+  storage,
+  submitLabel,
+  targets,
+  targetsNote,
+  title,
+}: BackupConfigurationFormProps & { onCancel: () => void }) {
   const [name, setName] = React.useState(
     () => initialName ?? timestampedBackupName("manual")
   )
-  const [targetKeyValue, setTargetKeyValue] = React.useState(() =>
-    initialBackupTargetKey(targets, initialTargetKey)
+  const [selectedKeys, setSelectedKeys] = React.useState(
+    (): ReadonlyArray<string> =>
+      initialTargetKeys ?? (targets.length === 1 ? [targets[0]!.key] : [])
   )
   const [destinationKeys, setDestinationKeys] = React.useState<Array<string>>(
     () => [...(initialDestinationKeys ?? ["local"])]
@@ -128,28 +168,54 @@ export function BackupConfigurationDialog({
   const [consistency, setConsistency] = React.useState<"live" | "stopped">(
     initialConsistency
   )
-  const target = showTarget
-    ? targets.find((candidate) => candidate.key === targetKeyValue)
-    : undefined
-  const consistencyChoice = showTarget
-    ? target?.consistencyChoice
-    : fixedConsistencyChoice
+  const selectedKeySet = React.useMemo(
+    () => new Set(selectedKeys),
+    [selectedKeys]
+  )
+  // What is chosen, in the order it is listed.
+  const chosen = React.useMemo(
+    () => targets.filter((candidate) => selectedKeySet.has(candidate.key)),
+    [selectedKeySet, targets]
+  )
+  const toggleTargets = React.useCallback(
+    (keys: ReadonlyArray<string>, selected: boolean) =>
+      setSelectedKeys((current) => {
+        const next = new Set(current)
+        for (const key of keys) {
+          if (selected) next.add(key)
+          else next.delete(key)
+        }
+        return [...next]
+      }),
+    []
+  )
+  const consistencyChoice = consistencyChoiceFor(chosen)
   const effectiveConsistency =
     consistencyChoice?.stoppedUnavailable === null ? consistency : "live"
-  const incrementalAllowed = showTarget
-    ? target?.kind === "instance"
-    : (allowIncremental ?? false)
+  // For those of them that can be incremental; the rest are full.
+  const modeChoice =
+    // A volume's own, where there are no targets to choose.
+    !showTargets ||
+    chosen.some(
+      // An App is backed up as its volumes.
+      ({ kind }) => kind === "app" || backupTargetSupportsIncremental(kind)
+    )
+  // Kiln's own backup goes only where the platform keeps its own.
+  const platformChosen = chosen.some(({ kind }) => kind === "platform")
+  // A step left with none keeps its mode for those added later.
   const effectiveMode =
-    mode === "incremental" && incrementalAllowed ? "incremental" : "full"
+    mode === "incremental" && (modeChoice || (step && chosen.length === 0))
+      ? "incremental"
+      : "full"
   const availableStorage = React.useMemo(
     () =>
       storage.filter(
         (destination) =>
           destination.enabled &&
           !destination.deleting &&
-          (target?.kind !== "platform" || destination.ownerUserId === null)
+          (!platformChosen || destination.ownerUserId === null)
       ),
-    [storage, target?.kind]
+    [platformChosen, storage]
   )
   const destinationKeysInUse = React.useMemo(() => {
     const allowed = new Set([
@@ -163,31 +229,14 @@ export function BackupConfigurationDialog({
     return effectiveMode === "incremental" || singleDestination
       ? usable.slice(0, 1)
       : usable
-  }, [
-    availableStorage,
-    destinationKeys,
-    effectiveMode,
-    singleDestination,
-  ])
+  }, [availableStorage, destinationKeys, effectiveMode, singleDestination])
   const selectedDestinations = React.useMemo(
     () => new Set(destinationKeysInUse),
     [destinationKeysInUse]
   )
-  const showMode =
-    !consistencyChoice && (showTarget ? target?.kind === "instance" : true)
-
-  const resetConfiguration = () => {
-    setName(initialName ?? timestampedBackupName("manual"))
-    setTargetKeyValue(initialBackupTargetKey(targets, initialTargetKey))
-    setDestinationKeys([...(initialDestinationKeys ?? ["local"])])
-    setMode(initialMode)
-    setConsistency("live")
-  }
-
-  const changeOpen = (nextOpen: boolean) => {
-    if (!nextOpen) resetConfiguration()
-    onOpenChange(nextOpen)
-  }
+  const limited = showTargets && !step
+  const tooMany = limited && chosen.length > MAX_TARGETS
+  const noneChosen = limited && chosen.length === 0
 
   const toggleDestination = (destination: string, checked: boolean) => {
     setDestinationKeys((current) => {
@@ -202,123 +251,127 @@ export function BackupConfigurationDialog({
   }
 
   return (
-    <Dialog open={open} onOpenChange={changeOpen}>
-      <DialogContent className="sm:max-w-xl">
-        <DialogHeader>
-          <DialogTitle>{title}</DialogTitle>
-          <DialogDescription>{description}</DialogDescription>
-        </DialogHeader>
-        <div className="space-y-4">
-          <label className="block">
-            <span className="mb-2 block text-xs font-medium">Name</span>
-            <Input
-              autoFocus
-              aria-label="Backup name"
-              {...notALoginField}
-              maxLength={120}
-              value={name}
-              onChange={(event) => setName(event.currentTarget.value)}
-            />
-          </label>
-          {showTarget ? (
-            <div>
-              <span className="mb-2 block text-xs font-medium">Target</span>
-              <BackupTargetPicker
-                selected={target}
-                targets={targets}
-                onSelect={setTargetKeyValue}
-              />
-            </div>
-          ) : null}
-          {consistencyChoice ? (
-            <BackupConsistencyChoices
-              consistency={effectiveConsistency}
-              stoppedDescription={consistencyChoice.stoppedDescription}
-              stoppedUnavailable={consistencyChoice.stoppedUnavailable}
-              onConsistencyChange={setConsistency}
-            />
-          ) : null}
-          {showMode ? (
-            <BackupModeChoices
-              effectiveMode={effectiveMode}
-              incrementalAllowed={incrementalAllowed}
-              onModeChange={setMode}
-            />
-          ) : null}
-          <BackupDestinationChoices
-            availableStorage={availableStorage}
-            effectiveMode={effectiveMode}
-            selectedDestinations={selectedDestinations}
-            singleDestination={singleDestination}
-            targetKind={target?.kind}
-            onToggleDestination={toggleDestination}
+    <>
+      <DialogHeader>
+        <DialogTitle>{title}</DialogTitle>
+        <DialogDescription>{description}</DialogDescription>
+      </DialogHeader>
+      <div className="min-w-0 space-y-4">
+        <label className="block">
+          <span className="mb-2 block text-xs font-medium">Name</span>
+          <Input
+            autoFocus
+            aria-label="Backup name"
+            {...notALoginField}
+            maxLength={120}
+            value={name}
+            onChange={(event) => setName(event.currentTarget.value)}
           />
-          {error ? (
-            <p role="alert" className="text-xs text-destructive">
-              {error}
-            </p>
-          ) : null}
-        </div>
-        <DialogFooter>
-          <Button
-            variant="ghost"
-            type="button"
-            onClick={() => changeOpen(false)}
-          >
-            Cancel
-          </Button>
-          <Button
-            disabled={pending || !name.trim() || (showTarget && !target)}
-            type="button"
-            onClick={() =>
-              onSubmit({
-                consistency: effectiveConsistency,
-                destinationKeys: destinationKeysInUse,
-                mode: effectiveMode,
-                name: name.trim(),
-                ...(showTarget && targetKeyValue
-                  ? { targetKey: targetKeyValue }
-                  : {}),
-              })
+        </label>
+        {showTargets ? (
+          <div>
+            <span className="mb-2 block text-xs font-medium">Targets</span>
+            <TargetPicker
+              ariaLabel="Backup targets"
+              emptyMessage="No targets available"
+              groups={groups}
+              placeholder="Choose what to back up"
+              selectedKeys={selectedKeySet}
+              targets={targets}
+              onToggle={toggleTargets}
+            />
+            {targetsNote ? (
+              <p className="type-meta mt-1.5 text-muted-foreground">
+                {targetsNote(chosen.map(({ key }) => key))}
+              </p>
+            ) : null}
+            {tooMany ? (
+              <p role="alert" className="mt-1.5 text-xs text-destructive">
+                One backup takes up to {MAX_TARGETS} targets.
+              </p>
+            ) : null}
+          </div>
+        ) : null}
+        {consistencyChoice ? (
+          <BackupConsistencyChoices
+            consistency={effectiveConsistency}
+            stoppedDescription={
+              consistencyChoice.stoppedDescription ??
+              (chosen.length > 1
+                ? "Stops the Apps that use the volumes, then starts them again"
+                : undefined)
             }
-          >
-            {pending ? <LoaderCircle className="animate-spin" /> : <Archive />}
-            {submitLabel ?? "Create backup"}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+            stoppedUnavailable={consistencyChoice.stoppedUnavailable}
+            onConsistencyChange={setConsistency}
+          />
+        ) : null}
+        {modeChoice ? (
+          <BackupModeChoices mode={effectiveMode} onModeChange={setMode} />
+        ) : null}
+        <BackupDestinationChoices
+          availableStorage={availableStorage}
+          effectiveMode={effectiveMode}
+          selectedDestinations={selectedDestinations}
+          singleDestination={singleDestination}
+          targetKind={platformChosen ? "platform" : undefined}
+          onToggleDestination={toggleDestination}
+        />
+        {error ? (
+          <p role="alert" className="text-xs text-destructive">
+            {error}
+          </p>
+        ) : null}
+      </div>
+      <DialogFooter>
+        <Button variant="ghost" type="button" onClick={onCancel}>
+          Cancel
+        </Button>
+        <Button
+          disabled={pending || !name.trim() || noneChosen || tooMany}
+          type="button"
+          onClick={() =>
+            onSubmit({
+              consistency: effectiveConsistency,
+              destinationKeys: destinationKeysInUse,
+              mode: effectiveMode,
+              name: name.trim(),
+              targetKeys: chosen.map(({ key }) => key),
+            })
+          }
+        >
+          {pending ? <LoaderCircle className="animate-spin" /> : <Archive />}
+          {submitLabel ?? "Create backup"}
+        </Button>
+      </DialogFooter>
+    </>
   )
 }
 
 function BackupModeChoices({
-  effectiveMode,
-  incrementalAllowed,
+  mode,
   onModeChange,
 }: {
-  effectiveMode: "full" | "incremental"
-  incrementalAllowed: boolean
+  mode: "full" | "incremental"
   onModeChange: (mode: "full" | "incremental") => void
 }) {
   return (
-    <fieldset>
+    <fieldset className="min-w-0">
       <legend className="mb-2 text-xs font-medium">Mode</legend>
       <div className="grid gap-2 sm:grid-cols-2">
         <BackupDestinationChoice
-          checked={effectiveMode === "incremental"}
-          description="Deduplicated snapshots on this Relay or S3"
-          disabled={!incrementalAllowed}
+          checked={mode === "incremental"}
+          description="Stores only what changed since the last one"
           icon={Archive}
           label="Incremental"
           onCheckedChange={(checked) => {
-            if (checked && incrementalAllowed) onModeChange("incremental")
+            if (checked) onModeChange("incremental")
           }}
         />
         <BackupDestinationChoice
-          checked={effectiveMode === "full"}
-          description="Portable zip archive"
+          checked={mode === "full"}
+          description="Stores a whole copy each time"
           icon={HardDrive}
-          label="Full archive"
+          label="Full"
           onCheckedChange={(checked) => {
             if (checked) onModeChange("full")
           }}
@@ -340,7 +393,7 @@ function BackupConsistencyChoices({
   stoppedUnavailable: string | null
 }) {
   return (
-    <fieldset>
+    <fieldset className="min-w-0">
       <legend className="mb-2 text-xs font-medium">While it backs up</legend>
       <div className="grid gap-2 sm:grid-cols-2">
         <BackupDestinationChoice
@@ -389,7 +442,7 @@ function BackupDestinationChoices({
   targetKind?: BackupConfigurationTarget["kind"]
 }) {
   return (
-    <fieldset>
+    <fieldset className="min-w-0">
       <legend className="mb-2 text-xs font-medium">Destinations</legend>
       <div className="grid gap-2 sm:grid-cols-2">
         <BackupDestinationChoice
@@ -468,12 +521,12 @@ function BackupDestinationChoice({
       </span>
       <span className="min-w-0 flex-1">
         <span className="block text-xs font-semibold">{label}</span>
-        <span className="type-meta block truncate text-muted-foreground">
+        <span className="type-meta block text-pretty text-muted-foreground">
           {description}
         </span>
       </span>
       <span
-        className={`grid size-4 place-items-center rounded-sm border ${
+        className={`grid size-4 shrink-0 place-items-center rounded-sm border ${
           checked
             ? "border-primary bg-primary text-primary-foreground"
             : "border-input"
@@ -485,130 +538,22 @@ function BackupDestinationChoice({
   )
 }
 
-const BackupTargetPicker = React.memo(function BackupTargetPicker({
-  onSelect,
-  selected,
-  targets,
-}: {
-  onSelect: (key: string) => void
-  selected: BackupConfigurationTarget | undefined
-  targets: ReadonlyArray<BackupConfigurationTarget>
-}) {
-  const [open, setOpen] = React.useState(false)
-  const items = React.useMemo(() => targets.map(backupTargetItem), [targets])
-  const selectedItem = React.useMemo(
-    () => (selected ? backupTargetItem(selected) : null),
-    [selected]
-  )
-  const selectedKeys = React.useMemo(
-    () => new Set(selected ? [selected.key] : []),
-    [selected]
-  )
-  const selectItem = React.useCallback(
-    (item: InstancePickerItem) => {
-      onSelect(item.key)
-      setOpen(false)
-    },
-    [onSelect]
-  )
+const noGroups: ReadonlyArray<PickerGroup> = []
 
-  return (
-    <DrawerPopover open={open} onOpenChange={setOpen}>
-      <DrawerPopoverTrigger asChild>
-        <Button
-          type="button"
-          variant="outline"
-          role="combobox"
-          aria-expanded={open}
-          aria-label="Backup target"
-          disabled={targets.length === 0}
-          className="h-auto min-h-10 w-full justify-between gap-3 px-2 py-1.5 font-normal"
-        >
-          {selectedItem ? (
-            <InstanceCard
-              className="min-w-0 flex-1 gap-2 text-left"
-              iconClassName="size-7 border-0 bg-muted/55"
-              instance={selectedItem.identity}
-              meta={selectedItem.meta}
-              metaClassName="font-mono"
-              name={selectedItem.name}
-              nameClassName="type-control-sm"
-              statusClassName="ring-background"
-            />
-          ) : (
-            <span className="px-1 text-muted-foreground">
-              {targets.length === 0
-                ? "No targets available"
-                : "Choose a target"}
-            </span>
-          )}
-          <ChevronsUpDown className="size-3.5 shrink-0 text-muted-foreground" />
-        </Button>
-      </DrawerPopoverTrigger>
-      <DrawerPopoverContent
-        title="Backup targets"
-        align="start"
-        className="z-[70] w-(--radix-popover-trigger-width) min-w-72 overflow-hidden p-0"
-      >
-        <InstancePickerContent
-          ariaLabel="Backup targets"
-          emptyMessage="No targets available"
-          items={items}
-          selectedKeys={selectedKeys}
-          onSelect={selectItem}
-        />
-      </DrawerPopoverContent>
-    </DrawerPopover>
+// Whether what is chosen can be taken stopped: the volumes among it, which
+// stop the Apps that use them, and why not when one of them can't be.
+function chosenConsistencyChoice(
+  chosen: ReadonlyArray<BackupConfigurationTarget>
+): ConsistencyChoice | undefined {
+  const choices = chosen.flatMap(({ consistencyChoice }) =>
+    consistencyChoice ? [consistencyChoice] : []
   )
-})
-
-/**
- * The target a new backup starts on: the one the page is looking at, or the
- * only one there is. Anything else waits for a choice, so a backup never
- * quietly lands on whichever resource happens to sort first.
- */
-function initialBackupTargetKey(
-  targets: ReadonlyArray<BackupConfigurationTarget>,
-  initialTargetKey: string | undefined
-): string {
-  if (targets.some((target) => target.key === initialTargetKey))
-    return initialTargetKey ?? ""
-  return targets.length === 1 ? (targets[0]?.key ?? "") : ""
-}
-
-function backupTargetItem(
-  target: BackupConfigurationTarget
-): InstancePickerItem {
-  if (target.kind === "platform") {
-    return {
-      identity: {
-        id: target.relayId,
-        kind: "relay",
-        platform: true,
-        relayId: target.relayId,
-        source: "fleet",
-      },
-      key: target.key,
-      meta: `On ${target.relayName}`,
-      name: "Kiln",
-      searchText: `kiln hearth platform ${target.relayName} ${target.relayId}`,
-    }
-  }
+  const [first] = choices
+  if (!first) return undefined
   return {
-    identity: {
-      id: target.id,
-      kind:
-        target.kind === "instance"
-          ? "server"
-          : target.kind === "volume"
-            ? "relay"
-            : target.kind,
-      relayId: target.relayId,
-    },
-    key: target.key,
-    meta:
-      target.description ?? `${target.relayName} · ${target.id.slice(0, 8)}`,
-    name: target.name,
-    searchText: `${target.id} ${target.relayName}`,
+    ...(choices.length === 1 ? first : {}),
+    stoppedUnavailable:
+      choices.find((choice) => choice.stoppedUnavailable !== null)
+        ?.stoppedUnavailable ?? null,
   }
 }

@@ -126,6 +126,61 @@ describeMysql("browser accounts", () => {
     )
 
     it.effect(
+      "lists another account's picture as it is now",
+      () =>
+        Effect.gen(function* () {
+          yield* resetDatabase
+          yield* seedAccount("alice")
+          yield* seedAccount("bob")
+          const browser = new Browser()
+          yield* Effect.promise(() => browser.signIn("alice@example.test"))
+          yield* Effect.promise(() => browser.signIn("bob@example.test"))
+          const [
+            { runAppEffect },
+            { saveIconEffect },
+            { listBrowserAccounts },
+          ] = yield* Effect.promise(() =>
+            Promise.all([
+              import("@/effect/runtime"),
+              import("@/effect/icons"),
+              import("@/lib/browser-accounts.server"),
+            ])
+          )
+          // Bob's own icon index leaves Alice's picture out, so the list
+          // names the one she has now.
+          const pictures = () =>
+            listBrowserAccounts(browser.headers()).then((accounts) =>
+              Object.fromEntries(
+                accounts.map(({ pictureDigest, userId }) => [
+                  userId,
+                  pictureDigest,
+                ])
+              )
+            )
+          const choose = (image: string) =>
+            runAppEffect(
+              "test.icons.save",
+              saveIconEffect({ kind: "user", id: "alice" }, "custom", {
+                contentType: "image/png",
+                image: Buffer.from(image),
+                origin: { type: "upload" },
+              })
+            )
+
+          yield* Effect.promise(() => choose("first"))
+          const before = yield* Effect.promise(pictures)
+          yield* Effect.promise(() => choose("second"))
+          const after = yield* Effect.promise(pictures)
+
+          expect(before.bob).toBeNull()
+          expect(before.alice).toEqual(expect.any(String))
+          expect(after.alice).toEqual(expect.any(String))
+          expect(after.alice).not.toBe(before.alice)
+        }),
+      { timeout: 30_000 }
+    )
+
+    it.effect(
       "switches only to accounts signed in on the same browser",
       () =>
         Effect.gen(function* () {
@@ -153,6 +208,52 @@ describeMysql("browser accounts", () => {
             attacker.request("/get-session").then((response) => response.json())
           )
           expect(session.user.id).toBe("mallory")
+        }),
+      { timeout: 30_000 }
+    )
+
+    // A CLI can be linked as any account signed in on the browser, without
+    // switching to it, and as no account another browser holds.
+    it.effect(
+      "acts as another account only when this browser holds its session",
+      () =>
+        Effect.gen(function* () {
+          yield* resetDatabase
+          yield* seedAccount("alice")
+          yield* seedAccount("bob")
+          yield* seedAccount("mallory")
+          const owner = new Browser()
+          const attacker = new Browser()
+          yield* Effect.promise(() => owner.signIn("alice@example.test"))
+          yield* Effect.promise(() => owner.signIn("bob@example.test"))
+          yield* Effect.promise(() => attacker.signIn("mallory@example.test"))
+
+          const { findBrowserAccountUser, listBrowserAccounts } =
+            yield* Effect.promise(() => import("@/lib/browser-accounts.server"))
+          const [alice, bob] = yield* Effect.promise(() =>
+            listBrowserAccounts(owner.headers())
+          )
+          const actingAsAlice = yield* Effect.promise(() =>
+            findBrowserAccountUser(owner.headers(), alice.sessionId)
+          )
+          expect(actingAsAlice.id).toBe("alice")
+          const actingAsBob = yield* Effect.promise(() =>
+            findBrowserAccountUser(owner.headers(), bob.sessionId)
+          )
+          expect(actingAsBob.id).toBe("bob")
+          // Acting as Alice left Bob the account every tab uses.
+          const session = yield* Effect.promise(() =>
+            owner.request("/get-session").then((response) => response.json())
+          )
+          expect(session.user.id).toBe("bob")
+
+          const error = yield* Effect.promise(() =>
+            findBrowserAccountUser(attacker.headers(), alice.sessionId).then(
+              () => null,
+              (cause: unknown) => cause
+            )
+          )
+          expect(error).toBeInstanceOf(Error)
         }),
       { timeout: 30_000 }
     )

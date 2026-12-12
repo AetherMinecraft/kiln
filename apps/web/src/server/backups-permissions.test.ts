@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto"
 
 import { assert, layer } from "@effect/vitest"
 import {
-  builtinTailscaleBrick,
   relayInstanceSchema,
   relaySnapshotSchema,
 } from "@workspace/contracts"
@@ -26,6 +25,7 @@ import {
   insertRows,
   selectRows,
 } from "@/test/seed"
+import { testBrick } from "@/test/bricks"
 import { stopScheduleDeliveries } from "@/server/schedule-deployment.server"
 
 // The Relay is the only network boundary these handlers cross: it answers
@@ -52,8 +52,8 @@ afterAll(async () => {
 })
 
 const at = Date.UTC(2026, 0, 1)
-const relayId = "r".repeat(43)
-const instanceId = "a".repeat(40)
+const relayId = "1".repeat(12)
+const instanceId = "a".repeat(12)
 
 const user: AuthenticatedUser = {
   email: "member@example.test",
@@ -69,7 +69,6 @@ const user: AuthenticatedUser = {
 
 const instance = relayInstanceSchema.parse({
   id: instanceId,
-  shortId: instanceId.slice(0, 8),
   name: "Survival",
   service: "server",
   directory: "/data/server",
@@ -82,7 +81,7 @@ const instance = relayInstanceSchema.parse({
   javaVersion: "21",
   version: "1.21",
   connectAddress: "play.example.test:25565",
-  brickSource: builtinTailscaleBrick.source,
+  brickSource: testBrick.source,
   variables: {},
   limits: { diskBytes: 1024 ** 3, memoryBytes: 1024 ** 3 },
 })
@@ -105,14 +104,15 @@ relay.snapshot = relaySnapshotSchema.parse({
 
 const grant = (
   resourceId: string,
-  permissions: ReadonlyArray<AccessPermission>
+  permissions: ReadonlyArray<AccessPermission>,
+  onRelay = relayId
 ) =>
   Effect.gen(function* () {
     const id = randomUUID()
     yield* insertGrant({
       id,
       userId: user.id,
-      relayId,
+      relayId: onRelay,
       resourceType: "instance",
       resourceId,
     })
@@ -205,7 +205,11 @@ describeMysql("backup authorization", () => {
         yield* grant(instanceId, ["backup.restore", "backup.create"])
 
         const result = yield* Effect.promise(() =>
-          restoreInstanceBackupHandler(user, { backupId, safetyBackup: true })
+          restoreInstanceBackupHandler(
+            user,
+            { backupId, safetyBackup: true },
+            user.id
+          )
         )
 
         const tasks = yield* selectRows<{
@@ -233,6 +237,167 @@ describeMysql("backup authorization", () => {
           [null]
         )
       })
+    )
+
+    it.effect(
+      "restoring into another server copies the backup there: it takes download on the backup and restore on that server",
+      () =>
+        Effect.gen(function* () {
+          yield* seed
+          // The backup's own server is gone; another is restored into.
+          const backupId = yield* seedBackup
+          const otherId = "b".repeat(12)
+          relay.snapshot = relaySnapshotSchema.parse({
+            ...(relay.snapshot as object),
+            instances: [{ ...instance, id: otherId }],
+          })
+          const restoreElsewhere = () =>
+            restoreInstanceBackupHandler(
+              user,
+              {
+                backupId,
+                safetyBackup: true,
+                targetId: otherId,
+              },
+              user.id
+            )
+
+          // Restoring the backup isn't enough to copy its data elsewhere.
+          yield* grant(instanceId, ["backup.restore"])
+          yield* grant(otherId, ["backup.restore", "backup.create"])
+          assert.include(
+            yield* rejection(restoreElsewhere),
+            "permission to download"
+          )
+          // Nor is downloading it, without restoring the other server.
+          yield* seed
+          const second = yield* seedBackup
+          const restoreSecond = () =>
+            restoreInstanceBackupHandler(
+              user,
+              {
+                backupId: second,
+                safetyBackup: true,
+                targetId: otherId,
+              },
+              user.id
+            )
+          yield* grant(instanceId, ["backup.download"])
+          yield* grant(otherId, ["backup.create"])
+          assert.include(yield* rejection(restoreSecond), "permission")
+          assert.strictEqual(yield* count("backup_task"), 1)
+
+          yield* seed
+          const third = yield* seedBackup
+          yield* grant(instanceId, ["backup.download"])
+          yield* grant(otherId, ["backup.create", "backup.restore"])
+          const result = yield* Effect.promise(() =>
+            restoreInstanceBackupHandler(
+              user,
+              {
+                backupId: third,
+                safetyBackup: true,
+                targetId: otherId,
+              },
+              user.id
+            )
+          )
+          const tasks = yield* selectRows<{
+            id: string
+            target_id: string | null
+          }>("backup_task")
+          assert.strictEqual(
+            tasks.find((task) => task.id === result.restoreTaskId)?.target_id,
+            otherId
+          )
+          // The safety backup is of the server restored into.
+          const backups = yield* selectRows<{ id: string; target_id: string }>(
+            "backup"
+          )
+          assert.strictEqual(
+            backups.find((backup) => backup.id === result.safetyBackupId)
+              ?.target_id,
+            otherId
+          )
+        }).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              relay.snapshot = relaySnapshotSchema.parse({
+                ...(relay.snapshot as object),
+                instances: [instance],
+              })
+            })
+          )
+        )
+    )
+
+    it.effect(
+      "restoring onto another Relay takes restore on the server there, and a backup in a bucket",
+      () =>
+        Effect.gen(function* () {
+          const otherRelay = "2".repeat(12)
+          const otherId = "b".repeat(12)
+          const { teamStorageId } = yield* seed
+          yield* insertRelay(otherRelay)
+          const backupId = yield* seedBackup
+          relay.snapshot = relaySnapshotSchema.parse({
+            ...(relay.snapshot as object),
+            instances: [{ ...instance, id: otherId }],
+          })
+          const restore = () =>
+            restoreInstanceBackupHandler(
+              user,
+              {
+                backupId,
+                relayId: otherRelay,
+                safetyBackup: false,
+                targetId: otherId,
+              },
+              user.id
+            )
+
+          // The same server's ID on the backup's own Relay isn't that one.
+          yield* grant(instanceId, ["backup.download"])
+          yield* grant(otherId, ["backup.restore"])
+          assert.include(yield* rejection(restore), "permission")
+          yield* grant(otherId, ["backup.restore"], otherRelay)
+          assert.include(yield* rejection(restore), "kept in a bucket")
+          assert.strictEqual(yield* count("backup"), 1)
+
+          yield* insertRows("backup_artifact", {
+            id: randomUUID(),
+            backup_id: backupId,
+            destination_key: teamStorageId,
+            object_key: "kiln/survival.zip",
+            storage_id: teamStorageId,
+            status: "available",
+            ...archive,
+            created_at: at,
+            updated_at: at,
+          })
+          const result = yield* Effect.promise(restore)
+          const tasks = yield* selectRows<{ backup_id: string; id: string }>(
+            "backup_task"
+          )
+          const queued = tasks.find(({ id }) => id === result.restoreTaskId)
+          const backups = yield* selectRows<{ id: string; relay_id: string }>(
+            "backup"
+          )
+          // That Relay's own task, of its server's link to the backup.
+          assert.strictEqual(
+            backups.find(({ id }) => id === queued?.backup_id)?.relay_id,
+            otherRelay
+          )
+        }).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              relay.snapshot = relaySnapshotSchema.parse({
+                ...(relay.snapshot as object),
+                instances: [instance],
+              })
+            })
+          )
+        )
     )
 
     it.effect(

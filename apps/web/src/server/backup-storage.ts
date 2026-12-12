@@ -1,5 +1,4 @@
-import { randomUUID } from "node:crypto"
-
+import { ownsBackupPassword } from "@/lib/destination-access"
 import { createServerFn } from "@tanstack/react-start"
 import { Effect } from "effect"
 import { z } from "zod"
@@ -7,6 +6,7 @@ import { z } from "zod"
 import {
   resticS3BucketSchema,
   resticS3RegionSchema,
+  instanceIdSchema,
 } from "@workspace/contracts"
 
 import {
@@ -17,6 +17,7 @@ import {
   saveBackupStorageEffect,
   type BackupStorageRecord,
 } from "@/backups/destinations/s3"
+import { backupStoragePassword } from "@/effect/backup-passwords"
 import { ensuringPromise, promiseEffect } from "@/effect/promise"
 import { runAppEffect } from "@/effect/runtime"
 import { hasPlatformPermission } from "@/lib/access-control"
@@ -27,6 +28,7 @@ import {
   verifyS3BackupCredential,
   type S3BackupCredential,
 } from "@/backups/destinations/s3"
+import { reserveInstanceId } from "@/lib/instance-ids.server"
 import { backupStorageKey, backupStorageSettingsKey } from "@/lib/backup-lanes"
 import { exclusive } from "@/operations/lanes"
 import {
@@ -36,7 +38,7 @@ import {
 } from "@/operations/operation"
 import { requireEligibleResourceUser } from "@/server/auth"
 
-const backupStorageIdSchema = z.uuid()
+const backupStorageIdSchema = instanceIdSchema
 export const backupStorageInputSchema = z.strictObject({
   accessKeyId: z.string().trim().min(1).max(512).optional(),
   allowPrivateNetwork: z.boolean().default(false),
@@ -106,7 +108,13 @@ const saveDestination = operation<z.infer<typeof backupStorageInputSchema>>()({
           if (existing && existing.ownerUserId !== ownerUserId) {
             throw new Error("Backup destination ownership cannot be changed")
           }
-          return { existing, id: data.id ?? randomUUID(), ownerUserId }
+          // A new one takes its ID from the instance directory, as an
+          // instance does, so it is never an instance's or another's.
+          return {
+            existing,
+            id: data.id ?? (await reserveInstanceId("destination")),
+            ownerUserId,
+          }
         })
       )
     ),
@@ -169,6 +177,58 @@ export const saveBackupStorage = createServerFn({ method: "POST" })
   .validator(backupStorageInputSchema)
   .handler(async ({ data }) =>
     runOperationPromise(saveDestination, data, {
+      user: await requireEligibleResourceUser(),
+    })
+  )
+
+/**
+ * A destination's backup password, for whoever owns its bucket: the person
+ * who added it, or for Kiln's own, those who manage them.
+ */
+const revealPassword = operation<{ id: string }>()({
+  name: "backupStorage.revealPassword",
+  doing: "Showing this destination's backup password",
+  authorize: ({ input, user }) =>
+    signedIn(user).pipe(
+      Effect.flatMap((person) =>
+        promiseEffect(async () => {
+          const existing = await runAppEffect(
+            "backupStorage.loadForPassword",
+            loadBackupStorageEffect(input.id)
+          )
+          if (
+            !existing ||
+            !ownsBackupPassword(
+              existing,
+              person.id,
+              hasPlatformPermission(person, "platform.backups.manage-storage")
+            )
+          ) {
+            throw new Error(
+              "Only its owner can see a destination's backup password"
+            )
+          }
+        })
+      )
+    ),
+  locks: ({ input }) => [exclusive(backupStorageSettingsKey(input.id))],
+  run: ({ input }) =>
+    Effect.gen(function* () {
+      const password = yield* backupStoragePassword(input.id)
+      if (password === null) {
+        return yield* Effect.fail(new Error("Backup destination not found"))
+      }
+      return { password }
+    }),
+  // Records who asked, never what was shown.
+  audit: ({ input }) => ({ id: input.id, kind: "backup-storage" }),
+})
+
+// POST: what it answers is kept out of caches and URLs.
+export const revealBackupPassword = createServerFn({ method: "POST" })
+  .validator(z.strictObject({ id: backupStorageIdSchema }))
+  .handler(async ({ data }) =>
+    runOperationPromise(revealPassword, data, {
       user: await requireEligibleResourceUser(),
     })
   )

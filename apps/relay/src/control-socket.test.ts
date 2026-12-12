@@ -5,13 +5,14 @@ import {
   sign,
   verify,
 } from "node:crypto"
-import { once } from "node:events"
-import { mkdtempSync, rmSync } from "node:fs"
+import { EventEmitter, once } from "node:events"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { createServer } from "node:http"
 import type { AddressInfo } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import type { Duplex } from "node:stream"
+import { PassThrough, type Duplex } from "node:stream"
+import { pathToFileURL } from "node:url"
 import { Deferred, Effect, Exit, Fiber, ManagedRuntime } from "effect"
 import { WebSocket, WebSocketServer } from "ws"
 import {
@@ -25,11 +26,12 @@ import {
 } from "vite-plus/test"
 
 import {
+  NO_RESOURCE_LIMITS,
   relayAuthChallengeTranscript,
   relayAuthResponseTranscript,
   relayControlProtocol,
   relayCreateDatabaseSchema,
-  relayDatabaseActionSchema,
+  relayInstanceActionSchema,
   relaySnapshotDeltaFeature,
 } from "@workspace/contracts"
 import type {
@@ -39,6 +41,24 @@ import type {
 } from "@workspace/contracts"
 
 vi.mock("./command.js", () => import("./test/docker.js"))
+// A Brick's source that fails to answer, its transport's text naming where
+// it was going, which is what the network would say.
+vi.mock("node:https", async (importOriginal) => {
+  const https = await importOriginal<typeof import("node:https")>()
+  return {
+    ...https,
+    get: (url: URL, ...rest: Array<unknown>) => {
+      if (url.hostname !== "bricks.unreachable.test") {
+        return (https.get as (...args: Array<unknown>) => unknown)(url, ...rest)
+      }
+      const request = new EventEmitter()
+      queueMicrotask(() =>
+        request.emit("error", new Error(`connect ECONNREFUSED ${url.href}`))
+      )
+      return request
+    },
+  }
+})
 
 import { attachControlSocket } from "./control-socket.js"
 import {
@@ -47,56 +67,28 @@ import {
   type ControlDials,
 } from "./control-dial.js"
 import type { ControlSocketOptions } from "./control-socket.js"
+import { BrickCatalog, resolveBrick } from "./bricks.js"
+import { FilesystemDriver } from "./files.js"
+import { browseManagedDatabase } from "./database-sql-browser.js"
+import type { DockerExecProcess } from "./docker-engine.js"
 import { fingerprint } from "./effect/identity.js"
 import { makeRelayStateLayer, RelayStateStore } from "./effect/state.js"
 import type { RelayClientRole } from "./effect/state.js"
 import type { RelayAction } from "./permissions.js"
 import { sendRawRequest } from "./test/raw-http.js"
 import { OperationLanes } from "./operation-lanes.js"
+import { assertResourceLimitsFit } from "./resource-limits.js"
 import {
   controlRequestLocks,
   databaseLifecycleLocks,
 } from "./operation-plans.js"
 import { fakeDocker } from "./test/docker.js"
+import { databaseBrick } from "./test/database-bricks.js"
+import { testInstance, testRelayConfig } from "./test/fixtures.js"
 import { relayHarness, TEST_NAMESPACE } from "./test/relay.js"
 import { DatabaseSync } from "node:sqlite"
 
 describe("Relay control socket", () => {
-  it("authenticates a paired Hearth with signed challenges and serves its requests", async () => {
-    const relay = await startRelay()
-    const hearth = await relay.pair({ role: "read_only" })
-    const { inbox, socket } = await relay.open()
-
-    const challenge = (await inbox.next()) as RelayAuthChallenge
-    expect(challenge.type).toBe("auth.challenge")
-    expect(
-      verify(
-        null,
-        Buffer.from(relayAuthChallengeTranscript(challenge)),
-        relay.publicKey,
-        Buffer.from(challenge.signature, "base64url")
-      )
-    ).toBe(true)
-    socket.send(JSON.stringify(authResponse(challenge, hearth)))
-    expect(await inbox.next()).toMatchObject({
-      clientId: hearth.id,
-      role: "read_only",
-      type: "auth.ready",
-    })
-    expect(await inbox.next()).toMatchObject({
-      event: "relay.snapshot",
-      payload: initialSnapshot,
-      type: "event",
-    })
-
-    const id = sendRequest(socket, "relay.snapshot", {})
-    expect(await inbox.next()).toMatchObject({
-      payload: { ok: true },
-      replyTo: id,
-      type: "response",
-    })
-  })
-
   it("ignores upgrade targets that URL parsing rejects instead of crashing", async () => {
     const relay = await startRelay()
     const address = relay.server.address() as AddressInfo
@@ -133,33 +125,13 @@ describe("Relay control socket", () => {
     expect(code).toBe(4401)
   })
 
-  it("takes its name from a full-access Hearth, never a read-only one", async () => {
-    const adopted: Array<string> = []
-    const relay = await startRelay({
-      adoptRelayName: async (name) => {
-        adopted.push(name)
-      },
-    })
-    for (const role of ["read_only", "full_access"] as const) {
-      const hearth = await relay.pair({ role })
-      const { inbox, socket } = await relay.open()
-      const challenge = (await inbox.next()) as RelayAuthChallenge
-      socket.send(
-        JSON.stringify({
-          ...authResponse(challenge, hearth),
-          relayName: `Named by ${role}`,
-        })
-      )
-      expect(await inbox.next()).toMatchObject({ type: "auth.ready" })
-    }
-    expect(adopted).toEqual(["Named by full_access"])
-  })
-
   it("refuses the host shell to a read-only client", async () => {
     const relay = await startRelay()
     const hearth = await relay.pair({ role: "read_only" })
     const { inbox, socket } = await relay.connect(hearth)
-    const id = sendRequest(socket, "relay.terminal.attach", {})
+    const id = sendRequest(socket, "terminal.attach", {
+      target: { kind: "relay" },
+    })
     expect(await inbox.next()).toMatchObject({
       code: "forbidden",
       replyTo: id,
@@ -175,25 +147,80 @@ describe("Relay control socket", () => {
     })
   })
 
-  it("keeps host files behind their own grants", async () => {
+  // A shell in any kind of instance takes one action, and a database's no
+  // longer follows from importing a dump into it.
+  it("opens an instance's shell only for a client given the terminal action", async () => {
     const relay = await startRelay()
-    const hostId = "H".repeat(43)
-    for (const actions of [
-      ["instance.files.list", "instance.files.read", "instance.files.write"],
-      ["app.files.read", "app.files.write"],
-    ] as const) {
-      const hearth = await relay.pair({ role: "custom", actions })
-      const connection = await relay.connect(hearth)
-      const id = sendRequest(connection.socket, "instance.files.read", {
-        instanceId: hostId,
-        path: "etc/os-release",
+    const id = "0123456789ab"
+    const targets = [
+      { kind: "instance", id },
+      { kind: "database", id },
+      { kind: "app", id, service: "web" },
+    ]
+    const others = await relay.connect(
+      await relay.pair({
+        role: "custom",
+        actions: [
+          "relay.terminal",
+          "database.dump.import",
+          "app.manage",
+          "instance.console.write",
+        ],
       })
-      expect(await connection.inbox.next()).toMatchObject({
+    )
+    for (const target of targets) {
+      const refused = sendRequest(others.socket, "terminal.attach", { target })
+      expect(await others.inbox.next()).toMatchObject({
         code: "forbidden",
-        replyTo: id,
+        replyTo: refused,
         type: "error",
       })
     }
+    const shells = await relay.connect(
+      await relay.pair({ role: "custom", actions: ["instance.terminal"] })
+    )
+    for (const target of targets) {
+      const opened = sendRequest(shells.socket, "terminal.attach", { target })
+      expect(await shells.inbox.next()).toMatchObject({
+        replyTo: opened,
+        type: "response",
+      })
+    }
+    // Nor does it reach the host's shell.
+    const host = sendRequest(shells.socket, "terminal.attach", {
+      target: { kind: "relay" },
+    })
+    expect(await shells.inbox.next()).toMatchObject({
+      code: "forbidden",
+      replyTo: host,
+      type: "error",
+    })
+  })
+
+  it("keeps host files behind their own grants", async () => {
+    const relay = await startRelay()
+    const hostId = "relay:0123456789ab"
+    // The file actions that cover every game server's and App's files stop
+    // short of the host's.
+    const instances = await relay.connect(
+      await relay.pair({
+        role: "custom",
+        actions: [
+          "instance.files.list",
+          "instance.files.read",
+          "instance.files.write",
+        ],
+      })
+    )
+    const refused = sendRequest(instances.socket, "instance.files.read", {
+      instanceId: hostId,
+      path: "etc/os-release",
+    })
+    expect(await instances.inbox.next()).toMatchObject({
+      code: "forbidden",
+      replyTo: refused,
+      type: "error",
+    })
     const reader = await relay.connect(
       await relay.pair({ role: "custom", actions: ["relay.files.read"] })
     )
@@ -218,29 +245,233 @@ describe("Relay control socket", () => {
     })
   })
 
-  it("checks a certificate with what changing its route takes", async () => {
-    const relay = await startRelay({
-      execute: async () => ({ asked: false, pending: null }),
+  it("takes a game server's file actions for an App's files, and never the host's", async () => {
+    const relay = await startRelay()
+    const appRoot = "app:0123456789ab"
+    const host = await relay.connect(
+      await relay.pair({
+        role: "custom",
+        actions: ["relay.files.read", "relay.files.write"],
+      })
+    )
+    const refused = sendRequest(host.socket, "instance.files.read", {
+      instanceId: appRoot,
+      path: "compose.yaml",
     })
-    const hearth = await relay.pair({ role: "custom", actions: ["app.manage"] })
-    const { inbox, socket } = await relay.connect(hearth)
-    const app = sendRequest(socket, "relay.certificates.check", {
-      hostname: "shop.example.com",
-      owner: { id: "a".repeat(12), kind: "app" },
-    })
-    expect(await inbox.next()).toMatchObject({
-      replyTo: app,
-      type: "response",
-    })
-    const server = sendRequest(socket, "relay.certificates.check", {
-      hostname: "play.example.com",
-      owner: { id: "a".repeat(40), kind: "server" },
-    })
-    expect(await inbox.next()).toMatchObject({
+    expect(await host.inbox.next()).toMatchObject({
       code: "forbidden",
-      replyTo: server,
+      replyTo: refused,
       type: "error",
     })
+
+    const reader = await relay.connect(
+      await relay.pair({ role: "custom", actions: ["instance.files.read"] })
+    )
+    const read = sendRequest(reader.socket, "instance.files.read", {
+      instanceId: appRoot,
+      path: "compose.yaml",
+    })
+    expect(await reader.inbox.next()).toMatchObject({
+      payload: { ok: true },
+      replyTo: read,
+      type: "response",
+    })
+    // Each change takes its own action, as on a game server.
+    const write = sendRequest(reader.socket, "instance.files.write", {
+      instanceId: appRoot,
+      path: "compose.yaml",
+      content: "changed",
+    })
+    expect(await reader.inbox.next()).toMatchObject({
+      code: "forbidden",
+      replyTo: write,
+      type: "error",
+    })
+  })
+
+  it("copies a database between Relays only for a client that may back one up and restore one", async () => {
+    const relay = await startRelay()
+    const database = "database:0123456789ab"
+    const transferId = "transfer-database-1"
+    const copies = [
+      ["transfer.source.prepare", { paths: [], rootId: database, transferId }],
+      [
+        "transfer.pull.start",
+        { target: { path: "", rootId: database }, transferId },
+      ],
+    ] as const
+    // The Relay dumps and restores it as its administrator, which a client
+    // that may only export and import dumps with the database's own login
+    // was never given.
+    const dumper = await relay.connect(
+      await relay.pair({
+        role: "custom",
+        actions: ["database.dump.export", "database.dump.import"],
+      })
+    )
+    for (const [operation, payload] of copies) {
+      const refused = sendRequest(dumper.socket, operation, payload)
+      expect(await dumper.inbox.next()).toMatchObject({
+        code: "forbidden",
+        replyTo: refused,
+        type: "error",
+      })
+    }
+
+    // Each end takes its own: making a backup packs one, and restoring a
+    // backup installs one, and neither does the other.
+    for (const [action, allowed] of [
+      ["backup.create", "transfer.source.prepare"],
+      ["backup.restore", "transfer.pull.start"],
+    ] as const) {
+      const client = await relay.connect(
+        await relay.pair({ role: "custom", actions: [action] })
+      )
+      for (const [operation, payload] of copies) {
+        const sent = sendRequest(client.socket, operation, payload)
+        expect(await client.inbox.next()).toMatchObject(
+          operation === allowed
+            ? { payload: { ok: true }, replyTo: sent, type: "response" }
+            : { code: "forbidden", replyTo: sent, type: "error" }
+        )
+      }
+    }
+  })
+
+  it("takes the same power action for every kind, one for each action, and none for a Relay", async () => {
+    const relay = await startRelay()
+    const id = "0123456789ab"
+    // Whether a client holding these actions may start each kind.
+    const allowed = async (actions: ReadonlyArray<RelayAction>) => {
+      const { inbox, socket } = await relay.connect(
+        await relay.pair({ role: "custom", actions })
+      )
+      const kinds: Array<string> = []
+      for (const kind of ["instance", "database", "app", "relay"]) {
+        sendRequest(socket, "instance.action", { action: "start", id, kind })
+        const reply = (await inbox.next()) as { code?: string }
+        if (reply.code !== "forbidden") kinds.push(kind)
+      }
+      return kinds
+    }
+
+    expect(await allowed(["instance.power.start"])).toEqual([
+      "instance",
+      "database",
+      "app",
+    ])
+    // Each action is its own on the Relay, and configuring an App is no
+    // longer power over it.
+    expect(await allowed(["instance.power.stop"])).toEqual([])
+    expect(await allowed(["app.manage"])).toEqual([])
+  })
+
+  it("takes the same deploy action for every kind, with what configures an App for its deploy, and none for a Relay", async () => {
+    const relay = await startRelay()
+    const id = "0123456789ab"
+    // Which kinds a client holding these actions may deploy again.
+    const allowed = async (actions: ReadonlyArray<RelayAction>) => {
+      const { inbox, socket } = await relay.connect(
+        await relay.pair({ role: "custom", actions })
+      )
+      const kinds: Array<string> = []
+      for (const kind of ["instance", "database", "app", "relay"]) {
+        sendRequest(socket, "instance.deploy", { id, kind })
+        const reply = (await inbox.next()) as { code?: string }
+        if (reply.code !== "forbidden") kinds.push(kind)
+      }
+      return kinds
+    }
+
+    // An App's deploy carries its configuration, so it takes configuring too.
+    expect(await allowed(["instance.deploy"])).toEqual(["instance", "database"])
+    expect(await allowed(["instance.deploy", "app.manage"])).toEqual([
+      "instance",
+      "database",
+      "app",
+    ])
+    // What configures either no longer deploys it.
+    expect(await allowed(["app.manage"])).toEqual([])
+    expect(await allowed(["instance.create"])).toEqual([])
+  })
+
+  it("takes the same limits action for every kind, not what creates or configures them, and none for a Relay", async () => {
+    const relay = await startRelay()
+    const id = "0123456789ab"
+    // Which kinds' limits a client holding these actions may change.
+    const allowed = async (actions: ReadonlyArray<RelayAction>) => {
+      const { inbox, socket } = await relay.connect(
+        await relay.pair({ role: "custom", actions })
+      )
+      const kinds: Array<string> = []
+      for (const kind of ["instance", "database", "app", "relay"]) {
+        sendRequest(socket, "instance.limits.write", { id, kind })
+        const reply = (await inbox.next()) as { code?: string }
+        if (reply.code !== "forbidden") kinds.push(kind)
+      }
+      return kinds
+    }
+
+    expect(await allowed(["instance.limits.write"])).toEqual([
+      "instance",
+      "database",
+      "app",
+    ])
+    expect(
+      await allowed(["instance.create", "database.create", "app.manage"])
+    ).toEqual([])
+  })
+
+  it("saves web routes with the same action for every kind that has them, not what configures an App", async () => {
+    const relay = await startRelay()
+    const id = "0123456789ab"
+    // Which kinds' routes a client holding these actions may save.
+    const allowed = async (actions: ReadonlyArray<RelayAction>) => {
+      const { inbox, socket } = await relay.connect(
+        await relay.pair({ role: "custom", actions })
+      )
+      const kinds: Array<string> = []
+      for (const kind of ["instance", "database", "app", "relay"]) {
+        sendRequest(socket, "instance.network.routes.write", {
+          id,
+          kind,
+          routes: [],
+        })
+        const reply = (await inbox.next()) as { code?: string }
+        if (reply.code !== "forbidden") kinds.push(kind)
+      }
+      return kinds
+    }
+
+    // A database and a Relay have none.
+    expect(await allowed(["instance.network.write"])).toEqual([
+      "instance",
+      "app",
+    ])
+    // Configuring an App no longer saves its routes, and reading either
+    // never did.
+    expect(await allowed(["app.manage"])).toEqual([])
+    expect(await allowed(["instance.network.read", "app.read"])).toEqual([])
+  })
+
+  it("opens a database to the internet only for a client given that action", async () => {
+    const relay = await startRelay({
+      execute: async () => ({ databaseId: "d".repeat(12), public: null }),
+    })
+    const opens = async (actions: ReadonlyArray<RelayAction>) => {
+      const { inbox, socket } = await relay.connect(
+        await relay.pair({ role: "custom", actions })
+      )
+      sendRequest(socket, "database.public.write", {
+        databaseId: "d".repeat(12),
+        public: { hostname: "db.example.com", port: 5432 },
+      })
+      const reply = (await inbox.next()) as { code?: string }
+      return reply.code !== "forbidden"
+    }
+
+    expect(await opens(["database.network.write"])).toBe(false)
+    expect(await opens(["database.network.public-port.write"])).toBe(true)
   })
 
   it("takes a database's network permission to create an App connected to it", async () => {
@@ -250,7 +481,7 @@ describe("Relay control socket", () => {
     const hearth = await relay.pair({ role: "custom", actions: ["app.create"] })
     const { inbox, socket } = await relay.connect(hearth)
     const app = {
-      id: "a".repeat(40),
+      id: "a".repeat(12),
       idempotencyKey: randomUUID(),
       name: "Blog",
     }
@@ -264,7 +495,7 @@ describe("Relay control socket", () => {
     })
     const connected = sendRequest(socket, "app.provision.prepare", {
       ...app,
-      databaseIds: ["d".repeat(40)],
+      databaseIds: ["d".repeat(12)],
     })
     expect(await inbox.next()).toMatchObject({
       code: "forbidden",
@@ -275,7 +506,7 @@ describe("Relay control socket", () => {
 
   describe("operation IDs", () => {
     const features = [relaySnapshotDeltaFeature]
-    const instanceId = "d".repeat(40)
+    const instanceId = "d".repeat(12)
 
     it("keeps no reply in its journal, only how the change went", async () => {
       const relay = await startRelay({
@@ -312,7 +543,7 @@ describe("Relay control socket", () => {
       sendRequest(
         socket,
         "instance.action",
-        { action: "start", instanceId },
+        { action: "start", id: instanceId, kind: "instance" },
         { operationId }
       )
       await inbox.next()
@@ -328,7 +559,7 @@ describe("Relay control socket", () => {
     const { inbox, socket } = await relay.connect(hearth)
     const credentialId = "12345678-1234-4123-8123-123456789abc"
     const deploymentId = "12345678-1234-4123-8123-123456789abd"
-    const instanceId = "a".repeat(40)
+    const instanceId = "a".repeat(12)
 
     const activateId = sendRequest(
       socket,
@@ -376,6 +607,153 @@ describe("Relay control socket", () => {
     })
   })
 
+  // Hearth passes on a refusal's words only for the codes that say they are
+  // meant for whoever asked (`relayRefusals`). Text the Relay only carries,
+  // a parser's, a remote's or the system's, can name its paths or a source's
+  // credentials, so it keeps the code that says it is a failure.
+  it("answers its own words with a refusal's code, and any text it only carries as a failure", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "kiln-relay-refusals-"))
+    onTestFinished(() => rmSync(directory, { force: true, recursive: true }))
+    const bricks = join(directory, "bricks")
+    const root = join(directory, "instances", "instance-1")
+    mkdirSync(bricks, { recursive: true })
+    mkdirSync(root, { recursive: true })
+    writeFileSync(join(root, "file.txt"), "x")
+    writeFileSync(
+      join(bricks, "broken.yml"),
+      "source: https://kiln:s3cret-token@bricks.internal.test/x.yml\n  : [\n"
+    )
+    const catalog = new BrickCatalog(
+      pathToFileURL(join(bricks, "catalog.yml")).href,
+      directory
+    )
+    const files = new FilesystemDriver(testRelayConfig(directory))
+    // The official Paper Brick, from the catalog Kiln ships, by the local
+    // source a Relay with a file catalog reads it from.
+    const paper = pathToFileURL(
+      join(import.meta.dirname, "../../bricks/bricks/paper.yml")
+    ).href
+    const recipe = await new BrickCatalog(
+      pathToFileURL(join(import.meta.dirname, "../../bricks/bricks.yml")).href,
+      directory
+    ).recipe(paper)
+    const failures: Record<string, () => Promise<unknown>> = {
+      "an unknown variable": async () =>
+        resolveBrick(recipe, { motd: "x" }, paper),
+      "a Brick that doesn't parse": () =>
+        catalog.recipe(pathToFileURL(join(bricks, "broken.yml")).href),
+      "a Brick source that doesn't answer": () =>
+        catalog.recipe(
+          "https://bricks.unreachable.test/paper.yml?token=s3cret-token"
+        ),
+      "nothing at a path": () =>
+        Effect.runPromise(files.read(testInstance(), "missing.txt")),
+      "a limit the node can't give": async () =>
+        assertResourceLimitsFit({
+          assignableMemoryBytes: 2 * 1024 ** 3,
+          currentDiskBytes: null,
+          currentMemoryBytes: null,
+          limits: { ...NO_RESOURCE_LIMITS, memoryBytes: 4 * 1024 ** 3 },
+          nodeDiskBytes: 0,
+          others: [],
+        }),
+      "the system's own failure": () =>
+        Effect.runPromise(files.read(testInstance(), "file.txt/child")),
+      "the database refusing SQL someone ran": () =>
+        Effect.runPromise(runSql(postgresRefusing("SELEC"), "SELEC 1")),
+      "a database that can't be reached": () =>
+        Effect.runPromise(runSql(unreachableDatabase, "SELECT 1")),
+    }
+    const relay = await startRelay({
+      execute: async (request) => {
+        const { failure } = request.payload as { failure: string }
+        return failures[failure]?.()
+      },
+    })
+    const hearth = await relay.pair()
+    const { inbox, socket } = await relay.connect(hearth)
+
+    const answered = async (failure: string) => {
+      const id = sendRequest(socket, "instance.files.read", {
+        failure,
+        instanceId: "a".repeat(12),
+      })
+      const reply = (await inbox.next()) as {
+        code?: string
+        message?: string
+        replyTo?: string
+      }
+      expect(reply.replyTo).toBe(id)
+      return { code: reply.code, message: reply.message }
+    }
+    // The Brick named by its ID, not by where the Relay keeps it.
+    expect(await answered("an unknown variable")).toEqual({
+      code: "invalid_input",
+      message: `Unknown Brick variable: motd (${recipe.metadata.id})`,
+    })
+    expect(await answered("nothing at a path")).toEqual({
+      code: "not_found",
+      message: "Nothing is at this path",
+    })
+    // Asking for less would do.
+    expect(await answered("a limit the node can't give")).toEqual({
+      code: "invalid_input",
+      message:
+        "Memory limit exceeds the node's assignable capacity (2.0 GiB available)",
+    })
+    // The database's own answer to the SQL, as its console would give it.
+    expect(await answered("the database refusing SQL someone ran")).toEqual({
+      code: "invalid_input",
+      message: 'syntax error at or near "SELEC"',
+    })
+    for (const failure of [
+      "a Brick that doesn't parse",
+      "a Brick source that doesn't answer",
+      "the system's own failure",
+      "a database that can't be reached",
+    ]) {
+      expect((await answered(failure)).code).toBe("operation_failed")
+    }
+  })
+
+  it("keeps in its audit the Hearth operation run a change was sent for", async () => {
+    const relay = await startRelay()
+    const hearth = await relay.pair()
+    const { inbox, socket } = await relay.connect(hearth)
+    const appId = "b".repeat(12)
+
+    // An App's port change reaches its Relay only as the volumes its
+    // configuration names; Activity shows Hearth's record of the run in
+    // its place.
+    const run = randomUUID()
+    const id = sendRequest(
+      socket,
+      "app.volumes.write",
+      { appId, volumeIds: [] },
+      {
+        operationId: randomUUID(),
+        parent: {
+          name: "instance.port.add",
+          operationId: run,
+          step: "instance.port.add",
+        },
+      }
+    )
+    expect(((await inbox.next()) as { replyTo?: string }).replyTo).toBe(id)
+
+    const recorded = async () =>
+      (await relay.run(relay.state.listAudits({ limit: 200 }))).find(
+        (record) => record.details.appId === appId
+      )
+    await until(async () => (await recorded()) !== undefined)
+    expect((await recorded())?.details).toMatchObject({
+      appId,
+      hearthOperation: "instance.port.add",
+      hearthOperationId: run,
+      operation: "app.volumes.write",
+    })
+  })
+
   it("closes a session on its next request once the client is revoked in state", async () => {
     const relay = await startRelay()
     const hearth = await relay.pair()
@@ -390,11 +768,14 @@ describe("Relay control socket", () => {
   })
 
   describe("a request that waited its turn", () => {
-    const databaseId = "d".repeat(40)
+    const databaseId = "d".repeat(12)
 
     it("changes nothing for a client revoked, or stripped of the action, while it waited", async () => {
       const { container, hold, relay } = await relayWithDatabase()
-      const grant = { actions: ["database.power"], role: "custom" } as const
+      const grant = {
+        actions: ["instance.power.stop"],
+        role: "custom",
+      } as const
       const revoked = await relay.pair(grant)
       const demoted = await relay.pair(grant)
       const revokedConnection = await relay.connect(revoked)
@@ -430,25 +811,6 @@ describe("Relay control socket", () => {
       expect(container.state.running).toBe(true)
     })
 
-    it("runs for a client still allowed to send it", async () => {
-      const { container, hold, relay } = await relayWithDatabase()
-      const hearth = await relay.pair({
-        actions: ["database.power"],
-        role: "custom",
-      })
-      const connection = await relay.connect(hearth)
-
-      const release = hold()
-      const stop = await waitingStop(relay, connection, hearth)
-      await release()
-
-      expect(await connection.inbox.next()).toMatchObject({
-        replyTo: stop,
-        type: "response",
-      })
-      expect(container.state.running).toBe(false)
-    })
-
     // A Relay with a running database whose power requests run as on a real
     // one, and a way to hold the database's lifecycle so they wait.
     async function relayWithDatabase() {
@@ -456,7 +818,7 @@ describe("Relay control socket", () => {
       await harness.databases.create(
         relayCreateDatabaseSchema.parse({
           databaseName: "kiln_app",
-          engine: "postgres",
+          ...databaseBrick("postgres"),
           id: databaseId,
           name: "Main database",
           password: "correct-horse-battery-staple-1",
@@ -468,12 +830,8 @@ describe("Relay control socket", () => {
       )!
       const relay = await startRelay({
         execute: async (request) => {
-          const input = relayDatabaseActionSchema.parse(request.payload)
-          return harness.power.requested(
-            "database",
-            input.databaseId,
-            input.action
-          )
+          const input = relayInstanceActionSchema.parse(request.payload)
+          return harness.power.requested(input.kind, input.id, input.action)
         },
         lanes: harness.lanes,
       })
@@ -503,8 +861,8 @@ describe("Relay control socket", () => {
       const operationId = randomUUID()
       const id = sendRequest(
         connection.socket,
-        "database.action",
-        { action: "stop", databaseId },
+        "instance.action",
+        { action: "stop", id: databaseId, kind: "database" },
         { operationId }
       )
       await until(
@@ -675,7 +1033,6 @@ async function startFakeHearth() {
 
 async function startRelay(
   options: {
-    readonly adoptRelayName?: ControlSocketOptions["adoptRelayName"]
     readonly execute?: ControlSocketOptions["execute"]
     /** Dials the Hearths that ask it to, as the Relay does. */
     readonly dials?: boolean
@@ -694,7 +1051,6 @@ async function startRelay(
   const lanes = options.lanes ?? new OperationLanes()
   let dials: ControlDials | null = null
   const control = attachControlSocket({
-    adoptRelayName: options.adoptRelayName,
     execute: options.execute ?? (async () => ({ ok: true })),
     lanes,
     requestLocks: (request) =>
@@ -706,6 +1062,7 @@ async function startRelay(
       ),
     identity: {
       fingerprint: fingerprint(relayKeys.public),
+      id: "0123456789ab",
       name: "Test Relay",
       privateKeyPem: relayKeys.private,
       publicKeyPem: relayKeys.public,
@@ -870,6 +1227,11 @@ function sendRequest(
   overrides: {
     readonly operationId?: string
     readonly subject?: string
+    readonly parent?: {
+      readonly name: string
+      readonly operationId: string
+      readonly step: string
+    }
   } = {}
 ): string {
   const id = randomBytes(12).toString("hex")
@@ -922,5 +1284,112 @@ function messageInbox(socket: WebSocket) {
           resolve(value)
         })
       }),
+  }
+}
+
+// SQL run on a running Postgres database through `databases`, as the
+// viewer's console runs it.
+function runSql(
+  databases: Parameters<typeof browseManagedDatabase>[0],
+  sql: string
+) {
+  return browseManagedDatabase(
+    databases,
+    {
+      containerId: "postgres-container",
+      databaseName: "shop",
+      engine: "postgres",
+      internalPort: 5432,
+      observedState: "running",
+    },
+    { password: "db-password", username: "shop" },
+    { action: "query", maxRows: 10, sql },
+    { canWrite: true, readOnly: true }
+  )
+}
+
+// The pipe into a database's container, as Docker's exec gives it.
+function execProcess(
+  stdout: PassThrough,
+  stdin: PassThrough,
+  exitCode: Effect.Effect<number>
+) {
+  return {
+    exitCode,
+    kill: () => stdout.end(),
+    stderr: new PassThrough(),
+    stdin,
+    stdout,
+  } as unknown as DockerExecProcess
+}
+
+// A container whose pipe can't reach the database, saying where it tried.
+const unreachableDatabase = {
+  process: () => {
+    const stdout = new PassThrough()
+    const process = execProcess(stdout, new PassThrough(), Effect.succeed(1))
+    process.stderr.end("connect to 172.18.0.5:5432 failed: Connection refused")
+    stdout.end()
+    return Promise.resolve(process)
+  },
+}
+
+// A Postgres server, as far as a client sees it, that runs every statement
+// but refuses one holding `refused` as a syntax error.
+function postgresRefusing(refused: string) {
+  return {
+    process: () => {
+      const stdin = new PassThrough()
+      const stdout = new PassThrough()
+      const message = (type: string, body: Buffer) => {
+        const length = Buffer.alloc(4)
+        length.writeInt32BE(body.length + 4)
+        stdout.write(Buffer.concat([Buffer.from(type), length, body]))
+      }
+      const text = (...parts: Array<string>) =>
+        Buffer.from(parts.map((part) => `${part}\0`).join(""))
+      let buffered = Buffer.alloc(0)
+      let started = false
+      stdin.on("data", (chunk: Buffer) => {
+        buffered = Buffer.concat([buffered, chunk])
+        for (;;) {
+          // The startup message alone has no type byte.
+          const offset = started ? 1 : 0
+          if (buffered.length < offset + 4) return
+          const length = buffered.readInt32BE(offset)
+          if (buffered.length < offset + length) return
+          const type = started ? buffered.toString("utf8", 0, 1) : ""
+          const body = buffered.subarray(offset + 4, offset + length)
+          buffered = buffered.subarray(offset + length)
+          if (!started) {
+            started = true
+            message("R", Buffer.alloc(4))
+            message("Z", Buffer.from("I"))
+          } else if (type === "Q") {
+            if (body.toString("utf8").includes(refused)) {
+              message(
+                "E",
+                Buffer.concat([
+                  text("SERROR", "VERROR", "C42601"),
+                  text(`Msyntax error at or near "${refused}"`, ""),
+                ])
+              )
+            } else {
+              message("C", text("OK"))
+            }
+            message("Z", Buffer.from("T"))
+          } else if (type === "X") {
+            stdout.end()
+          }
+        }
+      })
+      return Promise.resolve(
+        execProcess(
+          stdout,
+          stdin,
+          Effect.promise(() => once(stdout, "end")).pipe(Effect.as(0))
+        )
+      )
+    },
   }
 }

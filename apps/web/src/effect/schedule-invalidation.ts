@@ -6,14 +6,16 @@ import { databaseTable } from "@/lib/database-config"
 
 /**
  * What a change can make Hearth send again: the schedules backing up one
- * target, or every schedule backing up to one destination.
+ * target, every schedule backing up to one destination, or all that back up.
  */
 export type ScheduleInvalidationScope =
+  | { everyBackup: true }
   | { storageId: string }
   | {
       backupOnly?: boolean
       relayId: string
-      target: { id: string; kind: BackupTargetKind }
+      // An App is no backup target, and a schedule still names one.
+      target: { id: string; kind: BackupTargetKind | "app" }
     }
 
 /**
@@ -29,6 +31,21 @@ export const invalidateScheduleDeploymentsEffect = Effect.fnUntraced(function* (
   scope: ScheduleInvalidationScope
 ) {
   const now = yield* Clock.currentTimeMillis
+  if ("everyBackup" in scope) {
+    yield* transaction.execute(
+      `UPDATE ${databaseTable("schedule_deployment")} deployment
+          SET deployment.status = 'pending',
+              deployment.desired_generation = deployment.desired_generation + 1,
+              deployment.updated_at = ?
+        WHERE EXISTS (
+          SELECT 1 FROM ${databaseTable("schedule_action")} action
+           WHERE action.schedule_id = deployment.schedule_id
+             AND action.action_type = 'backup'
+        )`,
+      [now]
+    )
+    return
+  }
   if ("storageId" in scope) {
     yield* transaction.execute(
       `UPDATE ${databaseTable("schedule_deployment")} deployment
@@ -45,17 +62,26 @@ export const invalidateScheduleDeploymentsEffect = Effect.fnUntraced(function* (
     )
     return
   }
-  // Compose volume IDs are <owning App ID>/<volume name>. Kiln volumes
-  // have no owner and aren't schedule targets.
-  const target =
+  // A volume is no App's, and any App on its Relay may be backed up with
+  // it: every App's backup schedules there are sent again, and those that
+  // name the volume itself.
+  const backupOnly = scope.backupOnly || scope.target.kind === "volume"
+  const [kinds, ids]: [string, ReadonlyArray<string>] =
     scope.target.kind === "platform"
-      ? { id: scope.relayId, kind: "relay" }
+      ? [
+          "target.target_kind = 'relay' AND target.target_id = ?",
+          [scope.relayId],
+        ]
       : scope.target.kind === "volume"
-        ? scope.target.id.includes("/")
-          ? { id: scope.target.id.split("/")[0]!, kind: "app" }
-          : null
-        : scope.target
-  if (!target) return
+        ? [
+            `(target.target_kind = 'app'
+              OR (target.target_kind = 'volume' AND target.target_id = ?))`,
+            [scope.target.id],
+          ]
+        : [
+            "target.target_kind = ? AND target.target_id = ?",
+            [scope.target.kind, scope.target.id],
+          ]
   yield* transaction.execute(
     `UPDATE ${databaseTable("schedule_deployment")} deployment
          JOIN ${databaseTable("schedule_target")} target
@@ -64,10 +90,9 @@ export const invalidateScheduleDeploymentsEffect = Effect.fnUntraced(function* (
           SET deployment.status = 'pending',
               deployment.desired_generation = deployment.desired_generation + 1,
               deployment.updated_at = ?
-        WHERE target.relay_id = ? AND target.target_kind = ?
-          AND target.target_id = ?
+        WHERE target.relay_id = ? AND ${kinds}
           ${
-            scope.backupOnly
+            backupOnly
               ? `AND EXISTS (
             SELECT 1 FROM ${databaseTable("schedule_action")} action
              WHERE action.schedule_id = deployment.schedule_id
@@ -75,6 +100,6 @@ export const invalidateScheduleDeploymentsEffect = Effect.fnUntraced(function* (
           )`
               : ""
           }`,
-    [now, scope.relayId, target.kind, target.id]
+    [now, scope.relayId, ...ids]
   )
 })

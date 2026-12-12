@@ -1,5 +1,16 @@
 import { createServerFn } from "@tanstack/react-start"
-import { appIdSchema, relayIdSchema } from "@workspace/contracts"
+import {
+  appIdSchema,
+  databaseIdSchema,
+  instanceIdSchema,
+  relayIdSchema,
+  relayInstanceWebRouteIdSchema,
+  relayInstanceWebRouteInputSchema,
+  relayInstanceWebRouteNameSchema,
+  relaySubject,
+  relayWebRouteRedirectSchema,
+  relayWebRouteWwwSchema,
+} from "@workspace/contracts"
 import { z } from "zod"
 
 import {
@@ -7,17 +18,23 @@ import {
   domainNameSchema,
   vanityLabelSchema,
 } from "@/lib/domain-schemas"
+import { runOperationPromise } from "@/operations/operation"
+import { requireEligibleResourceUser } from "@/server/auth"
 import {
   createInstanceDomainHandler,
   getInstanceDomainHandler,
   removeInstanceDomainHandler,
   updateInstanceDomainHandler,
-} from "@/server/domains.server"
+} from "@/server/addresses.server"
 import {
+  addManualDomainHandler,
   deleteDomainConnectionHandler,
   discoverCloudflareDomainsHandler,
   getDomainSettingsHandler,
   getManualWebHostnamesHandler,
+  manualDomainInputSchema,
+  removeManualDomainHandler,
+  removeManualDomainInputSchema,
   resyncDomainAssignmentsHandler,
   saveDomainConnectionHandler,
 } from "@/server/domain-settings.server"
@@ -27,6 +44,13 @@ import {
   getResourceWebHostnamesHandler,
   releaseWebHostnameHandler,
 } from "@/server/web-hostname-access.server"
+import {
+  addWebRoute,
+  getWebRoutesHandler,
+  removeWebRoute,
+  setPrimaryWebRoute,
+  updateWebRoute,
+} from "@/server/web-routes.server"
 
 const apiTokenSchema = z.string().trim().min(20).max(512)
 const zoneIdSchema = z.string().regex(/^[a-f0-9]{32}$/u)
@@ -59,7 +83,7 @@ const discoverDomainsInputSchema = z.object({
 })
 
 const instanceDomainInputSchema = z.object({
-  instanceId: z.string().regex(/^[a-f0-9]{40}$/u),
+  instanceId: instanceIdSchema,
   relayId: relayIdSchema,
 })
 
@@ -70,11 +94,13 @@ const createInstanceDomainInputSchema = instanceDomainInputSchema.extend({
   vanityLabel: vanityLabelSchema.optional(),
 })
 
+// A change names only what changes: a name or a domain left out keeps the
+// address's own, as it stands once its game server's DNS is held.
 const updateInstanceDomainInputSchema = z.object({
-  domain: domainNameSchema,
+  domain: domainNameSchema.optional(),
   id: domainIdSchema,
   primary: z.boolean(),
-  vanityLabel: vanityLabelSchema,
+  vanityLabel: vanityLabelSchema.optional(),
 })
 
 const removeInstanceDomainInputSchema = z.object({ id: domainIdSchema })
@@ -82,7 +108,7 @@ const removeInstanceDomainInputSchema = z.object({ id: domainIdSchema })
 const resourceWebHostnamesInputSchema = z.discriminatedUnion("resourceType", [
   z.object({
     relayId: relayIdSchema,
-    resourceId: z.string().regex(/^[a-f0-9]{40}$/u),
+    resourceId: instanceIdSchema,
     resourceType: z.literal("instance"),
   }),
   z.object({
@@ -90,7 +116,64 @@ const resourceWebHostnamesInputSchema = z.discriminatedUnion("resourceType", [
     resourceId: appIdSchema,
     resourceType: z.literal("app"),
   }),
+  z.object({
+    relayId: relayIdSchema,
+    resourceId: databaseIdSchema,
+    resourceType: z.literal("database"),
+  }),
 ])
+
+// A game server or an App, whose web routes change one at a time.
+const webRoutesResourceSchema = z.object({
+  relayId: relayIdSchema,
+  resourceId: instanceIdSchema,
+  resourceType: z.enum(["app", "instance"]),
+})
+
+// A route as the Domain form makes one. Which routes are a Kiln file's is
+// only the file's to say, never a request's.
+const createWebRouteInputSchema = webRoutesResourceSchema.extend({
+  /** Where Undo puts a removed route back among its routes. */
+  position: z.number().int().min(0).max(1024).optional(),
+  /** The dialog's switch, when the person switched it. */
+  proxied: z.boolean().optional(),
+  /** Whether the route Undo puts back went through Cloudflare's proxy. */
+  wasProxied: z.boolean().optional(),
+  route: relayInstanceWebRouteInputSchema.omit({ kilnFile: true }),
+})
+
+const routeShape = relayInstanceWebRouteInputSchema.shape
+
+// What an edit changes of one route: the rest stays as the route is saved.
+const saveWebRouteInputSchema = webRoutesResourceSchema.extend({
+  change: z
+    .object({
+      hostname: routeShape.hostname.optional(),
+      httpsRedirect: z.boolean().optional(),
+      name: relayInstanceWebRouteNameSchema.optional(),
+      path: routeShape.path.optional(),
+      proxied: z.boolean().optional(),
+      redirect: z
+        .object({
+          permanent: z.boolean().optional(),
+          preservePath: z.boolean().optional(),
+          to: relayWebRouteRedirectSchema.shape.to.optional(),
+        })
+        .strict()
+        .nullable()
+        .optional(),
+      service: routeShape.service,
+      stripPrefix: z.boolean().optional(),
+      targetPort: routeShape.targetPort.unwrap().optional(),
+      www: relayWebRouteWwwSchema.optional(),
+    })
+    .strict(),
+  id: relayInstanceWebRouteIdSchema,
+})
+
+const deleteWebRouteInputSchema = webRoutesResourceSchema.extend({
+  id: relayInstanceWebRouteIdSchema,
+})
 
 const releaseWebHostnameInputSchema = z.object({ id: domainIdSchema })
 
@@ -129,6 +212,8 @@ export type RemoveInstanceDomainInput = z.infer<
 export type ResourceWebHostnamesInput = z.infer<
   typeof resourceWebHostnamesInputSchema
 >
+export type CreateWebRouteInput = z.infer<typeof createWebRouteInputSchema>
+export type SaveWebRouteInput = z.infer<typeof saveWebRouteInputSchema>
 export type ReleaseWebHostnameInput = z.infer<
   typeof releaseWebHostnameInputSchema
 >
@@ -170,8 +255,6 @@ export interface ManagedDomainOverview {
     game: string | undefined
     implementation: string | undefined
     name: string
-    /** The `/server/$serverId` param, as the Game Servers table links it. */
-    routeId: string
   }
   srvActive: boolean
   status: "active" | "error" | "pending" | "removing"
@@ -218,8 +301,11 @@ export interface WebHostnameOverview {
         id: string
         kind: "app"
         name: string
-        /** The `/app/$appId` param. */
-        routeId: string
+      }
+    | {
+        id: string
+        kind: "database"
+        name: string
       }
     | {
         brickId: string | undefined
@@ -227,8 +313,6 @@ export interface WebHostnameOverview {
         implementation: string | undefined
         kind: "server"
         name: string
-        /** The `/server/$serverId` param. */
-        routeId: string
       }
   /** What its certificate waits for; null once it has one. */
   certificate: WebHostnameCertificate | null
@@ -287,7 +371,17 @@ export interface ResourceWebHostname {
   pointsAtRelay: boolean
   /** Through Cloudflare's proxy; null when Kiln doesn't know. */
   proxied: boolean | null
-  status: Exclude<WebHostnameOverview["status"], "manual">
+  /** `manual`: under a domain managed elsewhere, so Kiln keeps no record. */
+  status: WebHostnameOverview["status"]
+}
+
+/** A domain its owner manages elsewhere, as the Domains page lists it. */
+export interface ManualDomainOverview {
+  domain: string
+  /** How many names Kiln holds under it. */
+  names: number
+  /** Kiln's, which administrators manage. */
+  platform: boolean
 }
 
 export interface DiscoveredCloudflareZone {
@@ -316,6 +410,19 @@ export const deleteDomainConnection = createServerFn({ method: "POST" })
   .validator(deleteDomainConnectionInputSchema)
   .handler(({ data }) => deleteDomainConnectionHandler(data))
 
+/**
+ * Adds a domain managed elsewhere, and holds the names Relays already route
+ * under it for the instances that route them.
+ */
+export const addManualDomain = createServerFn({ method: "POST" })
+  .validator(manualDomainInputSchema)
+  .handler(({ data }) => addManualDomainHandler(data))
+
+/** Removes a domain managed elsewhere that no name is under. */
+export const removeManualDomain = createServerFn({ method: "POST" })
+  .validator(removeManualDomainInputSchema)
+  .handler(({ data }) => removeManualDomainHandler(data))
+
 export const resyncDomainAssignments = createServerFn({
   method: "POST",
 }).handler(() => resyncDomainAssignmentsHandler())
@@ -335,6 +442,68 @@ export const updateInstanceDomain = createServerFn({ method: "POST" })
 export const removeInstanceDomain = createServerFn({ method: "POST" })
   .validator(removeInstanceDomainInputSchema)
   .handler(({ data }) => removeInstanceDomainHandler(data))
+
+/** An instance's web routes, and whether its Relay's proxy serves them. */
+export const getWebRoutes = createServerFn({ method: "GET" })
+  .validator(resourceWebHostnamesInputSchema)
+  .handler(async ({ data }) => {
+    const user = await requireEligibleResourceUser()
+    return getWebRoutesHandler(
+      { person: user, subject: relaySubject({ user }) },
+      data
+    )
+  })
+
+/**
+ * Adds one web route to a game server or an App, beside the routes it has
+ * once its DNS is held. Answers with its routes and primary address.
+ */
+export const createWebRoute = createServerFn({ method: "POST" })
+  .validator(createWebRouteInputSchema)
+  .handler(async ({ data }) =>
+    runOperationPromise(addWebRoute, data, {
+      user: await requireEligibleResourceUser(),
+    })
+  )
+
+/** Changes one web route, by its ID, as its edit asks. */
+export const saveWebRoute = createServerFn({ method: "POST" })
+  .validator(saveWebRouteInputSchema)
+  .handler(async ({ data: { id, ...change } }) =>
+    runOperationPromise(
+      updateWebRoute,
+      { ...change, route: { id } },
+      { user: await requireEligibleResourceUser() }
+    )
+  )
+
+/** Removes one web route, by its ID. */
+export const deleteWebRoute = createServerFn({ method: "POST" })
+  .validator(deleteWebRouteInputSchema)
+  .handler(async ({ data: { id, ...resource } }) =>
+    runOperationPromise(
+      removeWebRoute,
+      { ...resource, route: { id } },
+      { user: await requireEligibleResourceUser() }
+    )
+  )
+
+/** Makes one of an App's web routes its primary address. */
+export const updatePrimaryWebRoute = createServerFn({ method: "POST" })
+  .validator(
+    z.object({
+      appId: appIdSchema,
+      relayId: relayIdSchema,
+      routeId: relayInstanceWebRouteIdSchema,
+    })
+  )
+  .handler(async ({ data: { routeId, ...app } }) =>
+    runOperationPromise(
+      setPrimaryWebRoute,
+      { ...app, route: { id: routeId } },
+      { user: await requireEligibleResourceUser() }
+    )
+  )
 
 export const getResourceWebHostnames = createServerFn({ method: "GET" })
   .validator(resourceWebHostnamesInputSchema)

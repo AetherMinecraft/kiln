@@ -1,39 +1,24 @@
 import { createServerFn } from "@tanstack/react-start"
 import { Effect } from "effect"
 import {
-  appIdFromFileRoot,
-  isRelayFileRoot,
   projectRelayInstanceOverview,
   relayFileActivitySchema,
-  relayFileContentSchema,
   relayDirectoryPageInputSchema,
-  relayDirectoryPageSchema,
   relayDirectorySizesInputSchema,
   relayDirectorySizesSchema,
   relayFileSearchPageInputSchema,
   relayFileSearchPageSchema,
   relayFileEntrySchema,
   relayFileMutationInputSchema,
-  relayFileMutationResultSchema,
   relayFileTreeSchema,
-  relayConsoleCommandResultSchema,
   relayConsoleCommandSchema,
   relayConsoleCompletionInputSchema,
   relayConsoleCompletionSchema,
-  relayInstanceActionSchema,
-  relayInstanceNameSchema,
-  relayInstancePortLeaseReleaseSchema,
-  relayInstancePortLeaseRequestSchema,
-  relayInstancePortLeaseSchema,
-  relayInstancePortInputsSchema,
   relayInstanceResourceSnapshotSchema,
-  relayInstanceWebRouteInputsSchema,
-  relayInstanceWebRouteStateSchema,
   relayMclogsUploadResultSchema,
   relayIdSchema,
   relayInstanceSchema,
   relayRemoveDatabaseConnectionSchema,
-  relayControlDeadlineMs,
   relaySaveFileInputSchema,
   databaseMutateInputSchema,
   databaseMutateResultSchema,
@@ -42,97 +27,65 @@ import {
   databaseQueryResultSchema,
   databaseRowsInputSchema,
   databaseRowsSchema,
+  relaySubject,
   type DatabaseReadRequest,
   type DatabaseWriteRequest,
-  relaySnapshotSchema,
-  webRouteHostnames,
 } from "@workspace/contracts"
 import { z } from "zod"
 
 import {
-  allowedInstanceIdsForUser,
   canReadRelayNode,
-  hasPlatformPermission,
-  isPlatformAdmin,
-  listUserGrants,
+  requireFileRootPermission,
   requireRelayPermission,
-  visibleRelaysForUser,
-  type AccessGrant,
 } from "@/lib/access-control"
-import {
-  instanceScope,
-  resolveScopeAuthorization,
-} from "@/lib/scope-authorization.server"
+import type { FileRootAccess } from "@/lib/file-root-permissions"
 import {
   listFileActivity,
   recordFileEdited,
   recordFileViewed,
   setFilePinned,
 } from "@/lib/file-activity"
-import {
-  instancePortsWritePermission,
-  type AccessPermission,
-} from "@/lib/permissions"
+import type { AccessPermission } from "@/lib/permissions"
 import type { AuthenticatedUser } from "@/lib/auth-session"
 import { requireEligibleResourceUser } from "@/server/auth"
+import {
+  leaseInstancePort,
+  portLeaseInputSchema,
+  portLeaseReleaseInputSchema,
+  releaseInstancePortLease,
+} from "@/server/instance-ports.server"
 import { resourceOperation } from "@/server/resource-operation.server"
 import {
-  AuthenticationError,
-  ExternalServiceError,
-  ResourceNotFoundError,
-} from "@/effect/errors"
-import { forkAppEffect, runAppEffect, traceAppPromise } from "@/effect/runtime"
+  authorizedRelayEntry,
+  authorizedRelays,
+  freshRelaySnapshot,
+  instanceRelay,
+  mergeRelaySnapshots,
+  publicRelayState,
+  readRelayDirectoryPage,
+  readRelayFile,
+  readRelayNodeReadings,
+  readServerWorkspace,
+  relayFetch,
+} from "@/server/relay-snapshots.server"
+import { AuthenticationError, ExternalServiceError } from "@/effect/errors"
+import { runAppEffect, traceAppPromise } from "@/effect/runtime"
+import { applyManagedDomainAddressesEffect } from "@/server/addresses.server"
 import {
-  applyManagedDomainAddressesEffect,
-  provisionInstanceDomainBestEffort,
-} from "@/server/domains.server"
-import { syncInstanceDomainAfterPortUpdateBestEffort } from "@/server/relay-port-update.server"
-import { webRoutesForRelay } from "@/server/web-route-compatibility.server"
-import { deleteConfirmationSchema } from "@/lib/delete-confirmation"
-import { webRouteProxySchema } from "@/lib/domain-schemas"
-import {
-  instanceDeletionName,
-  requireDeleteConfirmation,
-} from "@/lib/delete-confirmation.server"
-import {
-  awaitResourceDeletion,
-  requestResourceDeletion,
-} from "@/lib/resource-deletion.server"
-import {
-  cachedRelayFallbackJsonEffect,
   cachedRelayJsonEffect,
-  invalidateRelayCache,
   relayCachePolicy,
-  relayFetchEffect,
   relayJsonEffect,
-  writeRelayCache,
 } from "@/lib/relay-client"
-import { relayConsoleTransport } from "@/lib/relay-console-route"
-import type { RelayEndpoint } from "@/lib/relay-client"
-import {
-  relayFleetInstance,
-  relayInstanceRouteId,
-  type RelayFleetSnapshot,
-  type RelayReachability,
-} from "@/lib/relay-fleet"
+import { relayFleetInstance, type RelayFleetSnapshot } from "@/lib/relay-fleet"
 import type { PersistedRelay } from "@/lib/relay-registry"
-import { activeRelay, listPersistedRelays } from "@/lib/relay-registry"
-import { resolveMclogsApiUrl } from "@/lib/mclogs"
+import { listPersistedRelays } from "@/lib/relay-registry"
+import { hearthSettings, readHearthSetting } from "@/lib/settings"
 import { publishRealtimeChange } from "@/lib/realtime-source.server"
 import {
   isRelayUpdating,
-  relayConnectionNode,
   relayConnectionProxyMode,
-  relayConnectionFailing,
-  relayConnectionSnapshot,
   relayConnectionState,
 } from "@/lib/relay-connection"
-import {
-  relayInstanceRouteIdentifier,
-  resolveRelayInstance,
-} from "@/lib/relay-selectors"
-import { updateInstanceSourceName } from "@/lib/instance-registry"
-import { dnsKey } from "@/lib/dns-operations"
 import { filePinsKey, fileRootKey } from "@/lib/file-lanes"
 import { exclusive, resourceKey, shared } from "@/operations/lanes"
 import {
@@ -141,6 +94,14 @@ import {
   signedIn,
 } from "@/operations/operation"
 import { promiseEffect } from "@/effect/promise"
+import { sendConsoleCommand } from "@/server/game-server-console.server"
+import {
+  changeFiles,
+  fileOperation,
+  publishFileActivityChange,
+  recordFileActivityBestEffort,
+  saveFile,
+} from "@/server/file-changes.server"
 
 const instanceInputSchema = z.object({
   instanceId: z.string().min(1),
@@ -169,22 +130,6 @@ const directorySizesInputSchema = relayDirectorySizesInputSchema.extend({
 
 const fileSearchPageInputSchema = relayFileSearchPageInputSchema.extend({
   relayId: relayIdSchema,
-})
-
-const instanceNameInputSchema = instanceInputSchema.extend({
-  name: relayInstanceNameSchema,
-})
-
-const deleteInstanceInputSchema = instanceInputSchema
-  .extend(deleteConfirmationSchema.shape)
-  .extend({
-    createBackup: z.boolean().default(true),
-    storageId: z.uuid().nullable(),
-  })
-
-const deleteInstanceResultSchema = z.object({
-  deleted: z.literal(true),
-  instanceId: z.string(),
 })
 
 const filePathSchema = z
@@ -225,27 +170,6 @@ const fileMutationInputSchema = z.intersection(
   relayFileMutationInputSchema
 )
 
-const actionInputSchema = instanceInputSchema.extend(
-  relayInstanceActionSchema.shape
-)
-
-const webRoutesInputSchema = instanceInputSchema.extend({
-  proxy: webRouteProxySchema.optional(),
-  routes: relayInstanceWebRouteInputsSchema,
-})
-
-const portsInputSchema = instanceInputSchema.extend({
-  ports: relayInstancePortInputsSchema,
-})
-
-const portLeaseInputSchema = instanceInputSchema.extend(
-  relayInstancePortLeaseRequestSchema.omit({ overridePortRange: true }).shape
-)
-
-const portLeaseReleaseInputSchema = instanceInputSchema.extend(
-  relayInstancePortLeaseReleaseSchema.shape
-)
-
 const consoleCommandInputSchema = instanceInputSchema.extend(
   relayConsoleCommandSchema.shape
 )
@@ -277,9 +201,6 @@ const mclogsResponseSchema = z.object({
   expires: z.number().int(),
 })
 
-const relayWarningIntervalMs = 60_000
-const relayWarningAt = new Map<string, number>()
-
 export const getRelaySnapshot = createServerFn({ method: "GET" }).handler(
   async () => {
     const user = await requireEligibleResourceUser()
@@ -287,39 +208,12 @@ export const getRelaySnapshot = createServerFn({ method: "GET" }).handler(
   }
 )
 
-/**
- * Live node usage for the Relays table and the Relay Info page. After
- * authorization it reads the node this process's control socket last received
- * (kept current by node resource deltas): no Relay round trip, cache read, or
- * snapshot validation. A Relay is omitted while this process has no
- * authenticated connection to it, and shows no reading; another Hearth
- * process's sockets are not consulted. `relayMemory` is null for Relays that
- * predate memory reporting.
- */
+/** Live node usage for the overview map and the Relay Info page. */
 export const getRelayNodeReadings = createServerFn({
   method: "GET",
-}).handler(async () => {
-  const user = await requireEligibleResourceUser()
-  const { grants, relays } = await authorizedRelays(
-    user,
-    await listPersistedRelays()
-  )
-  return relays.flatMap((relay) => {
-    if (!relay.enabled || !canReadRelayNode(user, relay.id, grants)) return []
-    const node = relayConnectionNode(relay.id)
-    return node
-      ? [
-          {
-            cpu: node.cpu,
-            memory: node.memory,
-            relayId: relay.id,
-            relayMemory: node.relayMemory ?? null,
-            storage: node.storage,
-          },
-        ]
-      : []
-  })
-})
+}).handler(async () =>
+  readRelayNodeReadings(await requireEligibleResourceUser())
+)
 
 /**
  * Each readable Relay's proxy mode, from the snapshot its connection last
@@ -373,95 +267,13 @@ export const getFreshRelayInstance = createServerFn({ method: "GET" })
     return managed ?? null
   })
 
-/**
- * One game server's page: the server and its node, in the fleet snapshot's
- * shape, and its Relay's connection. The route resolves against every game
- * server the reader can see, as with the fleet, so ambiguous and canonical
- * identifiers match it. Connected Relays answer from the state they push to
- * Hearth, without a Relay round trip.
- */
+/** One game server's page (`readServerWorkspace`). */
 export const getServerWorkspace = createServerFn({ method: "GET" })
   .validator(serverWorkspaceInputSchema)
   .handler(async ({ data }) => {
     const user = await requireEligibleResourceUser()
     return readServerWorkspace(user, data.serverId)
   })
-
-// Reading pushed snapshots skips the read-through cache, which also keeps a
-// Relay's last-known snapshot for while it is offline. Keep that current, at
-// most every few seconds per Relay.
-const lastKnownSnapshotIntervalMs = 15_000
-const lastKnownSnapshotWrites = new Map<string, number>()
-
-function rememberPushedSnapshot(
-  relayId: string,
-  snapshot: NonNullable<ReturnType<typeof relayConnectionSnapshot>>
-) {
-  const now = Date.now()
-  const last = lastKnownSnapshotWrites.get(relayId)
-  if (last !== undefined && now - last < lastKnownSnapshotIntervalMs) return
-  lastKnownSnapshotWrites.set(relayId, now)
-  forkAppEffect(
-    "relay.snapshot.remember",
-    writeRelayCache(relayCachePolicy.snapshot(relayId), snapshot)
-  )
-}
-
-async function readServerWorkspace(user: AuthenticatedUser, serverId: string) {
-  const { grants, relays: visibleRelays } = await authorizedRelays(
-    user,
-    await listPersistedRelays()
-  )
-  const entries = await Promise.all(
-    visibleRelays
-      .filter((relay) => relay.enabled)
-      .map(async (relay) => {
-        const pushed = relayConnectionSnapshot(relay.id)
-        if (pushed) rememberPushedSnapshot(relay.id, pushed)
-        return pushed
-          ? {
-              relay,
-              snapshot: authorizeRelaySnapshot(pushed, relay, user, grants),
-              status: "connected" as const,
-            }
-          : authorizedRelayEntry(relay, user, grants, {
-              fallbackOnError: true,
-              warnOnUnavailable: false,
-            })
-      })
-  )
-  const instances = entries.flatMap(({ relay, snapshot }) =>
-    (snapshot?.instances ?? []).map((instance) => ({
-      ...instance,
-      relayId: relay.id,
-      routeId: relayInstanceRouteId(relay.id, instance.shortId),
-    }))
-  )
-  const resolution = resolveRelayInstance(instances, serverId)
-  if (resolution.status === "ambiguous") return { status: "ambiguous" as const }
-  if (resolution.status === "not-found") return { status: "not-found" as const }
-  const { instance } = resolution
-  const entry = entries.find(({ relay }) => relay.id === instance.relayId)
-  if (!entry?.snapshot) return { status: "not-found" as const }
-  const snapshot = await mergeRelaySnapshots([
-    {
-      ...entry,
-      snapshot: {
-        ...entry.snapshot,
-        instances: entry.snapshot.instances.filter(
-          (candidate) => candidate.id === instance.id
-        ),
-      },
-    },
-  ])
-  return {
-    status: "found" as const,
-    relay: publicRelayState(entry),
-    // Null when the short ID is shared and no Relay-qualified ID is unique.
-    routeIdentifier: relayInstanceRouteIdentifier(instances, instance) ?? null,
-    snapshot,
-  }
-}
 
 export const getRelayInstances = createServerFn({ method: "GET" }).handler(
   async () => {
@@ -504,132 +316,18 @@ export const getRelayConnectionState = createServerFn({
   })
 })
 
-function warnRelayUnavailable(relayId: string, cause: unknown) {
-  const now = Date.now()
-  const lastWarning = relayWarningAt.get(relayId) ?? 0
-  if (now - lastWarning < relayWarningIntervalMs) return
-  relayWarningAt.set(relayId, now)
-  console.warn(`[Kiln Relay] Could not reach Relay ${relayId}:`, cause)
-}
-
-// What a change that provisions a game server's domains also holds, so
-// its DNS step runs inside it.
-const instanceDnsKey = (input: { instanceId: string; relayId: string }) =>
-  dnsKey({
-    relayId: input.relayId,
-    resourceId: input.instanceId,
-    resourceType: "instance",
-  })
-
-const renameInstance = resourceOperation({
-  kind: "instance",
-  id: (input: z.infer<typeof instanceNameInputSchema>) => input.instanceId,
-  name: "instance.rename",
-  lock: { part: "name" },
-  doing: "Renaming this game server",
-  permission: () => "instance.configuration.write",
-  run: renameInstanceHandler,
-})
-
-export const updateInstanceName = createServerFn({ method: "POST" })
-  .validator(instanceNameInputSchema)
-  .handler(async ({ data }) =>
-    runOperationPromise(renameInstance, data, {
-      user: await instanceSessionUser(),
-    })
-  )
-
-async function renameInstanceHandler(
-  user: AuthenticatedUser,
-  data: z.infer<typeof instanceNameInputSchema>
-) {
-  const relay = await instanceRelay(data.relayId)
-  const snapshot = relaySnapshotSchema.parse(
-    await relayRequestRaw(relay, "/v1/snapshot")
-  )
-  const instance = snapshot.instances.find(
-    (item) => item.id === data.instanceId
-  )
-  if (!instance) throw new Error("Instance not found")
-
-  const renamed = relayInstanceSchema.parse(
-    await relayRequestRaw(
-      relay,
-      `/v1/instances/${encodeURIComponent(instance.id)}`,
-      {
-        body: JSON.stringify({ name: data.name }),
-        method: "PUT",
-      },
-      undefined,
-      user.id
-    )
-  )
-  await updateInstanceSourceName(relay.id, renamed)
-  await runAppEffect(
-    "relay.snapshot.invalidate",
-    invalidateRelayCache(relayCachePolicy.snapshot(relay.id))
-  )
-  publishRealtimeChange({
-    instance: renamed,
-    relayId: relay.id,
-    type: "instance.upsert",
-  })
-  return { ...projectRelayInstanceOverview(renamed), relayId: relay.id }
-}
-
-export const deleteInstance = createServerFn({ method: "POST" })
-  .validator(deleteInstanceInputSchema)
-  .handler(async ({ data }) => {
-    const { relay, user } = await instanceRelayAccess(data.relayId)
-    // Deletion weighs delete and backup authority; resolve the grants once.
-    const authorization = await resolveScopeAuthorization({
-      scope: instanceScope(relay.id, data.instanceId),
-      user,
-    })
-    authorization.require("instance.delete")
-    await requireDeleteConfirmation({
-      confirmation: data.confirmation,
-      name: await instanceDeletionName(relay, data.instanceId),
-      password: data.password,
-      user,
-    })
-
-    if (data.createBackup) authorization.require("backup.create")
-    // Frozen, backed up if asked, then deleted, as one operation that goes
-    // on in the background if it outlasts this request.
-    const deletion = await requestResourceDeletion({
-      finalBackup: data.createBackup,
-      kind: "instance",
-      relayId: relay.id,
-      resourceId: data.instanceId,
-      storageId: data.storageId,
-      user,
-    })
-    await awaitResourceDeletion(deletion)
-    return {
-      ...deleteInstanceResultSchema.parse({
-        deleted: true,
-        instanceId: data.instanceId,
-      }),
-      relayId: relay.id,
-    }
-  })
-
 export const sendRelayConsoleCommand = createServerFn({ method: "POST" })
   .validator(consoleCommandInputSchema)
   .handler(async ({ data }) => {
-    const value = await relayRequest(
-      `/v1/instances/${encodeURIComponent(data.instanceId)}/console`,
-      {
-        body: JSON.stringify({ command: data.command }),
-        headers: { "Content-Type": "application/json" },
-        method: "POST",
-      },
-      "instance.console.write",
-      data.instanceId,
-      data.relayId
+    const user = await instanceSessionUser()
+    return runAppEffect(
+      "relay.console.write",
+      sendConsoleCommand(
+        { person: user, subject: relaySubject({ user }) },
+        { id: data.instanceId, relayId: data.relayId },
+        data.command
+      )
     )
-    return relayConsoleCommandResultSchema.parse(value)
   })
 
 export const completeRelayConsoleCommand = createServerFn({ method: "POST" })
@@ -678,11 +376,12 @@ export const removeInstanceDatabaseConnection = createServerFn({
   )
 
 async function removeInstanceDatabaseConnectionHandler(
-  user: AuthenticatedUser,
-  data: z.infer<typeof removeDatabaseConnectionInputSchema>
+  _user: AuthenticatedUser,
+  data: z.infer<typeof removeDatabaseConnectionInputSchema>,
+  subject: string
 ) {
   const value = await relayInstanceRequest(
-    user,
+    subject,
     data.relayId,
     `/v1/instances/${encodeURIComponent(data.instanceId)}/database-connections`,
     {
@@ -703,19 +402,6 @@ async function removeInstanceDatabaseConnectionHandler(
   return { ...relayInstanceSchema.parse(value), relayId: data.relayId }
 }
 
-export const getInstanceWebRoutes = createServerFn({ method: "GET" })
-  .validator(instanceInputSchema)
-  .handler(async ({ data }) => {
-    const value = await relayRequest(
-      `/v1/instances/${encodeURIComponent(data.instanceId)}/web-routes`,
-      undefined,
-      "instance.network.read",
-      data.instanceId,
-      data.relayId
-    )
-    return relayInstanceWebRouteStateSchema.parse(value)
-  })
-
 export const getRelayInstanceResources = createServerFn({ method: "GET" })
   .validator(instanceInputSchema)
   .handler(async ({ data }) => {
@@ -733,167 +419,6 @@ export const getRelayInstanceResources = createServerFn({ method: "GET" })
     }
   })
 
-const instanceWebRoutesSchema = webRoutesInputSchema
-
-const saveInstanceWebRoutes = operation<
-  z.infer<typeof instanceWebRoutesSchema>
->()({
-  name: "webRoutes.instance.save",
-  doing: "Changing this game server's web routes",
-  authorize: ({ input, user }) =>
-    signedIn(user).pipe(
-      Effect.tap((person) =>
-        promiseEffect(() =>
-          requireRelayPermission({
-            instanceId: input.instanceId,
-            permission: "instance.network.write",
-            relayId: input.relayId,
-            user: person,
-          })
-        )
-      )
-    ),
-  locks: ({ input }) => [
-    exclusive(
-      dnsKey({
-        relayId: input.relayId,
-        resourceId: input.instanceId,
-        resourceType: "instance",
-      })
-    ),
-  ],
-  run: ({ context: user, input }) =>
-    promiseEffect(() => updateInstanceWebRoutesHandler(user, input)),
-  audit: ({ input }) => ({
-    id: input.instanceId,
-    kind: "instance",
-    relayId: input.relayId,
-  }),
-})
-
-export const updateInstanceWebRoutes = createServerFn({ method: "POST" })
-  .validator(instanceWebRoutesSchema)
-  .handler(async ({ data }) =>
-    runOperationPromise(saveInstanceWebRoutes, data, {
-      user: await instanceSessionUser(),
-    })
-  )
-
-async function updateInstanceWebRoutesHandler(
-  user: AuthenticatedUser,
-  data: z.infer<typeof instanceWebRoutesSchema>
-) {
-  // Checked as the operation was authorized. The person is passed in: code
-  // inside an operation never reads the request's session.
-  const relay = await activeRelay(data.relayId)
-  const resource = {
-    relayId: data.relayId,
-    resourceId: data.instanceId,
-    resourceType: "instance" as const,
-  }
-  const { saveClaimingWebRouteHostnames, syncWebRouteHostnames } =
-    await import("@/server/web-hostname-access.server")
-  const routes = await saveClaimingWebRouteHostnames(
-    user,
-    resource,
-    data.routes.flatMap(webRouteHostnames),
-    async () =>
-      relayInstanceWebRouteStateSchema.parse(
-        await (
-          await relayFetch(
-            relay,
-            `/v1/instances/${encodeURIComponent(data.instanceId)}/web-routes`,
-            {
-              body: JSON.stringify({
-                routes: webRoutesForRelay(data.relayId, data.routes),
-              }),
-              headers: { "Content-Type": "application/json" },
-              method: "PUT",
-            },
-            240_000,
-            user.id
-          )
-        ).json()
-      ),
-    data.proxy
-  )
-  publishRealtimeChange({
-    audience: { kind: "relays", relayIds: [data.relayId] },
-    scope: { instanceId: data.instanceId, relayId: data.relayId },
-    topics: ["instance-web-routes"],
-    type: "hearth.invalidate",
-  })
-  // Kiln keeps the DNS records of hostnames in zones it manages.
-  await syncWebRouteHostnames(resource)
-  return routes
-}
-
-const changeInstancePorts = resourceOperation({
-  kind: "instance",
-  id: (input: z.infer<typeof portsInputSchema>) => input.instanceId,
-  name: "instance.ports.update",
-  lock: { part: "ports" },
-  // A new public port moves its domains' address.
-  alsoLocks: (input) => [exclusive(instanceDnsKey(input))],
-  doing: "Changing this game server's ports",
-  permission: (input) => instancePortsWritePermission(input.ports),
-  run: updateInstancePortsHandler,
-})
-
-export const updateInstancePorts = createServerFn({ method: "POST" })
-  .validator(portsInputSchema)
-  .handler(async ({ data }) =>
-    runOperationPromise(changeInstancePorts, data, {
-      user: await instanceSessionUser(),
-    })
-  )
-
-async function updateInstancePortsHandler(
-  user: AuthenticatedUser,
-  data: z.infer<typeof portsInputSchema>
-) {
-  const value = await relayInstanceRequest(
-    user,
-    data.relayId,
-    `/v1/instances/${encodeURIComponent(data.instanceId)}/ports`,
-    {
-      body: JSON.stringify({ ports: data.ports }),
-      headers: { "Content-Type": "application/json" },
-      method: "PUT",
-    },
-    240_000
-  )
-  const instance = relayInstanceSchema.parse(value)
-  await syncInstanceDomainAfterPortUpdateBestEffort(
-    instance,
-    data.relayId,
-    data.ports
-  )
-  await runAppEffect(
-    "relay.snapshot.invalidate",
-    invalidateRelayCache(relayCachePolicy.snapshot(data.relayId))
-  )
-  publishRealtimeChange({
-    instance,
-    relayId: data.relayId,
-    type: "instance.upsert",
-  })
-  return { ...projectRelayInstanceOverview(instance), relayId: data.relayId }
-}
-
-const leaseInstancePort = resourceOperation({
-  kind: "instance",
-  id: (input: z.infer<typeof portLeaseInputSchema>) => input.instanceId,
-  name: "instance.port.reserve",
-  lock: "shared",
-  doing: "Changing this game server's ports",
-  permission: (input) =>
-    input.externalPort === undefined
-      ? "instance.network.write"
-      : "instance.network.public-port.write",
-  run: reserveInstancePortHandler,
-})
-
 export const reserveInstancePort = createServerFn({ method: "POST" })
   .validator(portLeaseInputSchema)
   .handler(async ({ data }) =>
@@ -901,56 +426,6 @@ export const reserveInstancePort = createServerFn({ method: "POST" })
       user: await instanceSessionUser(),
     })
   )
-
-async function reserveInstancePortHandler(
-  user: AuthenticatedUser,
-  data: z.infer<typeof portLeaseInputSchema>
-) {
-  const relay = await instanceRelay(data.relayId)
-  const response = await relayFetch(
-    relay,
-    `/v1/instances/${encodeURIComponent(data.instanceId)}/ports`,
-    {
-      body: JSON.stringify({
-        externalPort: data.externalPort,
-        leaseId: data.leaseId,
-        overridePortRange: hasPlatformPermission(
-          user,
-          "platform.network.override-public-port-range"
-        ),
-        protocol: data.protocol,
-      }),
-      headers: { "Content-Type": "application/json" },
-      method: "POST",
-    },
-    undefined,
-    user.id
-  )
-  const value = await response.json()
-  return relayInstancePortLeaseSchema.parse(value)
-}
-
-const releaseInstancePortLease = resourceOperation({
-  kind: "instance",
-  id: (input: z.infer<typeof portLeaseReleaseInputSchema>) => input.instanceId,
-  name: "instance.port.release",
-  lock: "shared",
-  doing: "Changing this game server's ports",
-  permission: () => "instance.network.write",
-  run: async (user, data) => {
-    await relayInstanceRequest(
-      user,
-      data.relayId,
-      `/v1/instances/${encodeURIComponent(data.instanceId)}/ports`,
-      {
-        body: JSON.stringify({ leaseId: data.leaseId }),
-        headers: { "Content-Type": "application/json" },
-        method: "DELETE",
-      }
-    )
-    return { released: true as const }
-  },
-})
 
 export const releaseInstancePort = createServerFn({ method: "POST" })
   .validator(portLeaseReleaseInputSchema)
@@ -964,12 +439,7 @@ export const getRelayTree = createServerFn({ method: "GET" })
   .validator(treeInputSchema)
   .handler(async ({ data }) => {
     const { relay, user } = await instanceRelayAccess(data.relayId)
-    await requireFilePermission(
-      user,
-      relay.id,
-      data.instanceId,
-      "instance.files.read"
-    )
+    await requireFileRootPermission(user, relay.id, data.instanceId, "read")
     return runAppEffect(
       "relay.tree",
       cachedRelayJsonEffect({
@@ -985,36 +455,15 @@ export const getRelayTree = createServerFn({ method: "GET" })
 
 export const getRelayDirectoryPage = createServerFn({ method: "GET" })
   .validator(directoryPageInputSchema)
-  .handler(async ({ data }) => {
-    const { relay, user } = await instanceRelayAccess(data.relayId)
-    await requireFilePermission(
-      user,
-      relay.id,
-      data.instanceId,
-      "instance.files.read"
-    )
-    const search = new URLSearchParams({ path: data.path })
-    if (data.cursor) search.set("cursor", data.cursor)
-    return runAppEffect(
-      "relay.directory",
-      relayJsonEffect(
-        relay,
-        `/v1/instances/${encodeURIComponent(data.instanceId)}/directory?${search.toString()}`,
-        relayDirectoryPageSchema.parse
-      )
-    )
-  })
+  .handler(async ({ data }) =>
+    readRelayDirectoryPage(await instanceSessionUser(), data)
+  )
 
 export const getRelayDirectorySizes = createServerFn({ method: "POST" })
   .validator(directorySizesInputSchema)
   .handler(async ({ data }) => {
     const { relay, user } = await instanceRelayAccess(data.relayId)
-    await requireFilePermission(
-      user,
-      relay.id,
-      data.instanceId,
-      "instance.files.read"
-    )
+    await requireFileRootPermission(user, relay.id, data.instanceId, "read")
     const input = relayDirectorySizesInputSchema.parse({
       instanceId: data.instanceId,
       paths: data.paths,
@@ -1034,12 +483,7 @@ export const getRelayFileEntry = createServerFn({ method: "GET" })
   .validator(fileStatInputSchema)
   .handler(async ({ data }) => {
     const { relay, user } = await instanceRelayAccess(data.relayId)
-    await requireFilePermission(
-      user,
-      relay.id,
-      data.instanceId,
-      "instance.files.read"
-    )
+    await requireFileRootPermission(user, relay.id, data.instanceId, "read")
     const search = new URLSearchParams({ path: data.path })
     return runAppEffect(
       "relay.fileStat",
@@ -1055,12 +499,7 @@ export const searchRelayFiles = createServerFn({ method: "GET" })
   .validator(fileSearchPageInputSchema)
   .handler(async ({ data }) => {
     const { relay, user } = await instanceRelayAccess(data.relayId)
-    await requireFilePermission(
-      user,
-      relay.id,
-      data.instanceId,
-      "instance.files.read"
-    )
+    await requireFileRootPermission(user, relay.id, data.instanceId, "read")
     const search = new URLSearchParams({ query: data.query })
     if (data.cursor) search.set("cursor", data.cursor)
     return runAppEffect(
@@ -1075,38 +514,23 @@ export const searchRelayFiles = createServerFn({ method: "GET" })
 
 export const getRelayFile = createServerFn({ method: "GET" })
   .validator(fileInputSchema)
-  .handler(async ({ data }) => {
-    const { relay, user } = await instanceRelayAccess(data.relayId)
-    await requireFilePermission(
-      user,
-      relay.id,
-      data.instanceId,
-      "instance.files.read"
-    )
-    return traceAppPromise("relay.file", async () => {
-      const response = await relayFetch(
-        relay,
-        `/v1/instances/${encodeURIComponent(data.instanceId)}/file?path=${encodeURIComponent(data.path)}`
-      )
-      return relayFileContentSchema.parse(await response.json())
-    })
-  })
+  .handler(async ({ data }) => readRelayFile(await instanceSessionUser(), data))
 
 // Who may use a file root's files, on its active Relay, as the person.
 const fileRootAccess = (
   input: { readonly instanceId: string; readonly relayId: string },
   user: AuthenticatedUser | null,
-  permission: FilePermission
+  access: FileRootAccess
 ) =>
   signedIn(user).pipe(
     Effect.flatMap((person) =>
       promiseEffect(async () => {
         const relay = await instanceRelay(input.relayId)
-        await requireFilePermission(
+        await requireFileRootPermission(
           person,
           relay.id,
           input.instanceId,
-          permission
+          access
         )
         return { person, relay }
       })
@@ -1118,8 +542,7 @@ const fileRootAccess = (
 const recordFileView = operation<z.infer<typeof fileInputSchema>>()({
   name: "files.view",
   doing: "Opening a file here",
-  authorize: ({ input, user }) =>
-    fileRootAccess(input, user, "instance.files.read"),
+  authorize: ({ input, user }) => fileRootAccess(input, user, "read"),
   locks: ({ input }) => [shared(fileRootKey(input.relayId, input.instanceId))],
   run: ({ context: { relay }, input }) =>
     promiseEffect(async () => {
@@ -1141,106 +564,27 @@ export const recordRelayFileView = createServerFn({ method: "POST" })
     })
   )
 
-type FilePermission =
-  | "instance.files.delete"
-  | "instance.files.read"
-  | "instance.files.write"
-
-/**
- * A change to the files of a game server, an App's folder or a Relay's host
- * files, holding what they belong to shared (`fileRootKey`): the Relay
- * orders the writes, and a deletion or restore of it waits for them.
- */
-const fileOperation = <
-  Input extends { readonly instanceId: string; readonly relayId: string },
-  A,
->(definition: {
-  readonly name: string
-  readonly doing: string
-  readonly permission: (input: Input) => FilePermission
-  readonly run: (user: AuthenticatedUser, input: Input) => Promise<A>
-}) =>
-  operation<Input>()({
-    name: definition.name,
-    doing: definition.doing,
-    authorize: ({ input, user }) =>
-      signedIn(user).pipe(
-        Effect.tap((person) =>
-          promiseEffect(() =>
-            requireFilePermission(
-              person,
-              input.relayId,
-              input.instanceId,
-              definition.permission(input)
-            )
-          )
-        )
-      ),
-    locks: ({ input }) => [
-      shared(fileRootKey(input.relayId, input.instanceId)),
-    ],
-    run: ({ context: user, input }) =>
-      promiseEffect(() => definition.run(user, input)),
-    audit: ({ input }) => {
-      const appId = appIdFromFileRoot(input.instanceId)
-      return isRelayFileRoot(input.instanceId)
-        ? { id: input.relayId, kind: "relay", relayId: input.relayId }
-        : appId
-          ? { id: appId, kind: "app", relayId: input.relayId }
-          : { id: input.instanceId, kind: "instance", relayId: input.relayId }
-    },
-  })
-
-const saveFile = fileOperation({
-  name: "files.save",
-  doing: "Saving a file here",
-  permission: () => "instance.files.write",
-  run: saveFileHandler,
-})
-
 export const saveRelayFile = createServerFn({ method: "POST" })
   .validator(saveFileInputSchema)
   .handler(async ({ data }) =>
     runOperationPromise(saveFile, data, { user: await instanceSessionUser() })
   )
 
-async function saveFileHandler(
-  user: AuthenticatedUser,
-  data: z.infer<typeof saveFileInputSchema>
-) {
-  const { instanceId, path, relayId, ...input } = data
-  const relay = await instanceRelay(relayId)
-  const response = await relayFetch(
-    relay,
-    `/v1/instances/${encodeURIComponent(instanceId)}/file?path=${encodeURIComponent(path)}`,
-    { method: "PUT", body: JSON.stringify(input) },
-    undefined,
-    user.id
-  )
-  const file = relayFileContentSchema.parse(await response.json())
-  await recordFileActivityBestEffort(
-    "edit",
-    recordFileEdited(relay.id, instanceId, path),
-    relay.id,
-    instanceId
-  )
-  return file
-}
-
 // A SQLite file in a file root: reads, and the writes `changeSqliteFile`
-// makes.
+// makes, asked as `writer`.
 async function relayDatabaseRequest(
   user: AuthenticatedUser,
   data: z.infer<typeof fileInputSchema>,
   request: DatabaseReadRequest | DatabaseWriteRequest,
-  write: boolean
+  writer: string | null
 ) {
+  const write = writer !== null
   const relay = await instanceRelay(data.relayId)
-  await requireFilePermission(
+  await requireFileRootPermission(
     user,
     relay.id,
     data.instanceId,
-    write ? "instance.files.write" : "instance.files.read"
+    write ? "write" : "read"
   )
   const response = await relayFetch(
     relay,
@@ -1251,7 +595,7 @@ async function relayDatabaseRequest(
     },
     // The Relay stops database work after 20s; leave room for its reply.
     25_000,
-    write ? user.id : undefined
+    writer ?? undefined
   )
   const result: unknown = await response.json()
   if (write) {
@@ -1273,7 +617,7 @@ export const getRelayDatabaseOverview = createServerFn({ method: "GET" })
         await instanceSessionUser(),
         data,
         { action: "overview" },
-        false
+        null
       )
     )
   )
@@ -1286,7 +630,7 @@ export const getRelayDatabaseRows = createServerFn({ method: "POST" })
         await instanceSessionUser(),
         data,
         data.request,
-        false
+        null
       )
     )
   )
@@ -1294,11 +638,12 @@ export const getRelayDatabaseRows = createServerFn({ method: "POST" })
 const changeSqliteFile = fileOperation({
   name: "files.sqlite.write",
   doing: "Changing a database file here",
-  permission: () => "instance.files.write",
+  access: () => "write",
   run: (
     user,
-    data: z.infer<typeof fileInputSchema> & { request: DatabaseWriteRequest }
-  ) => relayDatabaseRequest(user, data, data.request, true),
+    data: z.infer<typeof fileInputSchema> & { request: DatabaseWriteRequest },
+    subject
+  ) => relayDatabaseRequest(user, data, data.request, subject),
 })
 
 // A query that may write runs as a change; one that only reads doesn't.
@@ -1309,7 +654,7 @@ export const runRelayDatabaseQuery = createServerFn({ method: "POST" })
     return databaseQueryResultSchema.parse(
       data.write
         ? await runOperationPromise(changeSqliteFile, data, { user })
-        : await relayDatabaseRequest(user, data, data.request, false)
+        : await relayDatabaseRequest(user, data, data.request, null)
     )
   })
 
@@ -1323,16 +668,6 @@ export const mutateRelayDatabase = createServerFn({ method: "POST" })
     )
   )
 
-const changeFiles = fileOperation({
-  name: "files.change",
-  doing: "Changing files here",
-  permission: (input: z.infer<typeof fileMutationInputSchema>) =>
-    input.operation === "delete"
-      ? "instance.files.delete"
-      : "instance.files.write",
-  run: changeFilesHandler,
-})
-
 export const mutateRelayFiles = createServerFn({ method: "POST" })
   .validator(fileMutationInputSchema)
   .handler(async ({ data }) =>
@@ -1341,40 +676,11 @@ export const mutateRelayFiles = createServerFn({ method: "POST" })
     })
   )
 
-async function changeFilesHandler(
-  user: AuthenticatedUser,
-  data: z.infer<typeof fileMutationInputSchema>
-) {
-  const relay = await instanceRelay(data.relayId)
-  const input = relayFileMutationInputSchema.parse(data)
-  const response = await relayFetch(
-    relay,
-    `/v1/instances/${encodeURIComponent(data.instanceId)}/file-mutations`,
-    {
-      method: "POST",
-      body: JSON.stringify(input),
-    },
-    undefined,
-    user.id
-  )
-  const result = relayFileMutationResultSchema.parse(await response.json())
-  await runAppEffect(
-    "relay.tree.invalidate",
-    invalidateRelayCache(relayCachePolicy.tree(relay.id, data.instanceId))
-  )
-  return result
-}
-
 export const getRelayFileActivity = createServerFn({ method: "GET" })
   .validator(instanceInputSchema)
   .handler(async ({ data }) => {
     const { relay, user } = await instanceRelayAccess(data.relayId)
-    await requireFilePermission(
-      user,
-      relay.id,
-      data.instanceId,
-      "instance.files.read"
-    )
+    await requireFileRootPermission(user, relay.id, data.instanceId, "read")
     return relayFileActivitySchema.parse(
       await listFileActivity(relay.id, data.instanceId)
     )
@@ -1385,8 +691,7 @@ export const getRelayFileActivity = createServerFn({ method: "GET" })
 const pinFile = operation<z.infer<typeof filePinInputSchema>>()({
   name: "files.pin",
   doing: "Changing the pinned files here",
-  authorize: ({ input, user }) =>
-    fileRootAccess(input, user, "instance.files.write"),
+  authorize: ({ input, user }) => fileRootAccess(input, user, "write"),
   locks: ({ input }) => [
     shared(fileRootKey(input.relayId, input.instanceId)),
     exclusive(filePinsKey(input.relayId, input.instanceId)),
@@ -1450,55 +755,6 @@ export const updateRelayFilePin = createServerFn({ method: "POST" })
     runOperationPromise(pinFile, data, { user: await instanceSessionUser() })
   )
 
-const powerInstance = resourceOperation({
-  kind: "instance",
-  id: (input: z.infer<typeof actionInputSchema>) => input.instanceId,
-  name: "instance.power",
-  lock: { part: "power" },
-  // Starting it provisions its domains.
-  alsoLocks: (input) => [exclusive(instanceDnsKey(input))],
-  doing: "Changing this game server's power",
-  permission: (input) => `instance.power.${input.action}`,
-  run: performInstanceActionHandler,
-})
-
-export const performRelayAction = createServerFn({ method: "POST" })
-  .validator(actionInputSchema)
-  .handler(async ({ data }) =>
-    runOperationPromise(powerInstance, data, {
-      user: await instanceSessionUser(),
-    })
-  )
-
-async function performInstanceActionHandler(
-  user: AuthenticatedUser,
-  data: z.infer<typeof actionInputSchema>
-) {
-  const { instanceId, action } = data
-  const relay = await instanceRelay(data.relayId)
-  const response = await relayFetch(
-    relay,
-    `/v1/instances/${encodeURIComponent(instanceId)}/actions`,
-    { method: "POST", body: JSON.stringify({ action }) },
-    relayControlDeadlineMs("instance.action"),
-    user.id
-  )
-  const instance = relayInstanceSchema.parse(await response.json())
-  if (action === "start" || action === "restart") {
-    await provisionInstanceDomainBestEffort(instance, relay.id)
-  }
-  await runAppEffect(
-    "relay.snapshot.invalidate",
-    invalidateRelayCache(relayCachePolicy.snapshot(relay.id))
-  )
-  publishRealtimeChange({
-    instance,
-    relayId: relay.id,
-    type: "instance.upsert",
-  })
-  return { ...projectRelayInstanceOverview(instance), relayId: relay.id }
-}
-
 // Publishing a game server's logs to mclo.gs changes nothing of Kiln's, but
 // is worth its audit: who made what public. The person may share the
 // server's logs, and its Relay is active.
@@ -1554,7 +810,7 @@ const shareConsoleLog = operation<z.infer<typeof consoleShareInputSchema>>()({
   locks: ({ input }) => [
     shared(resourceKey("instance", input.relayId, input.instanceId)),
   ],
-  run: ({ context: { person, relay }, input }) =>
+  run: ({ context: { relay }, input, subject }) =>
     promiseEffect(async () => {
       const response = await relayFetch(
         relay,
@@ -1568,7 +824,7 @@ const shareConsoleLog = operation<z.infer<typeof consoleShareInputSchema>>()({
           }),
         },
         60_000,
-        person.id
+        subject
       )
       return relayMclogsUploadResultSchema.parse(await response.json())
     }),
@@ -1590,7 +846,7 @@ function uploadLog(data: z.infer<typeof mclogsUploadInputSchema>) {
 const uploadLogEffect = Effect.fn("mclogs.upload")(function* (
   data: z.infer<typeof mclogsUploadInputSchema>
 ) {
-  const endpoint = resolveMclogsApiUrl(process.env.MCLOGS_API_URL)
+  const endpoint = readHearthSetting(hearthSettings.mclogsApiUrl)
   const timeout = AbortSignal.timeout(20_000)
   const response = yield* Effect.tryPromise({
     try: () =>
@@ -1674,41 +930,6 @@ function errorMessage(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause)
 }
 
-async function recordFileActivityBestEffort(
-  kind: "edit" | "view",
-  operation: Promise<void>,
-  relayId: string,
-  instanceId: string
-): Promise<void> {
-  await Effect.runPromise(
-    Effect.tryPromise({
-      try: () => operation,
-      catch: (cause) => cause,
-    }).pipe(
-      Effect.tap(() =>
-        Effect.sync(() => publishFileActivityChange(relayId, instanceId))
-      ),
-      Effect.catch((cause) =>
-        Effect.sync(() => {
-          console.warn(
-            `[Kiln Files] The ${kind} succeeded, but its recent-file activity could not be recorded:`,
-            cause
-          )
-        })
-      )
-    )
-  )
-}
-
-function publishFileActivityChange(relayId: string, instanceId: string): void {
-  publishRealtimeChange({
-    audience: { kind: "relays", relayIds: [relayId] },
-    scope: { instanceId, relayId },
-    topics: ["file-activity"],
-    type: "hearth.invalidate",
-  })
-}
-
 async function relayRequest(
   path: string,
   init: RequestInit | undefined,
@@ -1726,186 +947,6 @@ async function relayRequest(
   })
   const response = await relayFetch(relay, path, init, timeoutMs, user.id)
   return response.json()
-}
-
-async function relayRequestRaw(
-  relay: RelayEndpoint,
-  path: string,
-  init?: RequestInit,
-  timeoutMs?: number,
-  subject?: string
-): Promise<unknown> {
-  return runAppEffect(
-    "relay.json",
-    relayJsonEffect(relay, path, (input) => input, init, timeoutMs, subject)
-  )
-}
-
-async function relaySnapshot(relay: RelayEndpoint) {
-  return runAppEffect(
-    "relay.snapshot",
-    cachedRelayJsonEffect({
-      decode: relaySnapshotSchema.parse,
-      path: "/v1/snapshot",
-      policy: relayCachePolicy.snapshot(relay.id),
-      relay,
-    })
-  )
-}
-
-async function freshRelaySnapshot(relay: RelayEndpoint) {
-  return relaySnapshotSchema.parse(await relayRequestRaw(relay, "/v1/snapshot"))
-}
-
-async function relayFallbackSnapshot(relay: RelayEndpoint) {
-  return runAppEffect(
-    "relay.snapshotFallback",
-    cachedRelayFallbackJsonEffect({
-      decode: relaySnapshotSchema.parse,
-      policy: relayCachePolicy.snapshot(relay.id),
-    })
-  )
-}
-
-function authorizeRelaySnapshot(
-  snapshot: Awaited<ReturnType<typeof relaySnapshot>>,
-  relay: RelayEndpoint,
-  user: AuthenticatedUser,
-  grants: ReadonlyArray<AccessGrant>
-) {
-  const allowed = allowedInstanceIdsForUser(
-    user,
-    relay.id,
-    snapshot.instances.map((instance) => instance.id),
-    grants
-  )
-  const instances = snapshot.instances.flatMap((item) =>
-    allowed.has(item.id) ? [projectRelayInstanceOverview(item)] : []
-  )
-  return {
-    ...snapshot,
-    node: canReadRelayNode(user, relay.id, grants) ? snapshot.node : null,
-    instances,
-  }
-}
-
-async function authorizedRelayEntry(
-  relay: PersistedRelay,
-  user: AuthenticatedUser,
-  grants: ReadonlyArray<AccessGrant>,
-  options: {
-    fallbackOnError: boolean
-    fresh?: boolean
-    warnOnUnavailable: boolean
-  }
-) {
-  const fallback = Effect.tryPromise({
-    try: () => relayFallbackSnapshot(relay),
-    catch: (fallbackCause) => fallbackCause,
-  }).pipe(
-    Effect.option,
-    Effect.map((snapshot) => ({
-      snapshot: snapshot._tag === "Some" ? snapshot.value : null,
-      status: "unreachable" as const,
-    }))
-  )
-  const live = Effect.tryPromise({
-    try: () =>
-      options.fresh ? freshRelaySnapshot(relay) : relaySnapshot(relay),
-    catch: (cause) => cause,
-  }).pipe(
-    Effect.map((snapshot) => ({
-      snapshot,
-      status: "connected" as const,
-    })),
-    Effect.catch((cause) => {
-      if (!options.fallbackOnError) return Effect.fail(cause)
-      if (options.warnOnUnavailable) {
-        warnRelayUnavailable(relay.id, cause)
-      }
-      return fallback
-    })
-  )
-  // A read through a Relay this process has failed to reach waits for a
-  // reconnect attempt, up to the request timeout, which holds page loads for
-  // seconds. Connections are retried in the background and push a fresh
-  // snapshot when they return, so serve the last one Hearth holds instead.
-  // A first connection after startup is allowed to finish.
-  const failing =
-    options.fallbackOnError &&
-    !options.fresh &&
-    relayConnectionFailing(relay.id)
-  return Effect.runPromise(
-    (failing ? fallback : live).pipe(
-      Effect.map(({ snapshot, status }) => ({
-        relay,
-        snapshot: snapshot
-          ? authorizeRelaySnapshot(snapshot, relay, user, grants)
-          : null,
-        status,
-      }))
-    )
-  )
-}
-
-async function relayFetch(
-  relay: RelayEndpoint,
-  path: string,
-  init?: RequestInit,
-  timeoutMs?: number,
-  subject?: string
-): Promise<Response> {
-  return runAppEffect(
-    "relay.fetch",
-    relayFetchEffect(relay, path, init, timeoutMs, subject)
-  )
-}
-
-// App data directories (`app:<appId>`) are served like a server's files and
-// checked against the app permissions granted on their Relay.
-function requireFilePermission(
-  user: AuthenticatedUser,
-  relayId: string,
-  instanceId: string,
-  permission: FilePermission
-) {
-  return traceAppPromise("files.permission", () =>
-    checkFilePermission(user, relayId, instanceId, permission)
-  )
-}
-
-async function checkFilePermission(
-  user: AuthenticatedUser,
-  relayId: string,
-  instanceId: string,
-  permission: FilePermission
-) {
-  if (isRelayFileRoot(instanceId)) {
-    if (instanceId !== relayId) throw new Error("Relay not found")
-    await requireRelayPermission({
-      user,
-      relayId,
-      permission:
-        permission === "instance.files.read"
-          ? "relay.files.read"
-          : "relay.files.write",
-    })
-    return
-  }
-  const appId = appIdFromFileRoot(instanceId)
-  if (appId) {
-    await requireRelayPermission({
-      appId,
-      permission:
-        permission === "instance.files.read"
-          ? "app.files.read"
-          : "app.files.write",
-      relayId,
-      user,
-    })
-    return
-  }
-  await requireRelayPermission({ instanceId, permission, relayId, user })
 }
 
 // The signed-in user and the Relay a request is for, checked before its work.
@@ -1933,26 +974,17 @@ function instanceSessionUser() {
   )
 }
 
-function instanceRelay(relayId: string) {
-  return activeRelay(relayId, () =>
-    ResourceNotFoundError.make({
-      resource: "relay",
-      message: "No Relay owns this instance",
-    })
-  )
-}
-
 // A request to a game server's Relay for an operation that has checked the
-// person may make it.
+// person may make it, asked as `subject`.
 async function relayInstanceRequest(
-  user: AuthenticatedUser,
+  subject: string,
   relayId: string,
   path: string,
   init: RequestInit,
   timeoutMs?: number
 ): Promise<unknown> {
   const relay = await instanceRelay(relayId)
-  const response = await relayFetch(relay, path, init, timeoutMs, user.id)
+  const response = await relayFetch(relay, path, init, timeoutMs, subject)
   return response.json()
 }
 
@@ -2038,60 +1070,6 @@ async function authorizedRelayConnectionState(
   }
 }
 
-/**
- * One grant load covers the whole fleet: relay visibility, per-relay instance
- * filtering, and node readability all read the same resolved set.
- */
-async function authorizedRelays(
-  user: AuthenticatedUser,
-  relays: Array<PersistedRelay>
-): Promise<{ grants: Array<AccessGrant>; relays: Array<PersistedRelay> }> {
-  const grants = isPlatformAdmin(user) ? [] : await listUserGrants(user.id)
-  return { grants, relays: visibleRelaysForUser(user, relays, grants) }
-}
-
-async function mergeRelaySnapshots(
-  entries: Array<{
-    relay: PersistedRelay
-    snapshot: Awaited<ReturnType<typeof authorizeRelaySnapshot>> | null
-    status: RelayReachability
-  }>
-): Promise<RelayFleetSnapshot> {
-  const instances = entries.flatMap(({ relay, snapshot, status }) =>
-    (snapshot?.instances ?? []).map((instance) => ({
-      ...instance,
-      relayId: relay.id,
-      relayName: relay.name,
-      relayStatus: status,
-      relayUpdating: isRelayUpdating(relay.id),
-    }))
-  )
-  const routedInstances = instances.map((instance) => ({
-    ...instance,
-    routeId: relayInstanceRouteId(instance.relayId, instance.shortId),
-  }))
-  const managedInstances = await runAppEffect(
-    "domains.assignments.apply",
-    applyManagedDomainAddressesEffect(routedInstances)
-  )
-  return {
-    nodes: entries.flatMap(({ relay, snapshot, status }) =>
-      snapshot?.node
-        ? [
-            {
-              ...snapshot.node,
-              relayId: relay.id,
-              relayName: relay.name,
-              relayStatus: status,
-              relayUpdating: isRelayUpdating(relay.id),
-            },
-          ]
-        : []
-    ),
-    instances: managedInstances,
-  }
-}
-
 function publicFleetRelay(
   relays: Array<PersistedRelay>,
   connectedCount: number
@@ -2110,22 +1088,5 @@ function publicPausedFleetRelay(relays: Array<PersistedRelay>) {
   return {
     id: "relay-fleet",
     name: `${relays.length} Relays paused`,
-  }
-}
-
-function publicRelayState<TStatus extends RelayReachability | "paused">(entry: {
-  relay: PersistedRelay
-  snapshot?: Awaited<ReturnType<typeof authorizeRelaySnapshot>> | null
-  status: TStatus
-}) {
-  const proxyMode = entry.snapshot?.relay?.proxyMode
-  return {
-    browserOrigin:
-      entry.snapshot?.relay?.browserOrigin ?? entry.relay.browserOrigin,
-    consoleTransport: relayConsoleTransport(proxyMode),
-    id: entry.relay.id,
-    name: entry.relay.name,
-    status: entry.status,
-    updating: entry.status !== "paused" && isRelayUpdating(entry.relay.id),
   }
 }

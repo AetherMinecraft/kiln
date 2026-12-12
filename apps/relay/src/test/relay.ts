@@ -20,17 +20,19 @@ import {
   type RelayApp,
   type RelayInstance,
   type RelayManagedDatabase,
+  type Tunnel,
 } from "@workspace/contracts"
 import { Effect, ManagedRuntime } from "effect"
 import { onTestFinished } from "vite-plus/test"
 
-import { RelayVolumes } from "../volumes.js"
+import { composeVolumeId, RelayVolumes } from "../volumes.js"
 import { AppDriver } from "../apps.js"
 import { BrickCatalog } from "../bricks.js"
 import { loadConfig, type RelayConfig } from "../config.js"
 import { ContainerCommands } from "../container-commands.js"
 import { DatabaseConnections } from "../database-connections.js"
 import { DatabaseDriver } from "../databases.js"
+import { DeploymentLogs } from "../deployment-logs.js"
 import { DockerCleanup } from "../docker-cleanup.js"
 import { DockerDriver } from "../docker.js"
 import { DockerEngine } from "../docker-engine.js"
@@ -66,6 +68,7 @@ export interface RelayDrivers {
     app: RelayApp
     database: RelayManagedDatabase
     instance: RelayInstance
+    tunnel: Tunnel
   }>
   readonly runtimeRecovery: RuntimeRecoveryManager
 }
@@ -167,6 +170,7 @@ export async function relayHarness(
       config,
       () => lifecycle.hostDataDirectory(),
       {
+        hostPorts: lifecycle.hostPorts,
         reattachTailscale: (appId) =>
           lifecycle.reattachTailscaleMembers(
             (memberId) => appTailscaleMember(memberId)?.appId === appId
@@ -191,7 +195,18 @@ export async function relayHarness(
       { allocations: docker.allocations, state },
       databaseConnections,
       (dockerNames) => Effect.runPromise(volumes.idsByDockerName(dockerNames)),
-      cleanup
+      {
+        absent: (ids) => Effect.runPromise(volumes.idsMissing(ids)),
+        ensure: (appId, appName, keys, named) =>
+          Effect.runPromise(
+            volumes.composeVolumes(appId, appName, keys, named)
+          ),
+        id: composeVolumeId,
+        settle: (appId, keys) =>
+          Effect.runPromise(volumes.settleComposeVolumes(appId, keys)),
+      },
+      cleanup,
+      new DeploymentLogs(config.dataDirectory)
     )
     lifecycle.useAppServiceContainers(async (appId, service) => {
       await apps.get(appId)
@@ -229,6 +244,8 @@ export async function relayHarness(
           app: (appId, action) => apps.action({ action, appId }),
           database: (databaseId, action) =>
             databases.action({ action, databaseId }),
+          tunnel: (tunnelId, action) =>
+            lifecycle.runTunnelAction(tunnelId, action),
           instance: async (instanceId, action) => {
             const instance = await docker.findInstance(instanceId)
             if (!instance) throw new Error("Instance not found")
@@ -312,10 +329,9 @@ export async function scheduleWorker(harness: RelayHarness) {
       throw new Error("not used")
     },
     findInstance: (instanceId) => harness.docker.findInstance(instanceId),
+    findVolume: async () => null,
     getBackup: async () => null,
     isPaused: () => harness.lanes.paused,
-    listAppOwnedVolumeIds: (appId) =>
-      Effect.runPromise(harness.volumes.ownedAppVolumeIds(appId)),
     listAppIds: async () =>
       new Set((await harness.apps.list()).map(({ id }) => id)),
     listDatabaseIds: async () =>
@@ -327,6 +343,9 @@ export async function scheduleWorker(harness: RelayHarness) {
       harness.commands.run(target, command),
     runPower: (kind, id, action, powerIntent) =>
       harness.power.scheduled(kind, id, action, powerIntent),
+    takeBucketBackups: async () => {
+      throw new Error("not used")
+    },
     sendConsoleCommand: async () => {
       throw new Error("not used")
     },

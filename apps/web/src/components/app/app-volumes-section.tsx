@@ -1,10 +1,6 @@
 import * as React from "react"
 import { useQuery } from "@tanstack/react-query"
-import {
-  appMountFileName,
-  type AppMount,
-  type RelayVolume,
-} from "@workspace/contracts"
+import type { AppMount, RelayVolume } from "@workspace/contracts"
 import { sortFn_basic } from "@tanstack/react-table"
 import {
   Archive,
@@ -30,6 +26,7 @@ import {
   type EditableAppConfig,
 } from "@/components/app/app-config-dialogs"
 import { AppGitHubFileDialog } from "@/components/app/app-github-file-dialog"
+import { useAppHeld } from "@/components/app/app-held"
 import {
   appContainers,
   appRelayAvailable,
@@ -48,13 +45,17 @@ import {
   DrawerPopoverContent,
   DrawerPopoverTrigger,
 } from "@/components/drawer-popover"
+import { HeldMark, heldBy } from "@/components/held-mark"
 import { InfoCopyValue, InfoSection } from "@/components/info-page"
 import { useRelayPermission } from "@/components/relay/relay-settings"
+import { shortRelativeFileTime } from "@/components/files/file-time"
+import type { IdentityStatusPresentation } from "@/components/identity-name"
 import { StatusIndicator } from "@/components/status-indicator"
 import { VolumeCard } from "@/components/volumes/volume-card"
 import {
   VOLUME_ACTIONS_WIDTH,
   VolumeAction,
+  VolumeActionDisabled,
   VolumeActionGap,
   VolumeActionLink,
   VolumeDeleteAction,
@@ -63,11 +64,12 @@ import {
   VolumeTag,
   type VolumeLink,
 } from "@/components/volumes/volume-parts"
+import type { WantedMount } from "@/lib/app-mount-drift"
 import {
-  mountAwaitsDeploy,
-  mountsLeftBehind,
-  type WantedMount,
-} from "@/lib/app-mount-drift"
+  describeAppStorage,
+  type AppStorageKept,
+  type AppStorageMount,
+} from "@/lib/app-storage"
 import type { ComposeMount } from "@/lib/compose-mounts"
 import {
   createDataTableColumnHelper,
@@ -78,6 +80,7 @@ import type { DataTableSource } from "@/lib/data-table-source"
 import { grantsAllowBackup } from "@/lib/backup-target-permissions"
 import {
   accessCapabilitiesQueryOptions,
+  appBackupsQueryOptions,
   appVolumesQueryOptions,
 } from "@/lib/query-options"
 import { warmSyntaxCodeEditorModule } from "@/lib/syntax-editor-module-preload"
@@ -110,11 +113,19 @@ interface MountRow {
   composeFile: string | null
   // Whether that file is edited here, rather than in its repository.
   composeEditable: boolean
+  // The Brick that file is, by name, when its Brick carries it.
+  composeBrick: string | null
   entry: MountEntry
   filesLink: VolumeLink | null
   filesUnavailable: string | null
+  // What holds it as it is, by name: the Kiln file its App follows, which
+  // set it, and where it is changed.
+  held: string | null
   icon: "file" | "folder" | "volume"
   id: string
+  // Why what's written there may be lost, where it may: nothing is said of
+  // what Kiln keeps and backs up.
+  kept: MountKept | null
   // A volume the config mounts that no longer exists.
   missing: boolean
   name: string
@@ -126,11 +137,51 @@ interface MountRow {
   wanted: WantedMount
 }
 
+// What a row warns of: data that isn't kept across deploys, or that no
+// backup takes. A row says nothing while Kiln keeps and backs up its data.
+interface MountKept {
+  detail: string
+  label: string
+}
+
+const KEPT = {
+  anonymous: {
+    detail:
+      "Docker makes a new, empty volume here on every deploy. Name it, or add a volume at this path, to keep what's written there.",
+    label: "Not kept",
+  },
+  checkout: {
+    detail:
+      "A path in the repository's checkout, which each deployment replaces. What's written there is lost on the next deploy, and no backup takes it.",
+    label: "Not kept",
+  },
+  beside: {
+    detail:
+      "A path beside the Compose file, kept on the node. No backup takes it: keep data to back up in a volume.",
+    label: "Not backed up",
+  },
+  node: {
+    detail:
+      "A path on the node. Kiln holds no copy of it, and no backup takes it.",
+    label: "Not backed up",
+  },
+  unmanaged: {
+    detail:
+      "A volume the Compose file names or configures itself. Kiln doesn't manage it, and no backup takes it.",
+    label: "Not backed up",
+  },
+  writableFile: {
+    detail:
+      "Its contents are written again from this App's settings on each deploy, so changes the App makes to it are lost then.",
+    label: "Changes not kept",
+  },
+} as const satisfies Record<AppStorageKept, MountKept>
+
 type Dialog =
   // The Compose file, at a mount's definition if it's opened for one.
   | { kind: "compose"; mount: ComposeMount | null }
   | { kind: "edit"; mount: AppMount; name: string }
-  | { entry: AppMount; kind: "file" }
+  | { entry: AppMount; kind: "file"; readOnly: boolean }
   | { kind: "remove"; mount: AppMount; name: string }
   | null
 
@@ -144,6 +195,62 @@ const PENDING_DEPLOY = {
   tone: "warning",
 } as const
 
+type AppBackups = Awaited<
+  ReturnType<NonNullable<ReturnType<typeof appBackupsQueryOptions>["queryFn"]>>
+>
+
+// Whether what the App keeps is backed up: each volume it uses, by its
+// newest backup that finished. Nothing is said of an App with no volumes,
+// or to someone who can't see its volumes' backups, or while its Relay
+// can't be asked. An App that also keeps something outside its volumes, as
+// a row here warns of, is never said to be backed up: only its volumes are.
+function appBackupStatus(
+  backups: AppBackups | undefined,
+  keepsElsewhere: boolean
+): IdentityStatusPresentation | null {
+  if (!backups?.available) return null
+  const { missing, targets } = backups
+  const total = targets.length + missing.length
+  if (total === 0 || targets.some((target) => !target.readable)) return null
+  const times = targets.flatMap((target) =>
+    target.backedUpAt ? [Date.parse(target.backedUpAt)] : []
+  )
+  if (times.length === 0) {
+    return {
+      detail: "None of the volumes it uses has a backup.",
+      label: "Not backed up",
+      tone: "warning",
+    }
+  }
+  if (times.length < total) {
+    return {
+      detail: "Some of the volumes it uses have no backup.",
+      label: `${times.length} of ${total} backed up`,
+      tone: "warning",
+    }
+  }
+  // As old as the oldest of them.
+  const oldest = Math.min(...times)
+  const when =
+    shortRelativeFileTime(oldest) ??
+    new Date(oldest).toLocaleDateString(undefined, {
+      day: "numeric",
+      month: "short",
+    })
+  return keepsElsewhere
+    ? {
+        detail:
+          "Every volume it uses has a backup. What it mounts outside volumes isn't backed up.",
+        label: `Volumes backed up ${when}`,
+        tone: "neutral",
+      }
+    : {
+        detail: "Every volume it uses has a backup.",
+        label: `Backed up ${when}`,
+        tone: "success",
+      }
+}
+
 // What the app mounts: the Relay's volumes, paths on the node, and files
 // kept in its config, then what its Compose file mounts itself. Its
 // containers keep nothing else across deploys. Changes apply on the next
@@ -152,20 +259,19 @@ export function AppVolumesSection({
   app,
   canManage,
   config,
-  routeId,
 }: {
   app: App
   canManage: boolean
   config: EditableAppConfig
-  routeId: string
 }) {
   const [dialog, setDialog] = React.useState<Dialog>(null)
   const compose = useAppRunsCompose(app)
   const { mounts } = config
   const composeFile = useAppComposeMounts(app, config)
+  const held = useAppHeld(app)
   const { data: capabilities } = useQuery(accessCapabilitiesQueryOptions())
   const canReadHost = useRelayPermission(app.relayId, "relay.files.read")
-  const canReadFiles = app.permissions.includes("app.files.read")
+  const canReadFiles = app.permissions.includes("instance.files.read")
   const composeVolumes = composeFile?.mounts?.some(
     (mount) => mount.kind === "volume" && mount.source
   )
@@ -174,22 +280,42 @@ export function AppVolumesSection({
     select: mountVolumeDetails,
     refetchInterval: false,
     staleTime: 5 * 60_000,
+    // Asked of an App that runs too: its image may keep data where nothing
+    // is mounted.
     enabled:
-      composeVolumes || mounts.some((mount) => mount.source.type !== "file"),
+      composeVolumes ||
+      mounts.some((mount) => mount.source.type !== "file") ||
+      (app.containers?.length ?? 0) > 0,
   })
+  const usesVolumes =
+    composeVolumes || mounts.some((mount) => mount.source.type === "volume")
+  const { data: appBackups } = useQuery({
+    ...appBackupsQueryOptions(app.relayId, app.id),
+    enabled: Boolean(usesVolumes),
+  })
+  const deploying = app.deployment?.state === "running"
+  const storage = React.useMemo(
+    () =>
+      describeAppStorage({
+        compose: composeFile && {
+          editable: composeFile.editable,
+          mounts: composeFile.mounts,
+        },
+        containers: appContainers(app),
+        deploying,
+        held,
+        mounts,
+        referencesKnown: appVolumes?.referencesKnown ?? false,
+        runsCompose: compose,
+        unkept: appVolumes?.unkept ?? noUnkept,
+        volumes: appVolumes?.volumes,
+        withFileContents: app.permissions.includes("app.manage"),
+      }),
+    [app, appVolumes, compose, composeFile, deploying, held, mounts]
+  )
   const rows = React.useMemo((): Array<MountRow> => {
     const context: RowContext = {
       app,
-      // A path in the App's folder is backed up with the App.
-      canReadBackups: Boolean(
-        capabilities &&
-        (capabilities.isPlatformAdmin ||
-          grantsAllowBackup(
-            capabilities.grants,
-            { id: app.id, kind: "app", relayId: app.relayId },
-            "backup.read"
-          ))
-      ),
       canReadFiles,
       canReadHost,
       composeFile,
@@ -205,25 +331,29 @@ export function AppVolumesSection({
           ))
           ? id
           : null,
-      referencesKnown: appVolumes?.referencesKnown ?? false,
-      routeId,
-      volumes: appVolumes?.volumes,
+      appId: app.id,
     }
-    return [
-      ...mounts.map((mount) => configRow(context, mount)),
-      ...(composeFile?.mounts ?? []).map((mount) => composeRow(context, mount)),
-    ]
+    return storage.mounts.map((mount) => storageRow(context, mount))
   }, [
     app,
     canReadFiles,
     canReadHost,
     capabilities,
-    appVolumes,
+    appVolumes?.filesAvailable,
     composeFile,
-    mounts,
-    routeId,
+    storage,
   ])
-  const empty = rows.length === 0
+  const { pending, unkept } = storage
+  const empty = rows.length === 0 && unkept.length === 0
+  // What a row warns isn't kept or backed up, or the image writes with
+  // nothing mounted there.
+  const keepsElsewhere =
+    unkept.length > 0 ||
+    rows.some((row) => row.kept !== null && row.kept !== KEPT.writableFile)
+  const backupStatus = React.useMemo(
+    () => appBackupStatus(appBackups, keepsElsewhere),
+    [appBackups, keepsElsewhere]
+  )
   const configRows = React.useMemo(
     () => rows.filter((row) => row.entry.kind === "config"),
     [rows]
@@ -232,62 +362,45 @@ export function AppVolumesSection({
     () => rows.filter((row) => row.entry.kind === "compose"),
     [rows]
   )
-  const deploying = app.deployment?.state === "running"
-  // A deployment under way is what would apply them.
-  const running = React.useMemo(() => appContainers(app), [app])
   const awaiting = React.useMemo(
     () =>
       new Set(
-        deploying
-          ? []
-          : rows.flatMap((row) =>
-              mountAwaitsDeploy(running, row.wanted) ? [row.id] : []
-            )
+        storage.mounts.flatMap((mount) =>
+          mount.awaitsDeploy ? [mount.id] : []
+        )
       ),
-    [deploying, rows, running]
+    [storage]
   )
-  // A Compose file not read yet can't say what's no longer wanted.
-  const composeKnown = !composeFile || composeFile.mounts !== null
-  const pending =
-    awaiting.size > 0 ||
-    (!deploying &&
-      composeKnown &&
-      mountsLeftBehind(
-        running,
-        rows.map((row) => row.wanted),
-        { compose }
-      ))
   const close = React.useCallback((open: boolean) => {
     if (!open) setDialog(null)
   }, [])
-  const addProps = { app, compose, deploying, routeId, saved: mounts }
+  const addProps = { app, compose, deploying, saved: mounts }
   return (
     <InfoSection
       icon={<HardDrive />}
       title="Volumes"
-      status={pending ? <StatusIndicator status={PENDING_DEPLOY} /> : null}
+      status={
+        pending ? (
+          <StatusIndicator status={PENDING_DEPLOY} />
+        ) : backupStatus ? (
+          <StatusIndicator status={backupStatus} />
+        ) : null
+      }
       action={
         <>
           {pending && canManage && appRelayAvailable(app) ? (
             <DeployToApplyButton app={app} />
           ) : null}
-          {canManage && !empty ? (
-            <AddVolumeButton {...addProps} align="end" variant="outline" />
-          ) : null}
+          {canManage ? <AddVolumeButton {...addProps} /> : null}
         </>
       }
       content={empty ? true : "flush"}
     >
       {empty ? (
-        <div className="flex flex-col items-center gap-3 py-5 text-center">
-          <p className="max-w-md text-[0.8125rem] text-muted-foreground">
-            Nothing here is kept when the app redeploys. Add a volume for data
-            that should stay, like uploads or settings.
-          </p>
-          {canManage ? (
-            <AddVolumeButton {...addProps} align="center" variant="default" />
-          ) : null}
-        </div>
+        <p className="text-[0.8125rem] text-muted-foreground">
+          Nothing is kept when the app redeploys. Add a volume for data that
+          should stay, like uploads or settings.
+        </p>
       ) : (
         // Their rows are all there is, so these tables aren't scroll areas of
         // their own: over them, the wheel scrolls the page.
@@ -306,7 +419,12 @@ export function AppVolumesSection({
           {composeRows.length > 0 ? (
             <>
               <ComposeGroupHeader
-                editable={canManage && Boolean(composeFile?.editable)}
+                brick={composeFile?.brick ?? null}
+                editable={
+                  canManage &&
+                  Boolean(composeFile?.editable) &&
+                  !composeFile?.brick
+                }
                 file={composeFile?.path ?? "compose.yaml"}
                 topBorder={configRows.length > 0}
                 onOpen={() => setDialog({ kind: "compose", mount: null })}
@@ -322,6 +440,23 @@ export function AppVolumesSection({
               />
             </>
           ) : null}
+          {unkept.length > 0 ? (
+            <ul
+              className={cn(
+                "grid gap-1 px-4 py-3 text-[0.8125rem] text-amber-400 light:text-amber-700",
+                rows.length > 0 && "border-t"
+              )}
+            >
+              {unkept.map((mount) => (
+                <li key={`${mount.service}:${mount.path}`}>
+                  <span className="font-mono">{mount.path}</span> isn't kept:
+                  the image writes there and nothing is mounted, so it starts
+                  empty on every deploy and no backup takes it. Add a volume at
+                  that path to keep it.
+                </li>
+              ))}
+            </ul>
+          ) : null}
         </div>
       )}
       <React.Suspense fallback={null}>
@@ -332,7 +467,6 @@ export function AppVolumesSection({
             deploying={deploying}
             editing={dialog.mount}
             editingName={dialog.name}
-            routeId={routeId}
             saved={mounts}
             onOpenChange={close}
           />
@@ -340,9 +474,7 @@ export function AppVolumesSection({
         {dialog?.kind === "remove" ? (
           <AppVolumeRemoveDialog
             app={app}
-            config={{
-              mounts: mounts.filter((mount) => mount.id !== dialog.mount.id),
-            }}
+            mount={dialog.mount}
             deploying={deploying}
             description={
               dialog.mount.source.type === "file"
@@ -350,7 +482,6 @@ export function AppVolumesSection({
                 : "The app stops mounting it on its next deploy. Its data stays, and you can add it back."
             }
             name={dialog.name}
-            routeId={routeId}
             onOpenChange={close}
           />
         ) : null}
@@ -359,18 +490,17 @@ export function AppVolumesSection({
         composeFile?.github ? (
           <AppGitHubFileDialog
             app={app}
-            cursorAt={dialog.mount?.range?.to}
+            cursorAt={dialog.mount?.end ?? undefined}
             source={composeFile.github}
             onOpenChange={close}
           />
         ) : (
           <AppDocumentDialog
             app={app}
-            canManage={canManage}
+            canManage={canManage && !composeFile?.brick}
             deploying={deploying}
-            cursorAt={dialog.mount?.range?.to}
+            cursorAt={dialog.mount?.end ?? undefined}
             kind="compose"
-            routeId={routeId}
             saved={config.compose}
             onOpenChange={close}
           />
@@ -379,14 +509,16 @@ export function AppVolumesSection({
       {dialog?.kind === "file" && dialog.entry.source.type === "file" ? (
         <AppCodeDialog
           app={app}
-          canManage
-          configFor={(draft) => ({
-            mounts: mounts.map((entry) =>
-              entry.id === dialog.entry.id
-                ? { ...entry, source: { content: draft, type: "file" } }
-                : entry
-            ),
-          })}
+          canManage={!dialog.readOnly}
+          saveAs={{
+            mounts: (draft) => [
+              {
+                kind: "update",
+                named: { id: dialog.entry.id },
+                source: { content: draft, type: "file" },
+              },
+            ],
+          }}
           deploying={deploying}
           document={{
             hint: `Mounted at ${dialog.entry.target}.`,
@@ -394,7 +526,6 @@ export function AppVolumesSection({
             path: fileName(dialog.entry.target),
             placeholder: "",
           }}
-          routeId={routeId}
           saved={dialog.entry.source.content}
           onOpenChange={close}
         />
@@ -405,14 +536,9 @@ export function AppVolumesSection({
 
 // Opens the picker where it's pressed. What's chosen goes on in the same
 // popover, and closing it drops whatever wasn't added.
-function AddVolumeButton({
-  align,
-  variant,
-  ...panel
-}: Omit<React.ComponentProps<typeof AppVolumeAddPanel>, "onDone"> & {
-  align: "center" | "end"
-  variant: "default" | "outline"
-}) {
+function AddVolumeButton(
+  panel: Omit<React.ComponentProps<typeof AppVolumeAddPanel>, "onDone">
+) {
   const [open, setOpen] = React.useState(false)
   const close = React.useCallback(() => setOpen(false), [])
   return (
@@ -422,7 +548,7 @@ function AddVolumeButton({
           aria-expanded={open}
           size="sm"
           type="button"
-          variant={variant}
+          variant="outline"
           onFocus={() => void loadVolumeDialogs()}
           onPointerEnter={() => void loadVolumeDialogs()}
         >
@@ -432,7 +558,7 @@ function AddVolumeButton({
       </DrawerPopoverTrigger>
       <DrawerPopoverContent
         title="Add volume"
-        align={align}
+        align="end"
         className="w-[26rem] max-w-[calc(100vw-1rem)] overflow-hidden p-0"
       >
         <React.Suspense
@@ -553,11 +679,13 @@ const MountsTable = React.memo(function MountsTable({
 // Above the mounts a Compose file defines: they're the file's, not settings
 // here, so this says so once and is the way in.
 function ComposeGroupHeader({
+  brick,
   editable,
   file,
   onOpen,
   topBorder,
 }: {
+  brick: string | null
   editable: boolean
   file: string
   onOpen: () => void
@@ -578,7 +706,7 @@ function ComposeGroupHeader({
         {file}
       </span>
       <span className="hidden min-w-0 truncate text-xs text-muted-foreground sm:block">
-        Defined in the Compose file
+        {brick ? `Defined by ${brick}` : "Defined in the Compose file"}
       </span>
       <Button
         className="ml-auto shrink-0"
@@ -629,7 +757,20 @@ function MountIdentity({ pending, row }: { pending: boolean; row: MountRow }) {
       metaClassName="font-mono"
       name={row.name}
       nameClassName={row.missing ? "text-destructive" : undefined}
-      nameAccessory={row.readOnly ? <VolumeTag>Read-only</VolumeTag> : null}
+      nameAccessory={
+        <>
+          {row.held ? <HeldMark by={row.held} /> : null}
+          {row.readOnly ? <VolumeTag>Read-only</VolumeTag> : null}
+          {row.kept && !row.missing ? (
+            <VolumeTag
+              className="border-amber-400/40 text-amber-400 light:text-amber-700"
+              title={row.kept.detail}
+            >
+              {row.kept.label}
+            </VolumeTag>
+          ) : null}
+        </>
+      }
     />
   )
 }
@@ -651,7 +792,10 @@ function MountActions({
     canManage && entry.kind === "config" && entry.mount.source.type === "file"
       ? entry.mount
       : null
-  const composeEdit = canManage && row.composeEditable
+  const composeEdit =
+    canManage && row.composeEditable && row.composeBrick === null
+  // Why it isn't changed here, when its Kiln file set it.
+  const locked = row.held ? heldBy(row.held) : null
   return (
     <DataTableActionGroup>
       {entry.kind === "compose" ? (
@@ -663,7 +807,13 @@ function MountActions({
         >
           {composeEdit ? <Pencil /> : <FileCode2 />}
         </VolumeAction>
-      ) : canManage ? (
+      ) : !canManage ? (
+        <VolumeActionGap />
+      ) : locked ? (
+        <VolumeActionDisabled label={`Edit ${row.name}`} tooltip={locked}>
+          <Pencil />
+        </VolumeActionDisabled>
+      ) : (
         <VolumeAction
           label={`Edit ${row.name}`}
           tooltip="Edit"
@@ -674,16 +824,18 @@ function MountActions({
         >
           <Pencil />
         </VolumeAction>
-      ) : (
-        <VolumeActionGap />
       )}
       {fileMount ? (
         <VolumeAction
-          label={`Edit the contents of ${row.name}`}
-          tooltip="Edit contents"
+          label={`${locked ? "View" : "Edit"} the contents of ${row.name}`}
+          tooltip={locked ? "View contents" : "Edit contents"}
           onClick={() => {
             warmSyntaxCodeEditorModule()
-            onDialog({ entry: fileMount, kind: "file" })
+            onDialog({
+              entry: fileMount,
+              kind: "file",
+              readOnly: locked !== null,
+            })
           }}
           onWarm={warmSyntaxCodeEditorModule}
         >
@@ -720,10 +872,14 @@ function MountActions({
         <VolumeDeleteAction
           blocked={
             entry.kind === "config"
-              ? null
-              : row.composeEditable
-                ? `Defined in ${row.composeFile}, so remove it there`
-                : `Defined in ${row.composeFile} in the repository, so remove it there`
+              ? row.held
+                ? heldBy(row.held)
+                : null
+              : row.composeBrick !== null
+                ? `Defined by ${row.composeBrick}`
+                : row.composeEditable
+                  ? `Defined in ${row.composeFile}, so remove it there`
+                  : `Defined in ${row.composeFile} in the repository, so remove it there`
           }
           label={`Remove ${row.name}`}
           tooltip="Remove"
@@ -742,24 +898,17 @@ function MountActions({
 
 interface RowContext {
   app: App
-  canReadBackups: boolean
   canReadFiles: boolean
   canReadHost: boolean
   composeFile: AppComposeMounts | null
   filesAvailable: boolean
   readable: (id: string | null | undefined) => string | null
-  // Whether a configured volume that isn't listed is really gone.
-  referencesKnown: boolean
-  routeId: string
-  volumes: ReadonlyArray<MountVolume> | undefined
+  appId: string
 }
 
-function volumeFilesLink(
-  { routeId }: RowContext,
-  volumeId: string
-): VolumeLink {
+function volumeFilesLink({ appId }: RowContext, volumeId: string): VolumeLink {
   return {
-    params: { appId: routeId },
+    params: { appId },
     search: { volume: volumeId },
     to: "/app/$appId/files",
   }
@@ -797,177 +946,107 @@ function volumeBackups(context: RowContext, id: string | null | undefined) {
   return volume ? { volume } : null
 }
 
-function configRow(context: RowContext, mount: AppMount): MountRow {
-  const { source } = mount
-  const wanted = (shown: Pick<WantedMount, "readOnly" | "source">) => ({
-    ...shown,
-    service: mount.service,
-    target: mount.target,
-  })
-  const base = {
-    composeEditable: false,
-    composeFile: null,
-    entry: { kind: "config", mount } as const,
-    id: `config:${mount.id}`,
-    missing: false,
+// A row of what the App mounts, as the page shows it: what it's called,
+// and its way into its files and backups.
+function storageRow(context: RowContext, mount: AppStorageMount): MountRow {
+  const { origin, source } = mount
+  const compose = origin.kind === "compose"
+  const files = ((): Pick<MountRow, "filesLink" | "filesUnavailable"> => {
+    switch (source.type) {
+      case "volume":
+        return volumeFiles(context, source.missing ? null : source.volumeId)
+      case "host":
+        return {
+          filesLink: hostFilesLink(context, source.path),
+          filesUnavailable: null,
+        }
+      case "app-folder":
+        return {
+          filesLink: appFolderLink(context, source.path),
+          filesUnavailable: null,
+        }
+      default:
+        return { filesLink: null, filesUnavailable: null }
+    }
+  })()
+  return {
+    ...files,
+    // Only a volume has backups.
+    backups:
+      source.type === "volume" ? volumeBackups(context, source.volumeId) : null,
+    composeBrick: compose ? (context.composeFile?.brick ?? null) : null,
+    composeEditable: compose ? (context.composeFile?.editable ?? false) : false,
+    composeFile: compose ? (context.composeFile?.path ?? "compose.yaml") : null,
+    entry:
+      origin.kind === "config"
+        ? { kind: "config", mount: origin.mount }
+        : { kind: "compose", mount: origin.mount },
+    held: mount.held,
+    icon:
+      source.type === "volume" || source.type === "anonymous"
+        ? "volume"
+        : source.type === "host" || source.type === "app-folder"
+          ? "folder"
+          : "file",
+    id: mount.id,
+    kept: mount.kept && KEPT[mount.kept],
+    missing: source.type === "volume" && source.missing,
+    name: storageName(mount),
     readOnly: mount.readOnly,
     service: mount.service,
+    sizeBytes: source.type === "volume" ? source.sizeBytes : null,
     target: mount.target,
-  }
-  switch (source.type) {
-    case "volume": {
-      const volume = context.volumes?.find(
-        (candidate) => candidate.id === source.volumeId
-      )
-      const missing =
-        context.volumes !== undefined && context.referencesKnown && !volume
-      return {
-        ...base,
-        ...volumeFiles(context, missing ? null : source.volumeId),
-        backups: volumeBackups(context, source.volumeId),
-        icon: "volume",
-        missing,
-        name: missing
-          ? "Volume deleted"
-          : (volume?.name ?? `Volume ${source.volumeId.slice(0, 8)}`),
-        sizeBytes: volume?.sizeBytes ?? null,
-        wanted: wanted({
-          readOnly: mount.readOnly,
-          source: volume?.dockerName ?? null,
-        }),
-      }
-    }
-    case "host":
-      return {
-        ...base,
-        backups: null,
-        filesLink: hostFilesLink(context, source.path),
-        filesUnavailable: null,
-        icon: "folder",
-        name: source.path,
-        sizeBytes: null,
-        wanted: wanted({ readOnly: mount.readOnly, source: source.path }),
-      }
-    case "file":
-      return {
-        ...base,
-        backups: null,
-        filesLink: null,
-        filesUnavailable: null,
-        icon: "file",
-        name: fileName(mount.target),
-        sizeBytes: null,
-        // Kept on the node under its deployment, so its name is what shows.
-        wanted: {
-          ...wanted({ readOnly: mount.readOnly, source: null }),
-          // Those who can't manage the app get its files without their
-          // contents, so there's nothing of theirs to compare.
-          ...(context.app.permissions.includes("app.manage") && {
-            sourceFile: appMountFileName(mount.id, source.content),
-          }),
-        },
-      }
+    wanted: mount.wanted,
   }
 }
 
-function composeRow(context: RowContext, mount: ComposeMount): MountRow {
-  const relative = mount.kind === "bind" && mount.source.startsWith(".")
-  const file = context.composeFile?.path ?? "compose.yaml"
-  const volume =
-    mount.kind === "volume" && mount.source
-      ? context.volumes?.find(
-          (candidate) =>
-            candidate.owner?.appId === context.app.id &&
-            candidate.owner.volume === mount.source
-        )
-      : undefined
-  const volumeId = volume?.id
-  const files =
-    mount.kind === "volume"
-      ? volumeFiles(context, volumeId)
-      : mount.kind === "bind"
-        ? {
-            filesLink: relative
-              ? appFolderLink(context, mount.source)
-              : hostFilesLink(context, mount.source),
-            filesUnavailable: null,
-          }
-        : { filesLink: null, filesUnavailable: null }
-  return {
-    ...files,
-    backups:
-      mount.kind === "volume"
-        ? volumeBackups(context, volumeId)
-        : relative && context.canReadBackups
-          ? {}
-          : null,
-    composeEditable: context.composeFile?.editable ?? false,
-    composeFile: file,
-    entry: { kind: "compose", mount },
-    icon:
-      mount.kind === "volume"
-        ? "volume"
-        : mount.kind === "bind"
-          ? "folder"
-          : "file",
-    id: `compose:${mount.key}`,
-    missing: false,
-    name:
-      mount.kind === "volume"
-        ? mount.source || "Anonymous volume"
-        : mount.source,
-    readOnly: mount.readOnly,
-    service: mount.service,
-    sizeBytes: volume?.sizeBytes ?? null,
-    target: mount.target,
-    wanted: {
-      // A config's or secret's access is its own, and a relative path is
-      // the node's by then.
-      readOnly:
-        mount.kind === "volume" || mount.kind === "bind"
-          ? mount.readOnly
-          : null,
-      service: mount.service,
-      source:
-        mount.kind === "volume"
-          ? mount.dockerName
-          : mount.kind === "bind" && mount.source.startsWith("/")
-            ? mount.source
-            : null,
-      target: mount.target,
-    },
+function storageName({ origin, source, target }: AppStorageMount): string {
+  switch (source.type) {
+    case "volume":
+      if (origin.kind === "compose") return origin.mount.source
+      if (source.missing) return "Volume deleted"
+      return source.name ?? `Volume ${source.volumeId?.slice(0, 8) ?? ""}`
+    case "anonymous":
+      return "Anonymous volume"
+    case "host":
+    case "app-folder":
+      return source.path
+    case "file":
+      return fileName(target)
+    case "compose-file":
+      return source.name
   }
 }
 
 // A Compose file's relative path is under the app's folder on the node.
-function appFolderLink({ routeId }: RowContext, source: string): VolumeLink {
+function appFolderLink({ appId }: RowContext, source: string): VolumeLink {
   const path = source.replace(/^\.\/?/u, "").replace(/\/+$/u, "")
   return {
-    params: { _splat: path ? `${path}/` : "", appId: routeId },
+    params: { _splat: path ? `${path}/` : "", appId },
     to: "/app/$appId/files/$",
   }
 }
 
-type MountVolume = Pick<
-  RelayVolume,
-  "dockerName" | "id" | "name" | "owner" | "sizeBytes"
->
+type MountVolume = Pick<RelayVolume, "dockerName" | "id" | "name" | "sizeBytes">
+
+const noUnkept: ReadonlyArray<{ path: string; service: string }> = []
 
 // Only what the rows show, so anything else about a volume can't repaint them.
 function mountVolumeDetails(data: {
   filesAvailable: boolean
   referencesKnown: boolean
+  unkept: ReadonlyArray<{ path: string; service: string }>
   volumes: ReadonlyArray<RelayVolume>
 }) {
   return {
     filesAvailable: data.filesAvailable,
     referencesKnown: data.referencesKnown,
+    unkept: data.unkept,
     volumes: data.volumes.map(
-      ({ dockerName, id, name, owner, sizeBytes }): MountVolume => ({
+      ({ dockerName, id, name, sizeBytes }): MountVolume => ({
         dockerName,
         id,
         name,
-        owner,
         sizeBytes,
       })
     ),

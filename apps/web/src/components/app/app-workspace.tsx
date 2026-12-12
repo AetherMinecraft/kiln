@@ -32,6 +32,7 @@ import {
   type AppWorkspaceApp,
 } from "@/components/app/app-workspace-context"
 import { ProvisioningGate } from "@/components/provisioning-progress"
+import { TailscaleLogo } from "@/components/brand-logos"
 import {
   WorkspaceCopyLinkButton,
   WorkspaceCopyValueButton,
@@ -50,26 +51,27 @@ import {
 import { WorkspaceFrame } from "@/components/workspace-frame"
 import { WorkloadResourceMeters } from "@/components/workload-resource-meters"
 import { WorkspacePowerControls } from "@/components/workspace-power-controls"
-import { recoverPromise } from "@/effect/promise"
-import { appRouteIdentifier, resolveAppRoute } from "@/lib/app-route"
-import type { ServerAction } from "@/lib/instance-power-state"
+import { heldPowerActions, useInstancePower } from "@/lib/use-instance-power"
 import { appDestinations } from "@/lib/navigation-destinations"
 import {
   appConfigQueryOptions,
   appDirectoryQueryOptions,
-  appWebRoutesQueryOptions,
+  webRoutesQueryOptions,
 } from "@/lib/query-options"
 import { useAppDeployState } from "@/components/app/use-app-deploy-state"
 import { cancelQueuedAppDeploy } from "@/server/app-deployments"
-import { deployApp, runAppAction } from "@/server/apps"
+import {
+  changeInstancePower,
+  deployInstanceAgain,
+} from "@/lib/instance-actions"
 
 export const AppWorkspaceShell = React.memo(function AppWorkspaceShell({
   children,
 }: {
   children: React.ReactNode
 }) {
-  const routeId = useWorkspaceRouteParam("appId")
-  const workspace = useAppWorkspaceQuery(routeId)
+  const appId = useWorkspaceRouteParam("appId")
+  const workspace = useAppWorkspaceQuery(appId)
 
   return (
     <WorkspaceFrame header={<AppWorkspaceHeader workspace={workspace} />}>
@@ -137,7 +139,7 @@ function DeleteFailedApp({ app }: { app: App }) {
 }
 
 function useAppWorkspaceQuery(
-  routeId: string | undefined
+  appId: string | undefined
 ): ResourceWorkspaceQuery<AppWorkspaceApp> {
   const select = React.useMemo(
     () =>
@@ -146,15 +148,10 @@ function useAppWorkspaceQuery(
           ReturnType<typeof import("@/server/apps").getAppDirectory>
         >
       ) => {
-        const resolution = resolveAppRoute(rows, routeId)
-        return resolution.status === "found"
-          ? {
-              directory: resolution.resource,
-              routeId: appRouteIdentifier(rows, resolution.resource),
-            }
-          : null
+        const directory = rows.find((row) => row.id === appId)
+        return directory ? { directory } : null
       },
-    [routeId]
+    [appId]
   )
   const hydrated = useHydrated()
   const directory = useQuery({ ...appDirectoryQueryOptions(), select })
@@ -191,7 +188,7 @@ function useAppWorkspaceQuery(
           containers: [],
           dataDirectory: "",
           deployment: null,
-          hostname: `app-${directory.shortId}`,
+          hostname: `app-${directory.id}`,
           network: "",
           observedState: "failed" as const,
           savedDatabaseIds: [],
@@ -209,7 +206,6 @@ function useAppWorkspaceQuery(
         status: instanceStatePresentation(state).label,
         latestObservation: value?.observation,
       },
-      routeId: selected.routeId,
     }
   }, [selected, inventoryPending, inventory.data, state])
   return useResourceWorkspaceQuery({
@@ -251,11 +247,7 @@ const AppWorkspaceHeader = React.memo(function AppWorkspaceHeader({
             <WorkspaceMetaSeparator />
           </span>
           <span className="hidden shrink-0 items-center gap-1.5 @[40rem]:inline-flex">
-            <WorkspaceIdCopyButton
-              id={app.id}
-              label="app ID"
-              shortId={app.shortId}
-            />
+            <WorkspaceIdCopyButton id={app.id} label="app ID" />
             <WorkspaceMetaSeparator />
           </span>
           <AppHeaderAddress app={app} />
@@ -306,9 +298,25 @@ function AppResourceMeters({ app }: { app: App }) {
 // the Relay's network when it has none.
 function AppHeaderAddress({ app }: { app: App }) {
   const url = useQuery({
-    ...appWebRoutesQueryOptions(app.relayId, app.id),
-    select: selectPrimaryUrl,
+    ...webRoutesQueryOptions({
+      relayId: app.relayId,
+      resourceId: app.id,
+      resourceType: "app",
+    }),
+    select: selectPrimaryAddress,
   }).data
+  if (url?.startsWith(TUNNEL_PREFIX)) {
+    // Only its tailnet reaches it.
+    return (
+      <span className="flex min-w-0 items-center gap-1">
+        <TailscaleLogo className="size-3 shrink-0 text-muted-foreground" />
+        <WorkspaceCopyValueButton
+          label="tunnel name"
+          value={url.slice(TUNNEL_PREFIX.length)}
+        />
+      </span>
+    )
+  }
   return url ? (
     <WorkspaceCopyLinkButton href={url} label="domain" />
   ) : (
@@ -316,10 +324,18 @@ function AppHeaderAddress({ app }: { app: App }) {
   )
 }
 
-function selectPrimaryUrl(state: {
+const TUNNEL_PREFIX = "tunnel:"
+
+// Its primary domain's URL, or its tunnel name after `tunnel:`.
+function selectPrimaryAddress(state: {
+  primaryRouteId: string | null
+  primaryTunnelName: string | null
   routes: ReadonlyArray<RelayInstanceWebRoute>
 }): string | null {
-  const route = primaryWebRoute(state.routes)
+  if (state.primaryTunnelName) {
+    return `${TUNNEL_PREFIX}${state.primaryTunnelName}`
+  }
+  const route = primaryWebRoute(state.routes, state.primaryRouteId)
   return route ? webRouteUrl(route) : null
 }
 
@@ -330,7 +346,7 @@ function AppPowerControls({
   onError: (error: string | null) => void
   workspace: AppWorkspaceApp
 }) {
-  const { app, routeId } = workspace
+  const { app } = workspace
   const queryClient = useQueryClient()
   const navigate = useNavigate()
   const { data: deletion } = useQuery(
@@ -340,24 +356,21 @@ function AppPowerControls({
       resourceId: app.id,
     })
   )
-  const canManage = !deletion && app.permissions.includes("app.manage")
+  const canDeploy = !deletion && app.permissions.includes("instance.deploy")
   const deployed = app.containers.length > 0
   const deployLabel = deployed ? "Redeploy" : "Deploy"
   // An image is pulled, so it has no build cache to skip.
   const { data: sourceType } = useQuery({
     ...appConfigQueryOptions(app.relayId, app.id),
-    enabled: canManage,
+    enabled: canDeploy,
     select: ({ config }) => config.sourceType,
   })
+  // Power and deploying are each a permission of their own.
   const powerPermissions = React.useMemo(
-    () => ({
-      kill: false,
-      restart: canManage && deployed,
-      start: canManage && deployed,
-      stop: canManage && deployed,
-    }),
-    [canManage, deployed]
+    () => heldPowerActions(app.permissions, !deletion && deployed),
+    [app.permissions, deletion, deployed]
   )
+  const canPower = Object.values(powerPermissions).some(Boolean)
   const invalidate = () =>
     queryClient.invalidateQueries({
       queryKey: instanceInventoryScope({
@@ -366,36 +379,31 @@ function AppPowerControls({
         id: app.id,
       }),
     })
-  const action = useMutation({
-    mutationFn: (nextAction: "restart" | "start" | "stop") =>
-      runAppAction({
-        data: { action: nextAction, appId: app.id, relayId: app.relayId },
-      }),
-    onMutate: () => onError(null),
-    onSuccess: invalidate,
-    onError: (cause) => {
-      onError(cause.message)
-      showAppOperationError("App action failed", cause)
-    },
+  const power = useInstancePower({
+    reference: { id: app.id, kind: "app", relayId: app.relayId },
+    run: (action) =>
+      changeInstancePower(
+        { id: app.id, kind: "app", relayId: app.relayId },
+        action
+      ),
+    onError,
+    onFailure: (cause) => showAppOperationError("App action failed", cause),
   })
   const deploy = useMutation({
     mutationFn: (noCache: boolean) =>
-      deployApp({
-        data: {
-          appId: app.id,
-          relayId: app.relayId,
-          ...(noCache && { noCache }),
-        },
-      }),
+      deployInstanceAgain(
+        { id: app.id, kind: "app", relayId: app.relayId },
+        { noCache }
+      ),
     onMutate: () => onError(null),
     onSuccess: async () => {
       // It runs once any deployment running ends.
       showToast({ message: `${deployLabel} queued`, type: "success" })
       await invalidate()
       // Follow the deployment as it happens.
-      if (app.permissions.includes("app.logs.read")) {
+      if (app.permissions.includes("instance.logs.read")) {
         await navigate({
-          params: { appId: routeId },
+          params: { appId: app.id },
           search: { stream: "deployment" },
           to: "/app/$appId/logs",
         })
@@ -406,37 +414,29 @@ function AppPowerControls({
       showAppOperationError(`${deployLabel} failed`, cause)
     },
   })
-  const runAction = action.mutateAsync
-  const handleAction = React.useCallback(
-    async (nextAction: ServerAction) => {
-      if (nextAction === "kill") return
-      // Failures surface through the mutation's onError.
-      await recoverPromise(
-        () => runAction(nextAction),
-        () => undefined
-      )
-    },
-    [runAction]
-  )
   const relayConnected = appRelayAvailable(app)
   const hearth = useAppDeployState(app.id)
   const deploying =
     (relayConnected && app.deployment?.state === "running") ||
     hearth?.deploying === true
   const queued = hearth?.queuedId ?? null
-  const deployDisabled = !relayConnected || action.isPending
+  const deployDisabled = !relayConnected || power.pending
   const deployPending = deploy.isPending || deploying || queued !== null
 
-  if (!canManage) return null
+  if (!canDeploy && !canPower) return null
   return (
     <div className="flex items-center gap-1.5">
       {queued !== null ? (
         <CancelQueuedDeploy app={app} operationId={queued} />
       ) : null}
       <WorkspacePowerControls
-        action={action.isPending ? action.variables : null}
+        action={power.action}
+        killWarning="This immediately terminates the App's containers. Anything they haven't saved may be lost."
         menuAction={
-          deployed && sourceType !== undefined && sourceType !== "image"
+          canDeploy &&
+          deployed &&
+          sourceType !== undefined &&
+          sourceType !== "image"
             ? {
                 description: "Rebuild every layer from scratch",
                 disabled: deployDisabled || deployPending,
@@ -448,21 +448,26 @@ function AppPowerControls({
         }
         noun="app"
         powerPermissions={powerPermissions}
-        primaryAction={{
-          disabled: deployDisabled,
-          icon: <Rocket />,
-          label: deployLabel,
-          pending: deployPending,
-          pendingLabel: deploying || deploy.isPending ? "Deploying" : "Queued",
-          onClick: () => deploy.mutate(false),
-        }}
+        primaryAction={
+          canDeploy
+            ? {
+                disabled: deployDisabled,
+                icon: <Rocket />,
+                label: deployLabel,
+                pending: deployPending,
+                pendingLabel:
+                  deploying || deploy.isPending ? "Deploying" : "Queued",
+                onClick: () => deploy.mutate(false),
+              }
+            : undefined
+        }
         target={{
           name: app.name,
           observedState: app.observedState,
           provisioning: app.provisioning ?? null,
         }}
         relayConnected={relayConnected}
-        onAction={handleAction}
+        onAction={power.onAction}
       />
     </div>
   )

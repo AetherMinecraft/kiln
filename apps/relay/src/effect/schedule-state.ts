@@ -1,4 +1,4 @@
-import { Effect, Result } from "effect"
+import { Clock, Effect, Result } from "effect"
 import type { SqlClient } from "effect/sql/SqlClient"
 import { isSqlError } from "effect/sql/SqlError"
 import { z } from "zod"
@@ -21,6 +21,8 @@ export const legacyScheduleStateSchema = z.strictObject({
   schedules: z.array(
     relayScheduleProjectionSchema.safeExtend({
       nextRunAt: z.number().int().nonnegative().nullable(),
+      // Written before schedules ran in UTC; dropped on import.
+      timezone: z.string().optional(),
     })
   ),
   tombstones: z.record(z.string(), z.number().int().positive()),
@@ -55,8 +57,24 @@ export interface ScheduleOccurrence {
 export type RelayScheduleState = ReturnType<typeof makeRelayScheduleState>
 
 const historyLimit = 1_000
-export const relayTimezone =
-  Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"
+
+/**
+ * When a schedule a Relay worked out in its own time zone next runs in UTC.
+ * A run still to come moves to its UTC time; one already due is kept, so the
+ * Relay records it as missed when it starts.
+ */
+export const utcNextRunAt = (
+  cron: string,
+  enabled: boolean,
+  nextRunAt: number | null,
+  now: number
+) =>
+  enabled && nextRunAt !== null && nextRunAt > now
+    ? Result.getOrElse(
+        Result.try(() => nextScheduleOccurrence(cron, now).getTime()),
+        () => nextRunAt
+      )
+    : nextRunAt
 
 const deployment = (
   scheduleId: string,
@@ -191,8 +209,19 @@ export function makeRelayScheduleState(sql: SqlClient) {
         "import_legacy",
         sql.withTransaction(
           Effect.gen(function* () {
+            const now = yield* Clock.currentTimeMillis
             for (const schedule of state.schedules) {
-              const { nextRunAt, ...definition } = schedule
+              const {
+                nextRunAt: storedNextRunAt,
+                timezone: _,
+                ...definition
+              } = schedule
+              const nextRunAt = utcNextRunAt(
+                schedule.cron,
+                schedule.enabled,
+                storedNextRunAt,
+                now
+              )
               yield* sql`INSERT INTO relay_schedules
                   (schedule_id, revision, enabled, next_run_at, definition_json)
                 SELECT ${schedule.id}, ${schedule.revision}, ${schedule.enabled ? 1 : 0}, ${nextRunAt}, ${JSON.stringify(definition)}
@@ -264,6 +293,21 @@ export function makeRelayScheduleState(sql: SqlClient) {
           })
         )
       ),
+    /**
+     * Drops them all, for Hearth to send those it has: its database was
+     * replaced, and one made since it no longer knows mustn't go on running
+     * where nobody can see or stop it.
+     */
+    forget: () =>
+      run(
+        "forget",
+        sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`DELETE FROM relay_schedules`
+            yield* sql`DELETE FROM relay_schedule_tombstones`
+          })
+        )
+      ),
     remove: (input: { scheduleId: string; revision: number }) =>
       run(
         "remove",
@@ -319,7 +363,6 @@ export function makeRelayScheduleState(sql: SqlClient) {
                 definition,
                 nextRunAt: nextScheduleOccurrence(
                   definition.cron,
-                  relayTimezone,
                   now
                 ).getTime(),
               }
@@ -400,12 +443,76 @@ export function makeRelayScheduleState(sql: SqlClient) {
           })
         )
       ),
-    interruptRuns: (now: number) =>
+    /**
+     * Settles what a restart cut short. An occurrence of backups alone is
+     * answered to carry on: its backups have IDs of their own, so asking for
+     * them again finds the ones already queued. Any other is interrupted, and
+     * never runs again, as a command or power change may have gone through.
+     */
+    recoverRuns: (now: number) =>
       run(
-        "interrupt_runs",
-        sql`UPDATE relay_schedule_runs
-      SET status = 'interrupted', finished_at = ${now} WHERE status = 'running'`.pipe(
-          Effect.asVoid
+        "recover_runs",
+        sql.withTransaction(
+          Effect.gen(function* () {
+            const rows = yield* sql<
+              RunRow & { definition_json: string | null }
+            >`
+              SELECT runs.*, schedules.definition_json
+              FROM relay_schedule_runs AS runs
+              LEFT JOIN relay_schedules AS schedules
+                ON schedules.schedule_id = runs.schedule_id
+                AND schedules.revision = runs.revision
+              WHERE runs.status = 'running'`
+            const unfinished: Array<ScheduleOccurrence> = []
+            for (const row of rows) {
+              const parsed = Result.getOrNull(
+                Result.try(() => ({
+                  // Saved or removed since, it's no longer what ran.
+                  definition:
+                    row.definition_json === null
+                      ? null
+                      : relayScheduleProjectionSchema.parse(
+                          JSON.parse(row.definition_json)
+                        ),
+                  run: readRun(row),
+                }))
+              )
+              const definition = parsed?.definition ?? null
+              if (
+                parsed &&
+                definition?.actions.every(({ type }) => type === "backup")
+              ) {
+                unfinished.push({
+                  definition,
+                  run: parsed.run,
+                  scheduledAt: row.scheduled_at,
+                })
+                continue
+              }
+              // It keeps how far it got, or else what it was running on.
+              const targetRuns = parsed?.run.targetRuns.length
+                ? parsed.run.targetRuns
+                : (definition?.targets ?? []).map((target) => ({
+                    attempts: [],
+                    error: "The Relay restarted before this finished",
+                    finishedAt: now,
+                    id: scheduleStableId(
+                      row.schedule_id,
+                      row.scheduled_at,
+                      target.kind,
+                      target.id
+                    ),
+                    startedAt: row.started_at,
+                    status: "interrupted" as const,
+                    target,
+                  }))
+              yield* sql`UPDATE relay_schedule_runs
+                SET status = 'interrupted', finished_at = ${now},
+                  target_runs_json = ${JSON.stringify(targetRuns)}
+                WHERE run_id = ${row.run_id}`
+            }
+            return unfinished
+          })
         )
       ),
     /**
@@ -430,7 +537,11 @@ export function makeRelayScheduleState(sql: SqlClient) {
           })
         )
       ),
-    overview: (scheduleIds?: ReadonlyArray<string>) =>
+    /** Those it has, and unless `history` is off, their latest runs. */
+    overview: (
+      scheduleIds?: ReadonlyArray<string>,
+      { history = true }: { readonly history?: boolean } = {}
+    ) =>
       run(
         "overview",
         sql.withTransaction(
@@ -452,7 +563,7 @@ export function makeRelayScheduleState(sql: SqlClient) {
             const rows = yield* sql<RunRow>`SELECT * FROM relay_schedule_runs
         WHERE ${ids} IS NULL OR schedule_id IN (SELECT value FROM json_each(${ids}))
         ORDER BY finished_at IS NOT NULL, finished_at DESC, run_id DESC
-        LIMIT ${historyLimit}`
+        LIMIT ${history ? historyLimit : 0}`
             const runs: Array<ScheduleRun> = []
             for (const row of rows) {
               const record = Result.try(() => readRun(row))

@@ -1,6 +1,5 @@
 import {
   appTailscaleMember,
-  builtinTailscaleBrickId,
   databaseTailscaleMember,
   instanceTailscaleMember,
 } from "@workspace/contracts"
@@ -18,7 +17,7 @@ export interface TailscaleMemberRecords {
 }
 
 /**
- * Why a binding can't join a Tailscale network, or null when it can: its
+ * Why a binding can't join a tailnet, or null when it can: its
  * member must be a game server, an App, or a database on the Relay the
  * binding names, and not a Tailscale deployment itself.
  */
@@ -33,7 +32,7 @@ export function tailscaleMemberProblem(
         record.appId === app.appId && record.relayId === binding.relayId
     )
       ? null
-      : `App ${app.appId.slice(0, 8)} is unavailable`
+      : `App ${app.appId} is unavailable`
   }
   const databaseId = databaseTailscaleMember(binding.memberId)
   if (databaseId) {
@@ -42,7 +41,7 @@ export function tailscaleMemberProblem(
         record.databaseId === databaseId && record.relayId === binding.relayId
     )
       ? null
-      : `Database ${databaseId.slice(0, 8)} is unavailable`
+      : `Database ${databaseId} is unavailable`
   }
   const instanceId = instanceTailscaleMember(binding.memberId)
   const instance = records.instances.find(
@@ -50,9 +49,6 @@ export function tailscaleMemberProblem(
   )
   if (!instanceId || !instance || !instance.managedByRelay) {
     return `Game server ${binding.memberId} is unavailable`
-  }
-  if (instance.brickId === builtinTailscaleBrickId) {
-    return "A Tailscale deployment cannot attach to itself"
   }
   return null
 }

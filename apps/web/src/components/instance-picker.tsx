@@ -5,6 +5,7 @@ import { Link } from "@tanstack/react-router"
 import {
   ArrowRight,
   Check,
+  Cloud,
   Layers,
   ListFilter,
   LoaderCircle,
@@ -32,14 +33,17 @@ import {
 import { cn } from "@workspace/ui/lib/utils"
 
 import { useDrawerPopoverIsDrawer } from "@/components/drawer-popover"
+import { GroupPickerCard } from "@/components/group-picker-card"
 import { useInstanceFavoriteKeys } from "@/components/instance-favorite"
 import { HearthMark } from "@/components/hearth-mark"
 import { InstanceCard, isKilnIdentity } from "@/components/instance-card"
 import {
   AppKindIcon,
   DatabaseKindIcon,
+  GroupKindIcon,
   RelayKindIcon,
   ServerKindIcon,
+  TunnelKindIcon,
   VolumeKindIcon,
 } from "@/components/instance-kind-icon"
 import { instanceFavoriteKey, kilnFavorite } from "@/lib/instance-favorites"
@@ -52,10 +56,11 @@ import {
   instancePickerFilterIdsSnapshot,
   subscribeInstancePickerFilterIds,
   writeInstancePickerFilterIds,
-  type AnyInstancePickerItem,
+  type AnyPickerItem,
   type InstancePickerFilter,
   type InstancePickerItem,
   type InstancePickerKind,
+  type PickerIdentity,
 } from "@/lib/instance-picker-filters"
 import { accessCapabilitiesQueryOptions } from "@/lib/query-options"
 
@@ -67,7 +72,7 @@ export type {
 /** A whole type of instance, including ones added later. */
 export type InstancePickerGroup = "all" | InstancePickerKind
 
-interface InstancePickerContentProps<Item extends AnyInstancePickerItem> {
+interface InstancePickerContentProps<Item extends AnyPickerItem> {
   ariaLabel?: string
   emptyMessage?: string
   /** Shows the "Show favorites only" filter. Off ignores a saved choice. */
@@ -80,6 +85,8 @@ interface InstancePickerContentProps<Item extends AnyInstancePickerItem> {
   filterBar?: boolean
   /** Stays below the list, whatever it's searched for or filtered by. */
   footer?: React.ReactNode
+  /** Off when another field above the picker should take focus first. */
+  focusSearch?: boolean
   /** Stays above the list, whatever it's searched for or filtered by. */
   header?: React.ReactNode
   items: ReadonlyArray<Item>
@@ -118,8 +125,8 @@ interface InstancePickerContentProps<Item extends AnyInstancePickerItem> {
 
 // Kind `server` is shown to users as "Game Server". See AGENTS.md Naming.
 const kindPresentation: Record<
-  AnyInstancePickerItem["identity"]["kind"],
-  { Icon: typeof ServerKindIcon; label: string; plural: string }
+  AnyPickerItem["identity"]["kind"],
+  { Icon: React.ComponentType<LucideProps>; label: string; plural: string }
 > = {
   app: { Icon: AppKindIcon, label: "App", plural: "apps" },
   database: {
@@ -133,6 +140,9 @@ const kindPresentation: Record<
     label: "Game Server",
     plural: "game servers",
   },
+  tunnel: { Icon: TunnelKindIcon, label: "Tunnel", plural: "tunnels" },
+  group: { Icon: GroupKindIcon, label: "Group", plural: "groups" },
+  endpoint: { Icon: Cloud, label: "Endpoint", plural: "endpoints" },
   volume: { Icon: VolumeKindIcon, label: "Volume", plural: "volumes" },
 }
 
@@ -140,6 +150,7 @@ const kindOrder: ReadonlyArray<InstancePickerKind> = [
   "server",
   "database",
   "app",
+  "tunnel",
   "relay",
 ]
 const emptyGroups: ReadonlySet<InstancePickerGroup> = new Set()
@@ -147,12 +158,13 @@ const emptyGroupList: ReadonlyArray<InstancePickerGroup> = []
 const emptyFilterList: ReadonlyArray<InstancePickerFilter> = []
 
 function InstancePickerContentView<
-  Item extends AnyInstancePickerItem = InstancePickerItem,
+  Item extends AnyPickerItem = InstancePickerItem,
 >({
   ariaLabel = "Instances",
   emptyMessage = "No instances found",
   favoritesFilter = true,
   filterBar: showFilterBar = true,
+  focusSearch = true,
   footer,
   header,
   includeAllGroup = false,
@@ -340,13 +352,22 @@ function InstancePickerContentView<
   )
 
   const selectableVisibleKeys = React.useMemo(
-    () => visibleItems.flatMap((item) => (item.disabled ? [] : [item.key])),
+    () =>
+      // A row that stands for others is chosen through them.
+      visibleItems.flatMap((item) =>
+        item.disabled || item.stands ? [] : [item.key]
+      ),
     [visibleItems]
   )
+  const onlyTypeId =
+    activeTypeFilters.length === 1 ? activeTypeFilters[0]?.id : undefined
+  // Volumes are a type to filter by, with no list of their own to view.
   const filteredKind =
-    activeTypeFilters.length === 1
-      ? (activeTypeFilters[0]?.id as InstancePickerKind)
-      : undefined
+    onlyTypeId === undefined ||
+    onlyTypeId === "volume" ||
+    onlyTypeId === "group"
+      ? undefined
+      : (onlyTypeId as InstancePickerKind)
   // Search results span every type, so a type filter can't name them.
   const activeKind = query ? undefined : filteredKind
   // "View all" follows the top search result, then the type filter.
@@ -373,7 +394,7 @@ function InstancePickerContentView<
         <Input
           ref={searchInputRef}
           // On phones, wait for a tap so the keyboard doesn't cover the list.
-          autoFocus={!searchAtBottom}
+          autoFocus={focusSearch && !searchAtBottom}
           type="search"
           role="combobox"
           aria-autocomplete="list"
@@ -500,9 +521,9 @@ function InstancePickerContentView<
                     locked={pendingKey !== undefined}
                     multiple={multiple}
                     pending={pendingKey === item.key}
-                    selected={selectedKeys.has(item.key)}
+                    checked={rowChecked(item, selectedKeys)}
                     showKind={showKind}
-                    onSelect={onSelect as (item: AnyInstancePickerItem) => void}
+                    onSelect={onSelect as (item: AnyPickerItem) => void}
                   />
                 </div>
               )
@@ -569,10 +590,17 @@ function useInstancePickerFilterIds() {
 
 const kilnFavoriteKey = instanceFavoriteKey(kilnFavorite)
 
-function instancePickerFavoriteKey(item: AnyInstancePickerItem): string {
+function isInstance(identity: PickerIdentity) {
+  return (
+    identity.kind !== "volume" &&
+    identity.kind !== "group" &&
+    identity.kind !== "endpoint"
+  )
+}
+
+function instancePickerFavoriteKey(item: AnyPickerItem): string {
   const { identity } = item
-  // Only an instance can be a favorite.
-  if (identity.kind === "volume") return ""
+  if (!isInstance(identity) || identity.kind === "tunnel") return ""
   return isKilnIdentity(identity)
     ? kilnFavoriteKey
     : instanceFavoriteKey(identity)
@@ -581,14 +609,14 @@ function instancePickerFavoriteKey(item: AnyInstancePickerItem): string {
 /** What "View all" can list this row under; Kiln isn't a Relay to list. */
 function listableKind({
   identity,
-}: AnyInstancePickerItem): ReadonlyArray<InstancePickerKind> {
-  return identity.kind === "volume" || isKilnIdentity(identity)
+}: AnyPickerItem): ReadonlyArray<InstancePickerKind> {
+  return !isInstance(identity) || isKilnIdentity(identity)
     ? []
     : [identity.kind]
 }
 
 function matchesInstancePickerSearch(
-  item: AnyInstancePickerItem,
+  item: AnyPickerItem,
   query: string
 ): boolean {
   return `${item.name} ${item.meta} ${item.searchText ?? ""}`
@@ -966,22 +994,25 @@ const InstancePickerRowButton = React.memo(function InstancePickerRowButton({
   multiple,
   onSelect,
   pending,
-  selected,
+  checked,
   showKind,
 }: {
   active: boolean
+  /** Chosen, or for a row that stands for others, how many of them are. */
+  checked: "all" | "none" | "some"
   id: string
-  item: AnyInstancePickerItem
+  item: AnyPickerItem
   locked: boolean
   multiple: boolean
-  onSelect: (item: AnyInstancePickerItem) => void
+  onSelect: (item: AnyPickerItem) => void
   pending: boolean
-  selected: boolean
   showKind: boolean
 }) {
   const { identity } = item
   const kind = kindPresentation[identity.kind]
-  const kiln = identity.kind !== "volume" && isKilnIdentity(identity)
+  const selected = checked === "all"
+  const plain = isInstance(identity)
+  const kiln = plain && isKilnIdentity(identity)
 
   return (
     <button
@@ -1001,11 +1032,11 @@ const InstancePickerRowButton = React.memo(function InstancePickerRowButton({
       )}
       onClick={() => onSelect(item)}
     >
-      {multiple ? (
-        <InstancePickerCheckbox state={selected ? "all" : "none"} />
-      ) : null}
+      {multiple ? <InstancePickerCheckbox state={checked} /> : null}
       {item.card ??
-        (identity.kind === "volume" ? null : (
+        (identity.kind === "group" ? (
+          <GroupPickerCard meta={item.meta} name={item.name} />
+        ) : !plain ? null : (
           <InstanceCard
             className="min-w-0 flex-1 gap-2"
             iconClassName="border-0 bg-muted/55"
@@ -1036,6 +1067,16 @@ const InstancePickerRowButton = React.memo(function InstancePickerRowButton({
     </button>
   )
 })
+
+// A row is chosen or not; one that stands for others is as chosen as they.
+function rowChecked(
+  item: AnyPickerItem,
+  selectedKeys: ReadonlySet<string>
+): "all" | "none" | "some" {
+  if (!item.stands) return selectedKeys.has(item.key) ? "all" : "none"
+  const chosen = item.stands.filter((key) => selectedKeys.has(key)).length
+  return chosen === 0 ? "none" : chosen === item.stands.length ? "all" : "some"
+}
 
 function InstancePickerCheckbox({ state }: { state: "all" | "none" | "some" }) {
   return (
@@ -1068,6 +1109,7 @@ const groupPresentation: Record<
   database: { Icon: DatabaseKindIcon, label: "All databases" },
   relay: { Icon: RelayKindIcon, label: "All Relays" },
   server: { Icon: ServerKindIcon, label: "All game servers" },
+  tunnel: { Icon: TunnelKindIcon, label: "All tunnels" },
 }
 
 const InstancePickerGroupRow = React.memo(function InstancePickerGroupRow({
@@ -1217,6 +1259,7 @@ const viewAllDestinations = {
   database: { label: "View all databases", to: "/infra/databases" },
   relay: { label: "View all Relays", to: "/infra/relays" },
   server: { label: "View all servers", to: "/infra/servers" },
+  tunnel: { label: "View all tunnels", to: "/infra/tunnels" },
 } as const
 
 const InstancePickerViewAll = React.memo(function InstancePickerViewAll({
@@ -1226,7 +1269,7 @@ const InstancePickerViewAll = React.memo(function InstancePickerViewAll({
   search,
 }: {
   activeKind?: InstancePickerKind
-  items: ReadonlyArray<AnyInstancePickerItem>
+  items: ReadonlyArray<AnyPickerItem>
   onNavigate?: () => void
   search: string
 }) {

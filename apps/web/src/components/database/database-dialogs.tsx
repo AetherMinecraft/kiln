@@ -26,7 +26,9 @@ import { Input } from "@workspace/ui/components/input"
 import { showToast } from "@workspace/ui/components/sonner"
 
 import {
-  databaseEngineSupportsLogicalBackups,
+  DATABASE_DUMP_HEAD_BYTES,
+  databaseDumpRefusal,
+  databaseFinalBackupProblem,
   databaseFileRootId,
 } from "@workspace/contracts"
 
@@ -38,13 +40,13 @@ import {
   DeleteConfirmationFields,
   useDeleteConfirmation,
 } from "@/components/delete-confirmation-fields"
+import { deleteInstanceConfirmed } from "@/lib/instance-actions"
 import { downloadRelayFile, uploadRelayFile } from "@/lib/relay-file-transfer"
 import {
   managedDatabaseCredentialQueryOptions,
   queryKeys,
 } from "@/lib/query-options"
 import {
-  deleteManagedDatabase,
   exportManagedDatabase,
   importManagedDatabase,
   rotateManagedDatabasePassword,
@@ -321,6 +323,7 @@ export function ImportDatabaseDialog({
   open: boolean
   onOpenChange: (open: boolean) => void
 }) {
+  const queryClient = useQueryClient()
   const [file, setFile] = React.useState<File | null>(initialFile)
   // How much of the dump has reached the Relay, until it all has.
   const [uploaded, setUploaded] = React.useState<number | null>(null)
@@ -350,6 +353,10 @@ export function ImportDatabaseDialog({
         type: "success",
       })
       onOpenChange(false)
+      // What it holds now is what its disk usage shows.
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.databases.container(database.relayId, database.id),
+      })
     },
   })
 
@@ -419,27 +426,16 @@ export function ImportDatabaseDialog({
 // way.
 export const DATABASE_DUMP_ACCEPT = ".sql,.dmp,application/sql,text/plain"
 
-// A text dump, or a PostgreSQL custom-format dump (pg_dump -Fc), which starts
-// with "PGDMP" and goes through pg_restore. Any other binary file isn't a
-// dump we can import. Only the start of the file is read, however large.
+// Only the start of the file is read, however large.
 async function checkDatabaseDump(
   file: File,
   engine: ManagedDatabase["engine"]
 ): Promise<void> {
-  const bytes = new Uint8Array(await file.slice(0, 64 * 1024).arrayBuffer())
-  if (new TextDecoder().decode(bytes.subarray(0, 5)) === "PGDMP") {
-    if (engine !== "postgres") {
-      throw new Error(
-        "This is a PostgreSQL custom-format dump, which only a PostgreSQL database can import"
-      )
-    }
-    return
-  }
-  if (bytes.includes(0)) {
-    throw new Error(
-      "This file isn't a text SQL dump or a PostgreSQL custom-format dump"
-    )
-  }
+  const head = new Uint8Array(
+    await file.slice(0, DATABASE_DUMP_HEAD_BYTES).arrayBuffer()
+  )
+  const refusal = databaseDumpRefusal(head, engine)
+  if (refusal) throw new Error(refusal)
 }
 
 // Deletes every table and row and keeps the database, its login, and its
@@ -536,10 +532,18 @@ export function DeleteDatabaseDialog({
   onDeleted,
   onOpenChange,
 }: {
+  // What its Relay holds of it, where the page knows. Hearth refuses a
+  // backup that can't be taken by the same rule, saying why.
   database: Pick<
     ManagedDatabase,
     "id" | "name" | "relayId" | "permissions" | "engine" | "databaseName"
-  >
+  > &
+    Partial<
+      Pick<
+        ManagedDatabase,
+        "inventoryStatus" | "observedState" | "provisioning"
+      >
+    >
   open: boolean
   // Runs before the database lists refresh, so a page showing the database
   // can leave first.
@@ -548,20 +552,32 @@ export function DeleteDatabaseDialog({
 }) {
   const queryClient = useQueryClient()
   const confirmation = useDeleteConfirmation(database.name)
-  const supportsBackup = databaseEngineSupportsLogicalBackups(database.engine)
+  // A final backup is offered only when a live dump can be taken, by the
+  // rule Hearth refuses one asked of anything else.
+  const backupProblem = databaseFinalBackupProblem(
+    database.engine,
+    database.inventoryStatus === "missing"
+      ? "missing"
+      : database.provisioning
+        ? "provisioning"
+        : database.inventoryStatus === "available"
+          ? (database.observedState ?? null)
+          : null
+  )
+  const backupUnavailable = backupProblem && `${backupProblem}.`
+  const supportsBackup = backupUnavailable === null
   const [createBackup, setCreateBackup] = React.useState(supportsBackup)
   const [backupDestination, setBackupDestination] = React.useState("local")
   const remove = useMutation({
     mutationFn: () =>
-      deleteManagedDatabase({
-        data: {
+      deleteInstanceConfirmed(
+        { id: database.id, kind: "database", relayId: database.relayId },
+        {
           ...confirmation.input,
           createBackup: supportsBackup && createBackup,
           storageId: backupDestination === "local" ? null : backupDestination,
-          databaseId: database.id,
-          relayId: database.relayId,
-        },
-      }),
+        }
+      ),
     onSuccess: async () => {
       onDeleted?.()
       queryClient.removeQueries({
@@ -610,7 +626,7 @@ export function DeleteDatabaseDialog({
             label="Back up database before deleting"
             open={open}
             pending={remove.isPending}
-            unavailable="This database engine does not support logical backups."
+            unavailable={backupUnavailable ?? undefined}
             onCreateBackupChange={setCreateBackup}
             onDestinationChange={setBackupDestination}
           />

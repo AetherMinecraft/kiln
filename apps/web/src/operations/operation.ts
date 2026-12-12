@@ -11,10 +11,13 @@ import {
   type LaneLock,
   type LaneTicket,
 } from "@workspace/operations"
+import { relaySubject } from "@workspace/contracts"
 import { Cause, Clock, Duration, Effect, Exit, Metric, Schema } from "effect"
 
 import { Database } from "@/effect/database"
 import { runAppEffect } from "@/effect/runtime"
+import { shownInActivity } from "@/lib/activity"
+import { publishActivity } from "@/lib/activity-realtime.server"
 import type { AuthenticatedUser } from "@/lib/auth-session"
 import {
   recordOperationAudit,
@@ -58,17 +61,36 @@ export interface OperationCaller {
   readonly initiator?: Initiator
 }
 
+/** Who a person's operation runs for: someone signed in, on a page or the CLI. */
+export type PersonCaller = OperationCaller & {
+  readonly user: AuthenticatedUser
+}
+
 export interface OperationArgs<Input> {
   readonly input: Input
   readonly user: AuthenticatedUser | null
   readonly actor: AuditActor
+  /**
+   * How a Relay is told who asked (`relaySubject`); none for Hearth's own
+   * work.
+   */
+  readonly subject: string | undefined
+}
+
+/** The person an operation runs for, and how a Relay is told they asked. */
+export interface Asker {
+  readonly person: AuthenticatedUser
+  readonly subject: string
 }
 
 export interface Operation<Input, Context, A, E, R> {
   /** Stable, dotted: `domain.add`. Names its spans, metrics and audit. */
   readonly name: string
-  /** What it's doing, for those its locks turn away: "Deleting this App". */
-  readonly doing: string | ((input: Input) => string)
+  /**
+   * What it's doing, for those its locks turn away: "Deleting this App".
+   * One that learns what it changes as it's authorized says so from that.
+   */
+  readonly doing: string | ((input: Input, context: Context) => string)
   /**
    * Checks the caller may run it, and loads what the run needs, before its
    * lanes are taken. Run again once it has waited its turn, since what it
@@ -87,12 +109,26 @@ export interface Operation<Input, Context, A, E, R> {
    * anything is in its way.
    */
   readonly onlyIfFree?: boolean
+  /**
+   * Hearth's own work that an operation holding locks waits on, from
+   * outside it, such as a deployment making the databases its Kiln file
+   * names: it waits only for what holds its locks, not for what waits in
+   * line, which may be waiting for that operation in turn. Its locks must
+   * not overlap those of the operation waiting on it.
+   */
+  readonly continuation?: boolean
   readonly run: (
     args: OperationArgs<Input> & {
       readonly context: Context
       readonly operationId: string
     }
   ) => Effect.Effect<A, E, R>
+  /**
+   * Whether a run that succeeded changed anything, from what it answered,
+   * for one Activity shows by its audit: one that changed nothing isn't
+   * shown. Left out, every run that succeeded did.
+   */
+  readonly changed?: (result: A) => boolean
   /** What the audit records it changed, if anything worth recording. */
   readonly audit?: (
     args: OperationArgs<Input> & { readonly context: Context }
@@ -160,6 +196,17 @@ export const platformAdministrator = (
       () => new Error("Platform administrator required")
     )
   )
+
+/**
+ * The person an operation runs for, and how a Relay is told they asked; it
+ * needs one.
+ */
+export const asking = (
+  args: Pick<OperationArgs<unknown>, "subject" | "user">
+): Effect.Effect<Asker> =>
+  args.user && args.subject
+    ? Effect.succeed({ person: args.user, subject: args.subject })
+    : Effect.die(new Error("This needs a signed-in person"))
 
 /** The audit's actor for a caller. */
 export function actorOf(caller: OperationCaller): AuditActor {
@@ -232,6 +279,9 @@ const attempt = <Input, Context, A, E, R>(
     const args: OperationArgs<Input> = {
       actor: actorOf(caller),
       input,
+      subject: caller.user
+        ? relaySubject({ credentialId: caller.credentialId, user: caller.user })
+        : undefined,
       user: caller.user,
     }
     const authorize = (definition.authorize?.(args) ??
@@ -270,7 +320,7 @@ const attempt = <Input, Context, A, E, R>(
     )
     // Runs the work and everything that follows it, on the fiber that
     // finishes it even if the caller gives up: timings, publishing, the
-    // audit, and leaving the operator's view.
+    // audit, and leaving the lanes.
     const run = (
       held: ReadonlyArray<LaneLock>,
       waited: boolean,
@@ -363,6 +413,7 @@ const attempt = <Input, Context, A, E, R>(
         const ticket = (admitted = hearthLanes.admit({
           label,
           locks,
+          continuation: definition.continuation === true,
           whenBusy:
             initiator === "person"
               ? personWhenBusy
@@ -371,12 +422,8 @@ const attempt = <Input, Context, A, E, R>(
                 : "wait",
         }))
         occupy(label, {
-          actorId: caller.user?.id ?? null,
-          admittedAt,
-          doing: doingOf(definition, input),
-          durable: false,
+          doing: doingOf(definition, input, context),
           id,
-          initiator,
           name: definition.name,
           startedAt: null,
         })
@@ -574,13 +621,16 @@ export const awaitLanesOpen = (initiator: Initiator, name: string) =>
         })
       )
 
-function doingOf<Input>(
-  definition: { readonly doing: string | ((input: Input) => string) },
-  input: Input
+function doingOf<Input, Context>(
+  definition: {
+    readonly doing: string | ((input: Input, context: Context) => string)
+  },
+  input: Input,
+  context: Context
 ): string {
   return typeof definition.doing === "string"
     ? definition.doing
-    : definition.doing(input)
+    : definition.doing(input, context)
 }
 
 /** The error a refused admission becomes, for the person who asked. */
@@ -644,11 +694,21 @@ const afterRun = <Input, Context, A, E>(
     const errorCode = Exit.isFailure(exit)
       ? errorTag(Cause.squash(exit.cause))
       : undefined
+    // A change it made, by an operation Activity names, is shown there by
+    // this record once it's written, and an open Activity page is told
+    // then, as it's told of the requests it sent only now: one that failed
+    // shows those as they are.
+    const shown = shownInActivity(definition.name)
     yield* Effect.try(() => audit({ ...args, context })).pipe(
       Effect.flatMap((target) =>
         target
           ? recordOperationAudit({
               action: definition.name,
+              activity:
+                shown &&
+                Exit.isSuccess(exit) &&
+                (definition.changed?.(exit.value) ?? true) &&
+                Boolean(target.relayId),
               actor: args.actor,
               errorCode,
               finishedAt: timing.finishedAt,
@@ -657,7 +717,13 @@ const afterRun = <Input, Context, A, E>(
               outcome: Exit.isSuccess(exit) ? "succeeded" : "failed",
               relayId: target.relayId ?? null,
               target: { id: target.id, kind: target.kind },
-            })
+            }).pipe(
+              Effect.ensuring(
+                Effect.sync(() => {
+                  if (shown && target.relayId) publishActivity(target.relayId)
+                })
+              )
+            )
           : Effect.void
       ),
       Effect.catchCause((cause) =>

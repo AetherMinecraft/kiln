@@ -1,7 +1,7 @@
+import { instanceKind, scopeType } from "@workspace/contracts"
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto"
 import { isIP } from "node:net"
 
-import { builtinTailscaleBrickId } from "@workspace/contracts"
 import { Effect, Result, Schema } from "effect"
 
 import {
@@ -14,6 +14,8 @@ import {
   getGitHubTreeEffect,
   githubAppManifest,
   githubInstallationTokenEffect,
+  githubRepositoryReadTokenEffect,
+  getGitHubUserEffect,
   listGitHubBranchesEffect,
   listGitHubRepositoriesEffect,
   countGitHubRepositoriesEffect,
@@ -38,6 +40,19 @@ import {
   type GitHubSyncRun,
 } from "@/effect/github-sync"
 import { countAppGitHubSourcesEffect } from "@/effect/app-deployments"
+import {
+  ExternalServiceError,
+  InvalidRequestError,
+  ResourceNotFoundError,
+  StateConflictError,
+} from "@/effect/errors"
+import {
+  deleteSourceTrustedAccountEffect,
+  insertSourceTrustedAccountEffect,
+  loadSourceTrustedAccountsEffect,
+  saveSourceTrustMaintainersEffect,
+  type SourceTrustedAccount,
+} from "@/effect/source-trusted-accounts"
 import { listAppRecordsEffect } from "@/effect/managed-apps"
 import { attachRelayOwnersEffect } from "@/effect/relay-owners"
 import { promiseEffect } from "@/effect/promise"
@@ -66,11 +81,15 @@ import {
 import { listInstanceDirectoryEffect } from "@/lib/instance-directory"
 import { listPersistedRelays } from "@/lib/relay-registry"
 import { readLimitedText } from "@/lib/request-body"
+import { parseSourceAccountLogin } from "@/lib/source-accounts"
 import { requireEligibleResourceUser } from "@/server/auth"
 import type {
+  AddSourceTrustedAccountInput,
   GitHubBranchesInput,
   GitHubFoldersInput,
+  RemoveSourceTrustedAccountInput,
   SaveGitHubSyncInput,
+  SetSourceTrustMaintainersInput,
   StartGitHubConnectionInput,
 } from "@/server/github-sync"
 
@@ -113,6 +132,13 @@ export interface GitHubConnectionView {
   /** Where the source lives; GitHub is the only one so far. */
   provider: "github"
   syncCount: number
+  /**
+   * The accounts whose pushes deploy apps on their own; with none, anyone's
+   * push does.
+   */
+  trustedAccounts: ReadonlyArray<SourceTrustedAccount>
+  /** Its repositories' admins and maintainers deploy on push too. */
+  trustMaintainers: boolean
   webhookActive: boolean
 }
 
@@ -154,15 +180,13 @@ export async function getGitHubSyncOverviewHandler(user: AuthenticatedUser) {
     admin || targetAllows(grants, target, write)
 
   const allTargets: Array<GitHubSyncTarget> = [
-    ...directory
-      .filter((record) => record.brickId !== builtinTailscaleBrickId)
-      .map((record) => ({
-        id: record.id,
-        kind: "server" as const,
-        name: record.name,
-        relayId: record.relayId,
-        relayName: relayNames.get(record.relayId) ?? "",
-      })),
+    ...directory.map((record) => ({
+      id: record.id,
+      kind: "server" as const,
+      name: record.name,
+      relayId: record.relayId,
+      relayName: relayNames.get(record.relayId) ?? "",
+    })),
     ...apps.map((app) => ({
       id: app.appId,
       kind: "app" as const,
@@ -192,7 +216,7 @@ export async function getGitHubSyncOverviewHandler(user: AuthenticatedUser) {
     ) ?? {
       id: sync.resourceId,
       kind,
-      name: sync.resourceId.slice(0, 8),
+      name: sync.resourceId,
       relayId: sync.relayId,
       relayName: relayNames.get(sync.relayId) ?? "Unknown Relay",
     }
@@ -253,8 +277,7 @@ export async function getGitHubSyncRunsHandler(): Promise<
 }
 
 /** The sources the viewer can see and use, for Infrastructure → Sources. */
-export async function getGitHubSourcesHandler() {
-  const user = await requireEligibleResourceUser()
+export async function getGitHubSourcesHandler(user: AuthenticatedUser) {
   const [connections, syncs, deployments] = await Promise.all([
     runAppEffect("github.connections.load", loadGitHubConnectionsEffect()),
     runAppEffect("github.syncs.load", loadGitHubSyncsEffect()),
@@ -288,6 +311,10 @@ async function sourceViews(
 ): Promise<Array<GitHubConnectionView>> {
   const visible = connections.filter(
     (connection) => isPlatformAdmin(user) || connection.ownerUserId === user.id
+  )
+  const trustedAccounts = await runAppEffect(
+    "sources.trustedAccounts.load",
+    loadSourceTrustedAccountsEffect()
   )
   // Viewers see only their own sources unless they're administrators, who
   // may see every owner's details.
@@ -333,6 +360,8 @@ async function sourceViews(
         : (owners[index]?.ownerName ?? null),
     provider: "github",
     syncCount: syncCounts.get(connection.id) ?? 0,
+    trustedAccounts: trustedAccounts.get(connection.id) ?? [],
+    trustMaintainers: connection.trustMaintainers,
     webhookActive: connection.webhookActive,
   }))
 }
@@ -499,10 +528,121 @@ async function deleteGitHubConnectionHandler(
   return { deleted: true }
 }
 
-export async function listGitHubRepositoriesHandler(data: {
-  connectionId: string
-}) {
-  const user = await requireEligibleResourceUser()
+// Holds the source's trusted accounts, so two changes don't cross.
+export const addSourceTrustedAccount =
+  operation<AddSourceTrustedAccountInput>()({
+    name: "github.connection.trustedAccount.add",
+    doing: "Changing this source's trusted accounts",
+    authorize: ({ input, user }) =>
+      signedIn(user).pipe(
+        Effect.flatMap((person) =>
+          promiseEffect(async () => {
+            await usableConnection(person, input.connectionId)
+            return person
+          })
+        )
+      ),
+    locks: ({ input }) => [trustedAccountsLane(input.connectionId)],
+    run: ({ context: user, input }) =>
+      promiseEffect(() => addSourceTrustedAccountHandler(user, input)),
+    audit: ({ input }) => ({
+      id: input.connectionId,
+      kind: "github-connection",
+    }),
+  })
+
+async function addSourceTrustedAccountHandler(
+  user: AuthenticatedUser,
+  input: AddSourceTrustedAccountInput
+): Promise<Omit<SourceTrustedAccount, "addedAt">> {
+  const login = parseSourceAccountLogin("github", input.account)
+  if (login === null) {
+    throw new Error("Enter a GitHub username, like github.com/octocat")
+  }
+  const token = await connectionToken(user, input.connectionId)
+  const found = await runAppEffect(
+    "github.user.get",
+    getGitHubUserEffect(token, login)
+  )
+  // An organization never pushes; its members do.
+  if (found.type === "Organization") {
+    throw new Error(
+      `${found.login} is an organization. Add the people who push instead`
+    )
+  }
+  const account: Omit<SourceTrustedAccount, "addedAt"> = {
+    id: String(found.id),
+    login: found.login,
+    provider: "github",
+  }
+  await runAppEffect(
+    "sources.trustedAccounts.insert",
+    insertSourceTrustedAccountEffect({
+      account,
+      addedBy: user.id,
+      connectionId: input.connectionId,
+    })
+  )
+  publishGitHubSyncChange()
+  return account
+}
+
+export const removeSourceTrustedAccount =
+  operation<RemoveSourceTrustedAccountInput>()({
+    name: "github.connection.trustedAccount.remove",
+    doing: "Changing this source's trusted accounts",
+    authorize: ({ input, user }) =>
+      signedIn(user).pipe(
+        Effect.flatMap((person) =>
+          promiseEffect(() => usableConnection(person, input.connectionId))
+        )
+      ),
+    locks: ({ input }) => [trustedAccountsLane(input.connectionId)],
+    run: ({ input }) =>
+      promiseEffect(async () => {
+        await runAppEffect(
+          "sources.trustedAccounts.delete",
+          deleteSourceTrustedAccountEffect(input)
+        )
+        publishGitHubSyncChange()
+        return { removed: true }
+      }),
+    audit: ({ input }) => ({
+      id: input.connectionId,
+      kind: "github-connection",
+    }),
+  })
+
+export const setSourceTrustMaintainers =
+  operation<SetSourceTrustMaintainersInput>()({
+    name: "github.connection.trustMaintainers.set",
+    doing: "Changing this source's trusted accounts",
+    authorize: ({ input, user }) =>
+      signedIn(user).pipe(
+        Effect.flatMap((person) =>
+          promiseEffect(() => usableConnection(person, input.connectionId))
+        )
+      ),
+    locks: ({ input }) => [trustedAccountsLane(input.connectionId)],
+    run: ({ input }) =>
+      saveSourceTrustMaintainersEffect(input.connectionId, input.enabled).pipe(
+        Effect.tap(() => Effect.sync(publishGitHubSyncChange)),
+        Effect.as({ enabled: input.enabled })
+      ),
+    audit: ({ input }) => ({
+      id: input.connectionId,
+      kind: "github-connection",
+    }),
+  })
+
+function trustedAccountsLane(connectionId: string) {
+  return exclusive(partKey(githubConnectionKey(connectionId), "trusted"))
+}
+
+export async function listGitHubRepositoriesHandler(
+  user: AuthenticatedUser,
+  data: { connectionId: string }
+) {
   const token = await connectionToken(user, data.connectionId)
   const repositories = await runAppEffect(
     "github.repositories.list",
@@ -613,11 +753,11 @@ async function saveGitHubSyncHandler(
       throw new Error("Instance not found")
     }
   }
-  const token = await connectionToken(user, data.connectionId)
   // The repository's ID survives renames, so pushes match it after one.
-  const repository = await runAppEffect(
-    "github.repository.get",
-    getGitHubRepositoryEffect(token, data.repository)
+  const { repository } = await connectionRepository(
+    user,
+    data.connectionId,
+    data.repository
   )
   const settings = {
     autoSync: data.autoSync,
@@ -650,7 +790,7 @@ async function saveGitHubSyncHandler(
       id,
       relayId: target.relayId,
       resourceId: target.id,
-      resourceKind: target.kind === "server" ? "instance" : target.kind,
+      resourceKind: scopeType(target.kind),
     })
   )
   await enqueueGitHubSync(id, "created")
@@ -760,15 +900,85 @@ function installationRecord(
   }
 }
 
+/**
+ * Refuses unless the person may use the connection: theirs, or any for
+ * administrators. It reads who owns it and nothing of its credential, for
+ * a change that needs only the right to use it.
+ */
+export async function requireConnectionUse(
+  user: AuthenticatedUser,
+  id: string
+) {
+  const connection = (
+    await runAppEffect("github.connections.load", loadGitHubConnectionsEffect())
+  ).find((candidate) => candidate.id === id)
+  if (
+    !connection ||
+    (connection.ownerUserId !== user.id && !isPlatformAdmin(user))
+  ) {
+    throw new ResourceNotFoundError({
+      message: "GitHub source not found",
+      resource: "github-connection",
+    })
+  }
+}
+
 async function usableConnection(user: AuthenticatedUser, id: string) {
   const connection = await runAppEffect(
     "github.connection.credential",
     loadGitHubConnectionCredentialEffect({ id })
   )
   if (connection.ownerUserId !== user.id && !isPlatformAdmin(user)) {
-    throw new Error("GitHub connection not found")
+    throw new ResourceNotFoundError({
+      message: "GitHub source not found",
+      resource: "github-connection",
+    })
   }
   return connection
+}
+
+/**
+ * The connection someone deploys a repository from when they name none:
+ * their own one whose GitHub App is installed and not suspended. With
+ * none, or several, they name one. An administrator may use anyone's, but
+ * only by naming it: another person's is never picked for them.
+ */
+export async function onlyUsableConnection(
+  user: AuthenticatedUser
+): Promise<string> {
+  const usable = (
+    await runAppEffect("github.connections.load", loadGitHubConnectionsEffect())
+  ).filter(
+    (connection) =>
+      connection.ownerUserId === user.id &&
+      connection.installation &&
+      !connection.installation.suspended
+  )
+  const [only] = usable
+  if (only && usable.length === 1) return only.id
+  throw new InvalidRequestError({
+    message:
+      usable.length === 0
+        ? "No GitHub source of yours can read repositories. Add one under Sources first."
+        : "More than one GitHub source of yours can read repositories; name the one to deploy from.",
+  })
+}
+
+// A connection the person may use whose GitHub App is installed and working.
+async function installedConnection(user: AuthenticatedUser, id: string) {
+  const connection = await usableConnection(user, id)
+  const { installation } = connection
+  if (!installation) {
+    throw new StateConflictError({
+      message: "Install the GitHub App on an account first",
+    })
+  }
+  if (installation.suspended) {
+    throw new StateConflictError({
+      message: "The GitHub App is suspended on this account",
+    })
+  }
+  return { ...connection, installation }
 }
 
 /** A token for a connection the person may use: theirs, or any for admins. */
@@ -776,16 +986,52 @@ export async function connectionToken(
   user: AuthenticatedUser,
   connectionId: string
 ) {
-  const connection = await usableConnection(user, connectionId)
-  if (!connection.installation) {
-    throw new Error("Install the GitHub App on an account first")
-  }
-  if (connection.installation.suspended) {
-    throw new Error("The GitHub App is suspended on this account")
-  }
+  const connection = await installedConnection(user, connectionId)
   return runAppEffect(
     "github.app.installationToken",
     githubInstallationTokenEffect(connection, connection.installation.id)
+  )
+}
+
+/**
+ * The repository a connection is to deploy or sync, found by its name, and
+ * a token that reads it. Refuses one the connection's installation doesn't
+ * include. GitHub lets any installation read a public repository, so the
+ * read alone refuses nothing; but it sends pushes, and gives a deployment
+ * its token, only for one the installation includes. So it is asked for
+ * that token here, as a deployment asks, and the token is dropped unused.
+ */
+export async function connectionRepository(
+  user: AuthenticatedUser,
+  connectionId: string,
+  name: string
+) {
+  const connection = await installedConnection(user, connectionId)
+  return runAppEffect(
+    "github.connection.repository",
+    Effect.gen(function* () {
+      const token = yield* githubInstallationTokenEffect(
+        connection,
+        connection.installation.id
+      )
+      const repository = yield* getGitHubRepositoryEffect(token, name)
+      yield* githubRepositoryReadTokenEffect(
+        connection,
+        connection.installation.id,
+        repository.id
+      ).pipe(
+        Effect.mapError((cause) =>
+          cause.refusal === "not_included"
+            ? ExternalServiceError.make({
+                message: `This GitHub source doesn't include ${repository.full_name}. Add the repository to its GitHub App on GitHub, or choose another source.`,
+                refusal: "not_included",
+                service: "GitHub",
+              })
+            : cause
+        )
+      )
+      return { repository, token }
+    })
   )
 }
 
@@ -834,7 +1080,7 @@ function targetAllows(
 }
 
 function targetKind(kind: GitHubSyncResourceKind): GitHubTargetKind {
-  return kind === "instance" ? "server" : kind
+  return instanceKind(kind)
 }
 
 function targetKey(target: { id: string; kind: string; relayId: string }) {
@@ -890,6 +1136,10 @@ const PushEventSchema = Schema.Struct({
   deleted: Schema.optionalKey(Schema.Boolean),
   ref: Schema.String,
   repository: Schema.Struct({ id: Schema.Number }),
+  // Who pushed, or merged the pull request that pushed.
+  sender: Schema.optionalKey(
+    Schema.Struct({ id: Schema.Number, login: Schema.String })
+  ),
 })
 const InstallationEventSchema = Schema.Struct({
   action: Schema.String,
@@ -966,6 +1216,12 @@ export async function handleGitHubWebhook(request: Request): Promise<Response> {
         await runAppEffect(
           "github.webhook.deploy",
           deployPushedAppsEffect({
+            actor: push.value.sender
+              ? {
+                  id: String(push.value.sender.id),
+                  login: push.value.sender.login,
+                }
+              : null,
             branch,
             commitSha: push.value.after,
             connectionId: app.id,

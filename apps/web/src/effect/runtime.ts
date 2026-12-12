@@ -1,16 +1,21 @@
 import * as Telemetry from "@workspace/telemetry"
 import { Cause, Effect, Exit, Layer, ManagedRuntime } from "effect"
-import type { Fiber, Tracer } from "effect"
+import type { Context, Fiber, Tracer } from "effect"
 
 import type { AppCache } from "./cache"
 import { AppCacheLive } from "./cache"
 import type { Database } from "./database"
 import { DatabaseLive } from "./database"
-import { loadedKilnInstallationId } from "./installation"
+import {
+  installationSetupAttributes,
+  loadedKilnInstallationId,
+} from "./installation"
+import { InstanceDirectory } from "./instance-ids"
 import {
   OperationsEngineLive,
   type OperationsEngineService,
 } from "../operations/engine-service"
+import { startedEnvironment } from "../lib/settings"
 import { isExpectedAppError } from "../observability/error-policy"
 import { inCurrentOperation } from "../operations/current"
 
@@ -24,8 +29,8 @@ export const telemetryDefaults: Telemetry.TelemetryDefaults =
     : __KILN_TELEMETRY_DEFAULTS__
 
 const sourceCommit = import.meta.env.VITE_KILN_SOURCE_SHA
-// Built on first use, which startup holds back until the installation ID is
-// loaded.
+// Built on first use, which startup holds back until the installation ID
+// and Kiln's settings are loaded.
 const TelemetryLive = Layer.unwrap(
   Effect.sync(() => {
     const installationId = loadedKilnInstallationId()
@@ -33,20 +38,31 @@ const TelemetryLive = Layer.unwrap(
       {
         serviceName: "hearth",
         serviceVersion: import.meta.env.VITE_KILN_VERSION,
+        releaseBuild: import.meta.env.VITE_KILN_RELEASE_BUILD === true,
+        installationId,
         attributes: {
           ...(sourceCommit ? { "vcs.ref.head.revision": sourceCommit } : {}),
-          ...(installationId ? { "kiln.installation_id": installationId } : {}),
+          ...installationSetupAttributes(),
         },
       },
-      telemetryDefaults
+      telemetryDefaults,
+      startedEnvironment()
     )
   })
 )
 
 /** What every effect run on Hearth's runtime may use. */
-export type AppServices = AppCache | Database | OperationsEngineService
+export type AppServices =
+  | AppCache
+  | Database
+  | InstanceDirectory
+  | OperationsEngineService
 
-const ServicesLive = Layer.mergeAll(DatabaseLive, AppCacheLive)
+const ServicesLive = Layer.mergeAll(
+  DatabaseLive,
+  AppCacheLive,
+  InstanceDirectory.layer.pipe(Layer.provide(DatabaseLive))
+)
 const AppLive = Layer.mergeAll(
   OperationsEngineLive.pipe(Layer.provideMerge(ServicesLive)),
   TelemetryLive
@@ -77,6 +93,20 @@ export async function runAppEffect<TResult, TError>(
     throw new DOMException("The request was aborted", "AbortError")
   }
   throw Cause.squash(exit.cause)
+}
+
+/**
+ * This runtime's services, in the trace and operation of the promise code
+ * that asks, for an Effect HTTP app (`HttpRouter.toWebHandler`) to answer a
+ * request with: its handlers then share Hearth's one database pool,
+ * operations engine and telemetry, rather than building copies of them.
+ */
+export function appRequestContext(): Promise<Context.Context<AppServices>> {
+  return runtime.runPromise(
+    inCurrentOperation(
+      Telemetry.withActiveParent(Effect.context<AppServices>())
+    )
+  )
 }
 
 /** Runs a background check, such as a worker's idle poll, without tracing it. */

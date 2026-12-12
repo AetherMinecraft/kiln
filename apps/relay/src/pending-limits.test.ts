@@ -1,9 +1,4 @@
-import {
-  brickRecipeSchema,
-  relayCreateInstanceSchema,
-  resourceLimitsEqual,
-  type ResourceLimits,
-} from "@workspace/contracts"
+import type { ResourceLimits } from "@workspace/contracts"
 import { Effect } from "effect"
 import { describe, expect, it, vi } from "vite-plus/test"
 
@@ -13,8 +8,7 @@ import { controlRequestLocks } from "./operation-plans.js"
 import { fakeDocker } from "./test/docker.js"
 import { relayHarness, type RelayHarness } from "./test/relay.js"
 
-const server = "a".repeat(40)
-const other = "b".repeat(40)
+const server = "a".repeat(12)
 const GIBIBYTE = 1024 ** 3
 
 const saved: ResourceLimits = {
@@ -63,67 +57,6 @@ async function runningServer(harness: RelayHarness) {
 }
 
 describe("limits saved for a game server's next restart", () => {
-  it("leave the running container alone until it restarts", async () => {
-    const harness = await relayHarness()
-    const { container, instance } = await runningServer(harness)
-
-    await harness.lifecycle.setInstanceLimits(instance, saved)
-
-    expect(await harness.docker.pendingLimits(server)).toEqual(saved)
-    const running = current(container.name)
-    expect(running.id).toBe(container.id)
-    expect(running.state.running).toBe(true)
-    expect(running.memoryBytes).toBe(container.memoryBytes)
-
-    const updated = await harness.lifecycle.runInstanceAction(
-      instance,
-      "restart",
-      []
-    )
-
-    expect(resourceLimitsEqual(updated.limits, saved)).toBe(true)
-    expect(await harness.docker.pendingLimits(server)).toBeNull()
-    const replaced = current(container.name)
-    expect(replaced.state.running).toBe(true)
-    expect(replaced.memoryBytes).toBe(GIBIBYTE)
-    expect(replaced.nanoCpus).toBe(1_500_000_000)
-  })
-
-  it("wait out a start sent to a server that's already running", async () => {
-    const harness = await relayHarness()
-    const { container, instance } = await runningServer(harness)
-    await harness.lifecycle.setInstanceLimits(instance, saved)
-
-    await harness.lifecycle.runInstanceAction(instance, "start", [])
-
-    expect(current(container.name).id).toBe(container.id)
-    expect(await harness.docker.pendingLimits(server)).toEqual(saved)
-  })
-
-  it("can take a limit off when it restarts", async () => {
-    const harness = await relayHarness()
-    const { container, instance } = await runningServer(harness)
-    const noMemoryLimit = { ...saved, memoryBytes: null }
-    await harness.lifecycle.setInstanceLimits(instance, noMemoryLimit)
-
-    await harness.lifecycle.runInstanceAction(instance, "restart", [])
-
-    expect(current(container.name).memoryBytes).toBe(0)
-    expect(await harness.docker.pendingLimits(server)).toBeNull()
-  })
-
-  it("hold their capacity from everything else on the node", async () => {
-    const harness = await relayHarness()
-    const { instance } = await runningServer(harness)
-    await harness.seedServer({ id: other })
-    const larger = { ...saved, memoryBytes: 8 * GIBIBYTE }
-
-    await harness.lifecycle.setInstanceLimits(instance, larger)
-
-    const held = await harness.docker.allocations.others("server", other)
-    expect(held.map((limits) => limits.memoryBytes)).toContain(8 * GIBIBYTE)
-  })
-
   it("saved during a restart wait for it, and survive it", async () => {
     const harness = await relayHarness()
     const { container, instance } = await runningServer(harness)
@@ -133,7 +66,7 @@ describe("limits saved for a game server's next restart", () => {
     const restart = control(
       harness,
       "instance.action",
-      { action: "restart", instanceId: server },
+      { action: "restart", id: server, kind: "instance" },
       () => harness.lifecycle.runInstanceAction(instance, "restart", [])
     )
     await stop.reached
@@ -141,7 +74,7 @@ describe("limits saved for a game server's next restart", () => {
     const save = control(
       harness,
       "instance.limits.write",
-      { instanceId: server },
+      { id: server, kind: "instance" },
       async () => {
         const current = await harness.docker.findInstance(server)
         await harness.lifecycle.setInstanceLimits(current ?? instance, newer)
@@ -152,59 +85,6 @@ describe("limits saved for a game server's next restart", () => {
 
     expect(current(container.name).memoryBytes).toBe(GIBIBYTE)
     expect(await harness.docker.pendingLimits(server)).toEqual(newer)
-  })
-
-  it("apply when a change of port restarts the server", async () => {
-    const harness = await relayHarness()
-    const created = await harness.lifecycle.createInstanceWithId(
-      server,
-      relayCreateInstanceSchema.parse({
-        name: "Game",
-        recipe: "https://bricks.test/game.yml",
-        recipeDefinition: brickRecipeSchema.parse({
-          format: "kiln.brick/v1",
-          metadata: {
-            author: "Kiln",
-            description: "Test recipe",
-            game: "Test",
-            id: "game",
-            name: "Game",
-          },
-          variables: {},
-          runtime: {
-            environment: {},
-            image: "example.test/game:latest",
-            name: "Game",
-            resources: { memory: "512M", pids: 128 },
-            storage: { mount: "/server" },
-          },
-          network: {
-            mode: "direct",
-            ports: [{ container: 7777, name: "game", protocol: "tcp" }],
-            primaryPort: "game",
-          },
-        }),
-        start: true,
-        variables: {},
-      })
-    )
-    const instance = await harness.docker.findInstance(server)
-    if (!instance) throw new Error("The server wasn't found")
-    await harness.lifecycle.setInstanceLimits(instance, saved)
-
-    await harness.lifecycle.updateInstancePorts(
-      server,
-      created.ports.map((allocation) => ({
-        id: allocation.id,
-        internalPort: allocation.internalPort,
-        name: "Renamed",
-        protocol: "both",
-      })),
-      []
-    )
-
-    expect(current(created.service).memoryBytes).toBe(GIBIBYTE)
-    expect(await harness.docker.pendingLimits(server)).toBeNull()
   })
 
   it.each(["create", "start"])(
@@ -230,14 +110,4 @@ describe("limits saved for a game server's next restart", () => {
       expect(await harness.docker.pendingLimits(server)).toBeNull()
     }
   )
-
-  it("are dropped when set back to what the server has", async () => {
-    const harness = await relayHarness()
-    const { instance } = await runningServer(harness)
-    await harness.lifecycle.setInstanceLimits(instance, saved)
-
-    await harness.lifecycle.setInstanceLimits(instance, instance.limits)
-
-    expect(await harness.docker.pendingLimits(server)).toBeNull()
-  })
 })

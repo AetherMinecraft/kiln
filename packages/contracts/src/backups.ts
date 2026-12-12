@@ -1,5 +1,8 @@
 import { z } from "zod"
 
+import { backupRecoveryPasswordsSchema } from "./backup-passwords.js"
+import { instanceIdSchema } from "./instance-id.js"
+
 import { relayTailscaleSubdomainSchema } from "./tailscale.js"
 
 const backupHttpsUrlSchema = z
@@ -33,7 +36,7 @@ export const backupIdSchema = z.uuid()
 export const backupTaskIdSchema = z.uuid()
 
 /**
- * Finishes or abandons a restore of an App's folder or a volume whose swap
+ * Finishes or abandons a restore of a volume whose swap
  * didn't finish, which keeps its target fenced until then.
  */
 export const backupRestoreResolveSchema = z.strictObject({
@@ -47,7 +50,7 @@ export const resticSnapshotIdSchema = z.string().regex(/^[a-f0-9]{8,64}$/u)
 
 export const backupRepositoryPasswordSchema = z.string().min(1).max(1_024)
 
-export const backupFilenameSchema = z
+const backupFilenameSchema = z
   .string()
   .min(1)
   .max(255)
@@ -59,20 +62,18 @@ export const backupFilenameSchema = z
     { message: "Backup filenames must be a single safe path segment" }
   )
 
-// `app` is an App's folder; `volume` is a volume Kiln manages, named by its
-// ID: a Kiln volume's, or `<App ID>/<key>` for one an App's Compose project
-// declares.
+// `volume` is a volume Kiln manages, named by its ID. An App is no target:
+// it is backed up as the volumes it uses.
 export const backupTargetKindSchema = z.enum([
   "instance",
   "database",
   "platform",
-  "app",
   "volume",
 ])
 
-// `tar_archive` is an App's folder or a volume as Docker reads it, gzipped,
+// `tar_archive` is a volume as Docker reads it, gzipped,
 // with each file's owner, mode, and extended attributes, and its symlinks.
-export const backupArtifactKindSchema = z.enum([
+const backupArtifactKindSchema = z.enum([
   "archive",
   "database_dump",
   "platform_bundle",
@@ -88,6 +89,16 @@ export const backupConsistencySchema = z.enum(["live", "stopped"])
 
 export const backupModeSchema = z.enum(["full", "incremental"])
 
+/**
+ * Whether a target's backups can be incremental. Kiln's own are always full:
+ * they restore Kiln where there is none.
+ */
+export function backupTargetSupportsIncremental(
+  kind: z.infer<typeof backupTargetKindSchema>
+): boolean {
+  return kind !== "platform"
+}
+
 export const backupReasonSchema = z.enum([
   "manual",
   "pre_restore",
@@ -95,7 +106,7 @@ export const backupReasonSchema = z.enum([
   "scheduled",
 ])
 
-export const backupStatusSchema = z.enum([
+const backupStatusSchema = z.enum([
   "queued",
   "running",
   "available",
@@ -112,7 +123,7 @@ export const backupTaskKindSchema = z.enum([
   "prune",
 ])
 
-export const backupTaskStatusSchema = z.enum([
+const backupTaskStatusSchema = z.enum([
   "queued",
   "running",
   "succeeded",
@@ -151,6 +162,8 @@ export const backupFailureCodes = [
   "storage_access_denied",
   "storage_bucket_missing",
   "storage_unreachable",
+  // Hearth, which signs a Relay's requests to a bucket, couldn't be asked.
+  "hearth_unreachable",
   // Another restic process holds the repository lock.
   "repository_locked",
   "repository_password_incorrect",
@@ -173,6 +186,8 @@ const backupFailurePatterns: ReadonlyArray<
   // Backblaze B2's daily transaction and download bandwidth caps; its
   // storage cap matched above.
   ["storage_limit_reached", /cap exceeded/iu],
+  // Once the Relay stops waiting; a wait that ended well says so with a 500.
+  ["hearth_unreachable", /403 Hearth couldn't be reached/u],
   [
     "storage_bucket_missing",
     /NoSuchBucket|bucket does not exist|bucket not found/iu,
@@ -185,7 +200,7 @@ const backupFailurePatterns: ReadonlyArray<
   ["relay_disk_full", /no space left on device|\bENOSPC\b/iu],
   [
     "storage_unreachable",
-    /no such host|connection refused|network is unreachable|i\/o timeout|tls handshake|connection reset|dial tcp|S3 backup request timed out/iu,
+    /no such host|connection refused|network is unreachable|i\/o timeout|tls handshake|connection reset|dial tcp|S3 backup request timed out|S3 storage couldn't be reached/iu,
   ],
 ]
 
@@ -215,14 +230,12 @@ export const backupTargetSchema = z
   .strict()
 
 /**
- * A restore of an App's folder or a volume whose swap began and didn't
- * finish, fencing its target until it's finished or abandoned.
+ * A restore of a volume whose swap began and didn't finish, fencing its
+ * target until it's finished or abandoned.
  */
 export const backupUnfinishedRestoreSchema = z.strictObject({
   phase: z.enum(["clearing", "installing"]),
-  target: backupTargetSchema.refine(
-    (target) => target.kind === "app" || target.kind === "volume"
-  ),
+  target: backupTargetSchema.refine((target) => target.kind === "volume"),
   taskId: backupTaskIdSchema,
 })
 export const backupUnfinishedRestoresSchema = z.array(
@@ -252,24 +265,6 @@ export const resticS3RegionSchema = z
   .regex(/^[a-z0-9-]+$/u, {
     message:
       "S3 regions must contain only lowercase letters, digits, and hyphens",
-  })
-
-export const resticRepositoryPrefixSchema = z
-  .string()
-  .min(1)
-  .max(1_024)
-  .regex(/^[A-Za-z0-9._/-]+$/u, {
-    message:
-      "Restic repository prefixes can contain only letters, digits, dots, underscores, slashes, and hyphens",
-  })
-  .refine((value) => !value.startsWith("/"), {
-    message: "Backup object keys must be relative",
-  })
-  .refine((value) => !value.split("/").includes(".."), {
-    message: "Backup object keys cannot traverse parent directories",
-  })
-  .refine((value) => !hasUnsafeControlCharacter(value), {
-    message: "Backup object keys cannot contain control characters",
   })
 
 const resticS3EndpointSchema = backupHttpsUrlSchema.refine(
@@ -337,18 +332,104 @@ const resticLocalRepositoryLocationSchema = z
   })
   .strict()
 
-const resticS3RepositoryLocationObjectSchema = backupS3CredentialSchema
-  .partial({ accessKeyId: true, secretAccessKey: true })
-  .safeExtend({
+// Only which repository it is: Hearth holds where it is and the bucket's keys,
+// and signs each request to it (`backup.repository.access`).
+const resticS3RepositoryLocationSchema = z
+  .object({
     kind: z.literal("s3"),
-    repositoryPrefix: resticRepositoryPrefixSchema,
+    repositoryId: z.uuid(),
   })
   .strict()
 
 export const resticRepositoryLocationSchema = z.discriminatedUnion("kind", [
   resticLocalRepositoryLocationSchema,
-  resticS3RepositoryLocationObjectSchema,
+  resticS3RepositoryLocationSchema,
 ])
+
+export const resticRepositoryFolderSchema = z.enum([
+  "data",
+  "index",
+  "keys",
+  "locks",
+  "snapshots",
+])
+export type ResticRepositoryFolder = z.infer<
+  typeof resticRepositoryFolderSchema
+>
+
+export const resticRepositoryFileNameSchema = z
+  .string()
+  .regex(/^[0-9a-f]{64}$/u)
+
+/** A file of a restic repository, by the path restic's REST protocol uses. */
+export const resticRepositoryFileSchema = z
+  .string()
+  .regex(/^(?:config|(?:data|index|keys|locks|snapshots)\/[0-9a-f]{64})$/u)
+
+/**
+ * A Relay asking Hearth for one request to a restic repository in a bucket
+ * (`backup.repository.access`): a file's, signed, or a page of a folder's
+ * files.
+ */
+export const backupRepositoryAccessRequestSchema = z.discriminatedUnion(
+  "method",
+  [
+    z
+      .object({
+        file: resticRepositoryFileSchema,
+        method: z.enum(["DELETE", "GET", "PUT"]),
+        repositoryId: z.uuid(),
+      })
+      .strict(),
+    z
+      .object({
+        after: z.string().min(1).max(2_048).optional(),
+        folder: resticRepositoryFolderSchema,
+        method: z.literal("LIST"),
+        repositoryId: z.uuid(),
+      })
+      .strict(),
+  ]
+)
+export type BackupRepositoryAccessRequest = z.infer<
+  typeof backupRepositoryAccessRequestSchema
+>
+
+export const backupRepositoryAccessReplySchema = z.discriminatedUnion(
+  "status",
+  [
+    z
+      .object({
+        allowPrivateNetwork: z.boolean(),
+        status: z.literal("signed"),
+        url: backupHttpsUrlSchema,
+      })
+      .strict(),
+    z
+      .object({
+        files: z.array(
+          z
+            .object({
+              name: resticRepositoryFileNameSchema,
+              size: z.number().int().nonnegative(),
+            })
+            .strict()
+        ),
+        next: z.string().min(1).max(2_048).nullable(),
+        status: z.literal("listed"),
+      })
+      .strict(),
+    z
+      .object({
+        reason: z.string().min(1).max(600),
+        status: z.literal("refused"),
+      })
+      .strict(),
+  ]
+)
+export type BackupRepositoryAccessReply = z.infer<
+  typeof backupRepositoryAccessReplySchema
+>
 
 const defaultLocalResticRepository = { kind: "local" as const }
 
@@ -359,6 +440,7 @@ export const backupResticDestinationSchema = z
     repository: resticRepositoryLocationSchema.default(
       defaultLocalResticRepository
     ),
+    recoveryPasswords: backupRecoveryPasswordsSchema.optional(),
     repositoryPassword: backupRepositoryPasswordSchema.optional(),
   })
   .strict()
@@ -375,29 +457,28 @@ const backupCreateTaskInputObjectSchema = z
     catalog: z
       .object({
         name: z.string().trim().min(1).max(120),
-        // The App's batch a scheduled backup of its folder or a volume it
+        // The App's batch a scheduled backup of a volume it
         // owns belongs to, which Hearth catalogs it under.
         batchId: z.uuid().optional(),
         // The repository an incremental scheduled backup goes to.
         repositoryId: z.uuid().optional(),
-        storageId: z.uuid().nullable(),
+        storageId: instanceIdSchema.nullable(),
       })
       .strict()
       .optional(),
     /**
-     * A stopped backup of an App's folder or a volume started with others,
-     * as backing up an App starts its folder's and each owned volume's: the
+     * A stopped backup of a volume started with others,
+     * as backing up an App starts each owned volume's: the
      * Relay copies them all within one stopped window, so they agree.
      */
     batch: z
       .object({ id: z.uuid(), size: z.number().int().min(2).max(64) })
       .strict()
       .optional(),
-    // The complete volume inventory projected for a scheduled App backup.
-    appCoverage: z
-      .object({ appId: z.string(), volumeIds: z.array(z.string()) })
-      .strict()
-      .optional(),
+    // No longer sent or used. A Relay keeps the backups it made, and a
+    // scheduled backup of an App once carried the volumes it was sent to
+    // take, so one stored with them is still read.
+    appCoverage: z.unknown().optional(),
     // Absent is live.
     consistency: backupConsistencySchema.optional(),
     destination: z.union([
@@ -416,24 +497,40 @@ const backupCreateTaskInputObjectSchema = z
   .strict()
 
 function refineResticCreateInput(
-  input: z.infer<typeof backupCreateTaskInputObjectSchema>,
+  input: Omit<
+    z.infer<typeof backupCreateTaskInputObjectSchema>,
+    "destination" | "replicas"
+  > & {
+    readonly destination: { readonly kind: string }
+    readonly replicas?: ReadonlyArray<unknown> | undefined
+  },
   context: z.RefinementCtx
 ) {
-  const resource = input.target.kind === "app" || input.target.kind === "volume"
-  if (resource !== (input.artifactKind === "tar_archive")) {
+  const resource = input.target.kind === "volume"
+  if (
+    input.artifactKind === "tar_archive"
+      ? !resource
+      : resource && input.artifactKind !== "restic_snapshot"
+  ) {
     context.addIssue({
       code: "custom",
-      message: "Apps and volumes, and only they, are backed up as tar archives",
+      message: "Volumes, and only they, are backed up as tar archives",
       path: ["artifactKind"],
     })
   }
-  if (input.consistency === "stopped" && !resource) {
+  // A database isn't stopped. In a stopped batch it is dumped within the
+  // batch's stopped window, with the Apps of the batch's volumes stopped.
+  const withStopped = input.target.kind === "database" && input.batch
+  if (input.consistency === "stopped" && !resource && !withStopped) {
     context.addIssue({
       code: "custom",
-      message: "Only Apps and volumes can be stopped for a backup",
+      message:
+        "Only volumes are backed up stopped, or a database backed up in a batch with them",
       path: ["consistency"],
     })
   }
+  // A stored scheduled backup of an App, from when a live one carried a
+  // batch too, is still read.
   if (input.batch && input.consistency !== "stopped" && !input.appCoverage) {
     context.addIssue({
       code: "custom",
@@ -464,10 +561,10 @@ function refineResticCreateInput(
         path: ["artifactKind"],
       })
     }
-    if (input.target.kind !== "instance") {
+    if (!backupTargetSupportsIncremental(input.target.kind)) {
       context.addIssue({
         code: "custom",
-        message: "Restic backups are only supported for instance targets",
+        message: "This target's backups can't be incremental",
         path: ["target", "kind"],
       })
     }
@@ -530,6 +627,15 @@ export const backupResticSourceSchema = z
 export const backupArchiveIdentitySchema = z
   .object({
     backupId: backupIdSchema,
+    /**
+     * The server's old ID, for an archive made before 12-character instance
+     * IDs, which names it so in its manifest: Hearth knows every old ID,
+     * while a Relay knows only its own.
+     */
+    legacyTargetId: z
+      .string()
+      .regex(/^[a-f0-9]{40}$/u)
+      .optional(),
     targetId: backupTargetSchema.shape.id,
   })
   .strict()
@@ -553,17 +659,20 @@ export const backupS3DeleteDestinationSchema =
     deleteUrl: backupHttpsUrlSchema,
   })
 
-export const backupDeleteTaskInputSchema = z
+const backupResticDeleteDestinationSchema =
+  backupResticDestinationSchema.extend({
+    createTaskId: backupTaskIdSchema.optional(),
+    snapshotId: resticSnapshotIdSchema.optional(),
+  })
+
+const backupDeleteTaskInputObjectSchema = z
   .object({
     archive: backupArchiveIdentitySchema.optional(),
     backupId: backupIdSchema,
     destination: z.discriminatedUnion("kind", [
       backupLocalDestinationSchema,
       backupS3DeleteDestinationSchema,
-      backupResticDestinationSchema.extend({
-        createTaskId: backupTaskIdSchema.optional(),
-        snapshotId: resticSnapshotIdSchema.optional(),
-      }),
+      backupResticDeleteDestinationSchema,
     ]),
     replicas: z
       .array(
@@ -578,26 +687,38 @@ export const backupDeleteTaskInputSchema = z
     taskId: backupTaskIdSchema,
   })
   .strict()
-  .superRefine((input, context) => {
-    if (input.destination.kind !== "restic") return
-    if ((input.replicas?.length ?? 0) > 0) {
-      context.addIssue({
-        code: "custom",
-        message: "Restic deletes cannot target additional destinations",
-        path: ["replicas"],
-      })
-    }
-    const hasSnapshot = input.destination.snapshotId !== undefined
-    const hasCreateTask = input.destination.createTaskId !== undefined
-    if (hasSnapshot === hasCreateTask) {
-      context.addIssue({
-        code: "custom",
-        message:
-          "Restic deletes require exactly one of snapshotId or createTaskId",
-        path: ["destination", hasSnapshot ? "createTaskId" : "snapshotId"],
-      })
-    }
-  })
+
+function refineDeleteInput(
+  input: {
+    readonly destination:
+      | { readonly kind: "local" | "s3" }
+      | z.infer<typeof backupResticDeleteDestinationSchema>
+    readonly replicas?: ReadonlyArray<unknown> | undefined
+  },
+  context: z.RefinementCtx
+) {
+  if (input.destination.kind !== "restic") return
+  if ((input.replicas?.length ?? 0) > 0) {
+    context.addIssue({
+      code: "custom",
+      message: "Restic deletes cannot target additional destinations",
+      path: ["replicas"],
+    })
+  }
+  const hasSnapshot = input.destination.snapshotId !== undefined
+  const hasCreateTask = input.destination.createTaskId !== undefined
+  if (hasSnapshot === hasCreateTask) {
+    context.addIssue({
+      code: "custom",
+      message:
+        "Restic deletes require exactly one of snapshotId or createTaskId",
+      path: ["destination", hasSnapshot ? "createTaskId" : "snapshotId"],
+    })
+  }
+}
+
+export const backupDeleteTaskInputSchema =
+  backupDeleteTaskInputObjectSchema.superRefine(refineDeleteInput)
 
 export const BACKUP_EXPORT_TTL_MIN_MS = 60_000
 export const BACKUP_EXPORT_TTL_MAX_MS = 7 * 24 * 60 * 60 * 1_000
@@ -608,9 +729,31 @@ export const backupExportTtlMsSchema = z
   .min(BACKUP_EXPORT_TTL_MIN_MS)
   .max(BACKUP_EXPORT_TTL_MAX_MS)
 
+export const backupDownloadFormatSchema = z.enum([
+  "sql.gz",
+  "sql.zst",
+  "tar.gz",
+  "tar.zst",
+  "zip",
+])
+export type BackupDownloadFormat = z.infer<typeof backupDownloadFormatSchema>
+
+/** What an incremental backup of a target downloads as, the usual one first. */
+export function backupDownloadFormats(
+  kind: z.infer<typeof backupTargetKindSchema>
+): readonly [BackupDownloadFormat, ...Array<BackupDownloadFormat>] {
+  if (kind === "database") return ["sql.gz", "sql.zst", "zip"]
+  // A zip keeps no owners, which a volume's files need.
+  return kind === "volume"
+    ? ["tar.gz", "tar.zst", "zip"]
+    : ["zip", "tar.gz", "tar.zst"]
+}
+
 export const backupExportTaskInputSchema = z
   .object({
     backupId: backupIdSchema,
+    // A Relay's task from before there were others.
+    format: backupDownloadFormatSchema.default("zip"),
     repository: resticRepositoryLocationSchema.default(
       defaultLocalResticRepository
     ),
@@ -644,6 +787,62 @@ export const backupTaskInputSchema = z.discriminatedUnion("kind", [
   backupPruneTaskInputSchema.extend({ kind: z.literal("prune") }),
 ])
 
+// A task's input as a Relay reports it: without the signed links Hearth gave
+// it to do the work (`uploadUrl`, `downloadUrl`, `deleteUrl`). Hearth issued
+// them and never reads them back, and each is a live capability.
+const backupS3SignedReportDestinationSchema =
+  backupS3PresignedUploadDestinationSchema.omit({ uploadUrl: true })
+const backupArchiveReportDestinationSchema = z.union([
+  backupLocalDestinationSchema,
+  backupS3SignedReportDestinationSchema,
+  backupS3CredentialUploadDestinationSchema,
+])
+
+export const backupTaskReportInputSchema = z.discriminatedUnion("kind", [
+  backupCreateTaskInputObjectSchema
+    .extend({
+      destination: z.union([
+        backupArchiveReportDestinationSchema,
+        backupResticDestinationSchema,
+      ]),
+      kind: z.literal("create"),
+      replicas: z
+        .array(backupArchiveReportDestinationSchema)
+        .max(15)
+        .optional(),
+    })
+    .superRefine(refineResticCreateInput),
+  backupRestoreTaskInputSchema.extend({
+    kind: z.literal("restore"),
+    source: z.discriminatedUnion("kind", [
+      backupLocalSourceSchema,
+      backupRemoteSourceSchema.omit({ downloadUrl: true }),
+      backupResticSourceSchema,
+    ]),
+  }),
+  backupDeleteTaskInputObjectSchema
+    .extend({
+      destination: z.discriminatedUnion("kind", [
+        backupLocalDestinationSchema,
+        backupS3SignedReportDestinationSchema,
+        backupResticDeleteDestinationSchema,
+      ]),
+      kind: z.literal("delete"),
+      replicas: z
+        .array(
+          z.discriminatedUnion("kind", [
+            backupLocalDestinationSchema,
+            backupS3SignedReportDestinationSchema,
+          ])
+        )
+        .max(15)
+        .optional(),
+    })
+    .superRefine(refineDeleteInput),
+  backupExportTaskInputSchema.extend({ kind: z.literal("export") }),
+  backupPruneTaskInputSchema.extend({ kind: z.literal("prune") }),
+])
+
 const backupArtifactOutcomeSchema = z
   .object({
     artifactId: z.uuid(),
@@ -661,6 +860,9 @@ export const backupArchiveCreateTaskResultSchema = z
     // How an App's or volume's backup was taken.
     consistency: backupConsistencySchema.optional(),
     filename: backupFilenameSchema,
+    // A platform backup that, with Kiln's recovery code, restores Kiln on a
+    // new machine (format 2).
+    recoverable: z.literal(true).optional(),
     warnings: z.array(z.string().max(1_024)).max(1_000),
   })
   .strict()
@@ -763,6 +965,8 @@ const backupArchiveServerConfigurationSchema = z
                 id: z.union([z.string().regex(/^[a-f0-9]{8}$/u), z.uuid()]),
                 name: z.string().trim().min(1).max(32),
                 path: z.string().trim().min(1).max(256).nullable(),
+                // Backups made before Hearth kept primary addresses mark
+                // the route that was. Nothing reads it.
                 primary: z.literal(true).optional(),
                 redirect: z
                   .object({
@@ -789,12 +993,15 @@ const backupArchiveServerConfigurationSchema = z
             memoryBytes: z.number().int().nonnegative(),
           })
           .strict(),
+        // Backups made before Tailscale networks recorded the game server's
+        // own Tailscale settings. Nothing reads them.
         tailscale: z
           .object({
             enabled: z.boolean(),
             subdomain: relayTailscaleSubdomainSchema.optional(),
           })
-          .strict(),
+          .strict()
+          .optional(),
         variables: z.record(
           z.string().regex(/^[a-z][a-z0-9_]{0,47}$/u),
           z.union([z.string().max(8_192), z.number().finite(), z.boolean()])
@@ -833,7 +1040,7 @@ export const backupArchiveManifestSchema = z.discriminatedUnion(
 )
 
 /**
- * The manifest a tar archive of an App's folder or a volume begins with, at
+ * The manifest a tar archive of a volume begins with, at
  * `.kiln-backup/manifest.json`. Its data follows under `data/`.
  */
 export const backupTarManifestSchema = z
@@ -844,11 +1051,10 @@ export const backupTarManifestSchema = z
     createdAt: z.string().datetime(),
     formatVersion: z.literal(1),
     mode: z.literal("full"),
-    target: backupTargetSchema.refine(
-      (target) => target.kind === "app" || target.kind === "volume",
-      { message: "Tar archive manifests require an App or volume target" }
-    ),
-    // The volume as it was when backed up; null for an App's folder.
+    target: backupTargetSchema.refine((target) => target.kind === "volume", {
+      message: "Tar archive manifests require a volume target",
+    }),
+    // The volume as it was when backed up.
     volume: z
       .object({
         dockerName: z.string().min(1).max(255),
@@ -901,7 +1107,23 @@ export const backupTaskResultSchema = z.union([
   backupOperationTaskResultSchema,
 ])
 
-export const relayBackupTaskSchema = z
+/**
+ * Hearth asking a Relay to stop a create: the task, with the backup and the
+ * resource Hearth sent it for. A Relay holding another task under that ID
+ * leaves it alone and answers with what it holds.
+ */
+export const backupTaskCancelRequestSchema = z
+  .object({
+    backupId: backupIdSchema,
+    target: backupTargetSchema,
+    taskId: backupTaskIdSchema,
+  })
+  .strict()
+export type BackupTaskCancelRequest = z.infer<
+  typeof backupTaskCancelRequestSchema
+>
+
+const relayBackupTaskObjectSchema = z
   .object({
     backupId: backupIdSchema,
     bytesCompleted: z.number().int().nonnegative(),
@@ -910,8 +1132,6 @@ export const relayBackupTaskSchema = z
     currentArtifactId: z.uuid().nullable().default(null),
     currentPath: z.string().max(2_048).nullable().default(null),
     error: z.string().max(4_096).nullable(),
-    // Sent only to a Hearth that announced `relayBackupFailureCodesV1Feature`:
-    // older ones reject unknown fields.
     errorCode: backupFailureCodeWireSchema.nullable().default(null),
     finishedAt: z.number().int().nonnegative().nullable(),
     input: backupTaskInputSchema,
@@ -925,58 +1145,74 @@ export const relayBackupTaskSchema = z
     updatedAt: z.number().int().nonnegative(),
   })
   .strict()
-  .superRefine((task, context) => {
-    if (
-      task.kind !== task.input.kind ||
-      task.backupId !== task.input.backupId ||
-      task.taskId !== task.input.taskId
-    ) {
+
+function refineRelayBackupTask(
+  task: Omit<z.infer<typeof relayBackupTaskObjectSchema>, "input"> & {
+    readonly input: BackupTaskInput | BackupTaskReportInput
+  },
+  context: z.RefinementCtx
+) {
+  if (
+    task.kind !== task.input.kind ||
+    task.backupId !== task.input.backupId ||
+    task.taskId !== task.input.taskId
+  ) {
+    context.addIssue({
+      code: "custom",
+      message: "Backup task metadata must match its input",
+    })
+  }
+  if (task.status !== "succeeded") return
+  if (!task.result) {
+    context.addIssue({
+      code: "custom",
+      message: "Succeeded backup tasks require a result",
+    })
+    return
+  }
+  if (task.kind === "create" && task.input.kind === "create") {
+    const restic = task.input.destination.kind === "restic"
+    if (restic && !isResticCreateTaskResult(task.result)) {
       context.addIssue({
         code: "custom",
-        message: "Backup task metadata must match its input",
+        message: "Succeeded restic create tasks require a snapshot result",
       })
     }
-    if (task.status !== "succeeded") return
-    if (!task.result) {
+    if (!restic && !isArchiveCreateTaskResult(task.result)) {
       context.addIssue({
         code: "custom",
-        message: "Succeeded backup tasks require a result",
-      })
-      return
-    }
-    if (task.kind === "create" && task.input.kind === "create") {
-      const restic = task.input.destination.kind === "restic"
-      if (restic && !isResticCreateTaskResult(task.result)) {
-        context.addIssue({
-          code: "custom",
-          message: "Succeeded restic create tasks require a snapshot result",
-        })
-      }
-      if (!restic && !isArchiveCreateTaskResult(task.result)) {
-        context.addIssue({
-          code: "custom",
-          message: "Succeeded create tasks require an artifact result",
-        })
-      }
-    }
-    if (task.kind === "export" && !isExportTaskResult(task.result)) {
-      context.addIssue({
-        code: "custom",
-        message: "Succeeded export tasks require a staged archive result",
+        message: "Succeeded create tasks require an artifact result",
       })
     }
-    if (
-      (task.kind === "restore" ||
-        task.kind === "delete" ||
-        task.kind === "prune") &&
-      !isBackupOperationTaskResult(task.result)
-    ) {
-      context.addIssue({
-        code: "custom",
-        message: "Backup operation tasks cannot return an artifact result",
-      })
-    }
-  })
+  }
+  if (task.kind === "export" && !isExportTaskResult(task.result)) {
+    context.addIssue({
+      code: "custom",
+      message: "Succeeded export tasks require a staged archive result",
+    })
+  }
+  if (
+    (task.kind === "restore" ||
+      task.kind === "delete" ||
+      task.kind === "prune") &&
+    !isBackupOperationTaskResult(task.result)
+  ) {
+    context.addIssue({
+      code: "custom",
+      message: "Backup operation tasks cannot return an artifact result",
+    })
+  }
+}
+
+/** A task as the Relay holds it, with all it needs to do the work. */
+export const relayBackupTaskSchema = relayBackupTaskObjectSchema.superRefine(
+  refineRelayBackupTask
+)
+
+/** A task as a Relay reports it to Hearth: without secrets or signed links. */
+export const relayBackupTaskReportSchema = relayBackupTaskObjectSchema
+  .extend({ input: backupTaskReportInputSchema })
+  .superRefine(refineRelayBackupTask)
 
 export type BackupArtifactKind = z.infer<typeof backupArtifactKindSchema>
 export type BackupConsistency = z.infer<typeof backupConsistencySchema>
@@ -1013,11 +1249,50 @@ export type BackupStatus = z.infer<typeof backupStatusSchema>
 export type BackupTarget = z.infer<typeof backupTargetSchema>
 export type BackupTargetKind = z.infer<typeof backupTargetKindSchema>
 export type BackupTaskInput = z.infer<typeof backupTaskInputSchema>
+export type BackupTaskReportInput = z.infer<typeof backupTaskReportInputSchema>
 export type BackupTaskKind = z.infer<typeof backupTaskKindSchema>
 export type BackupTaskPhase = z.infer<typeof backupTaskPhaseSchema>
 export type BackupTaskResult = z.infer<typeof backupTaskResultSchema>
 export type BackupTaskStatus = z.infer<typeof backupTaskStatusSchema>
 export type RelayBackupTask = z.infer<typeof relayBackupTaskSchema>
+export type RelayBackupTaskReport = z.infer<typeof relayBackupTaskReportSchema>
+
+/** Where Hearth's read of a Relay's backup tasks is up to. */
+export const backupTaskListCursorSchema = z
+  .object({
+    taskId: z.string().max(64),
+    updatedAt: z.number().int().nonnegative(),
+  })
+  .strict()
+export type BackupTaskListCursor = z.infer<typeof backupTaskListCursorSchema>
+
+/**
+ * Asks a Relay for its backup tasks a page at a time: those changed after
+ * `after`, and, on every page, those still queued or running and those Hearth
+ * names in `taskIds`.
+ */
+export const backupTaskListRequestSchema = z
+  .object({
+    after: backupTaskListCursorSchema.optional(),
+    taskIds: z.array(backupTaskIdSchema).max(1_000).optional(),
+  })
+  .strict()
+export type BackupTaskListRequest = z.infer<typeof backupTaskListRequestSchema>
+
+/**
+ * One page of a Relay's backup tasks: `changed` in the order they changed,
+ * `next` where the following page starts, or null on the last.
+ */
+export const backupTaskListResponseSchema = z
+  .object({
+    changed: z.array(relayBackupTaskReportSchema),
+    current: z.array(relayBackupTaskReportSchema),
+    next: backupTaskListCursorSchema.nullable(),
+  })
+  .strict()
+export type BackupTaskListResponse = z.infer<
+  typeof backupTaskListResponseSchema
+>
 
 const BACKUP_ARTIFACT_EXTENSIONS = {
   archive: "zip",
@@ -1031,7 +1306,19 @@ export function backupArtifactFilename(
   backupId: string,
   artifactKind: BackupArtifactKind
 ): string {
-  return `backup-${backupId.slice(0, 8)}.${BACKUP_ARTIFACT_EXTENSIONS[artifactKind]}`
+  return backupFilename(backupId, BACKUP_ARTIFACT_EXTENSIONS[artifactKind])
+}
+
+/** The file an incremental backup downloads as. */
+export function backupExportFilename(
+  backupId: string,
+  format: BackupDownloadFormat
+): string {
+  return backupFilename(backupId, format)
+}
+
+function backupFilename(backupId: string, extension: string): string {
+  return `backup-${backupId.slice(0, 8)}.${extension}`
 }
 
 export function isArchiveCreateTaskResult(
@@ -1064,50 +1351,52 @@ export function isBackupOperationTaskResult(
 
 const BACKUP_SECRET_KEYS = new Set([
   "accessKeyId",
+  "recoveryPasswords",
   "repositoryPassword",
   "secretAccessKey",
 ])
 
-export function redactBackupTaskInput(input: BackupTaskInput): BackupTaskInput {
-  return backupTaskInputSchema.parse(omitBackupSecrets(input))
+// The signed links a Relay is given to do a task's work.
+const BACKUP_SIGNED_URL_KEYS = new Set([
+  "deleteUrl",
+  "downloadUrl",
+  "uploadUrl",
+])
+const BACKUP_REPORT_OMITTED_KEYS = new Set([
+  ...BACKUP_SECRET_KEYS,
+  ...BACKUP_SIGNED_URL_KEYS,
+])
+
+/** A task's input as a Relay reports it: without secrets or signed links. */
+export function redactBackupTaskInput(
+  input: BackupTaskInput
+): BackupTaskReportInput {
+  return backupTaskReportInputSchema.parse(
+    omitBackupKeys(input, BACKUP_REPORT_OMITTED_KEYS)
+  )
 }
 
-/**
- * A task as a Relay sends it: without secrets, and without failure codes
- * for a Hearth that hasn't announced it reads them, since it would reject
- * the unknown fields.
- */
-export function redactRelayBackupTask(
-  task: RelayBackupTask,
-  options: { failureCodes: boolean }
-): unknown {
-  const redacted = relayBackupTaskSchema.parse({
+/** A task as a Relay sends it: without secrets or signed links. */
+export function redactRelayBackupTask(task: RelayBackupTask): unknown {
+  return relayBackupTaskReportSchema.parse({
     ...task,
     input: redactBackupTaskInput(task.input),
   })
-  if (options.failureCodes) return redacted
-  const { errorCode: _errorCode, result, ...legacy } = redacted
-  return {
-    ...legacy,
-    result:
-      result && "artifacts" in result && result.artifacts
-        ? {
-            ...result,
-            artifacts: result.artifacts.map(
-              ({ errorCode: _artifactErrorCode, ...artifact }) => artifact
-            ),
-          }
-        : result,
-  }
 }
 
 export function omitBackupSecrets(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(omitBackupSecrets)
+  return omitBackupKeys(value, BACKUP_SECRET_KEYS)
+}
+
+function omitBackupKeys(value: unknown, keys: ReadonlySet<string>): unknown {
+  if (Array.isArray(value)) {
+    return value.map((entry) => omitBackupKeys(entry, keys))
+  }
   if (value === null || typeof value !== "object") return value
   const result: Record<string, unknown> = {}
   for (const [key, entry] of Object.entries(value)) {
-    if (BACKUP_SECRET_KEYS.has(key)) continue
-    result[key] = omitBackupSecrets(entry)
+    if (keys.has(key)) continue
+    result[key] = omitBackupKeys(entry, keys)
   }
   return result
 }

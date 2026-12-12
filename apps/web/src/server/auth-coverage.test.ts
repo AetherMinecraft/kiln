@@ -1,5 +1,11 @@
 import { resolve } from "node:path"
 
+import {
+  CliApi,
+  CliAuthentication,
+  CliChanges,
+  CliRequests,
+} from "@workspace/contracts"
 import ts from "typescript"
 import { describe, expect, it } from "vite-plus/test"
 
@@ -21,6 +27,8 @@ const publicServerFunctions: Record<string, string> = {
   "users.ts:prepareAccountSignup": "Signed-out sign-up check, rate limited",
   "users.ts:getAccountClaimPreview": "Authorized by the emailed claim token",
   "users.ts:claimAccount": "Authorized by the emailed claim token",
+  "users.ts:claimInvitedAccount":
+    "Authorized by the invitation link's token or emailed key, rate limited",
   "browser-accounts.ts:getBrowserAccounts":
     "Lists only accounts this browser holds signed session cookies for",
   "browser-accounts.ts:switchBrowserAccountSession":
@@ -33,29 +41,44 @@ const publicServerFunctions: Record<string, string> = {
     "Authorized by the unguessable share link",
 }
 
-// Mutating CLI API calls that read-only CLI links may still make.
-const readOnlyCliCalls: Record<string, string> = {
-  getCliBackupDownloadEffect: "Prepares a download link; reads only",
-  revokeCliCredentialEffect: "Signs this CLI out",
+// CLI API endpoints (`group.endpoint`) that change something yet stay open
+// to read-only credentials.
+const readOnlyCliEndpoints: Record<string, string> = {
+  "account.revoke": "Signs this CLI out: it takes away only its own access",
+  "backups.download":
+    "Signs a short-lived link to a backup the caller may download",
+}
+
+// CLI API endpoints that change something without running an operation.
+const cliEndpointsNotOperations: Record<string, string> = {
+  "servers.console":
+    "Console input, which the Relay orders in the game server's lifecycle lane",
 }
 
 // Deleting a game server, database, App, or volume asks its name and the
 // account password, from the browser and the CLI alike: each of these must
 // reach the one check that does.
 const confirmedDeletions = [
-  "relay.ts:deleteInstance",
-  "databases.ts:deleteManagedDatabase",
-  "apps.ts:deleteApp",
+  // A game server, an App or a database.
+  "instances.ts:deleteInstance",
+  "instance-groups.ts:deleteInstanceGroup",
   "relay-volumes.ts:deleteRelayVolume",
   "resource-deletions.ts:retryResourceDeletion",
   // A move that deletes the old server it leaves.
-  "server-migrations.ts:startServerMigration",
+  "resource-migrations.ts:startResourceMigration",
 ]
-const confirmedCliDeletions = ["deleteCliServerEffect"]
+// The same, as CLI API endpoints (`group.endpoint`).
+const confirmedCliDeletions = [
+  "instances.delete",
+  "groups.delete",
+  "volumes.delete",
+]
 
 // Reads that stay POST, for an input too large or too secret for a URL,
 // where it would land in proxy logs and request-line limits.
 const readsOverPost: Record<string, string> = {
+  "access.ts:getInvitationPreview":
+    "Its token or key can set up the invited account, kept out of URLs",
   "bricks.ts:loadBrickRecipe": "Its source URL may be signed, kept out of URLs",
   "databases.ts:getManagedDatabaseRows":
     "Its filters carry row values, kept out of URLs",
@@ -79,41 +102,30 @@ const readsOverPost: Record<string, string> = {
   "relays.ts:checkRelay":
     "Probes the Relay, recording only what it saw, as its connection does",
   "relays.ts:previewRelayPairing": "Carries the pairing link's secret",
-  "tailscale.ts:previewTailscaleIntegration": "Carries the OAuth client secret",
+  "tunnels.ts:previewTailscaleIntegration": "Carries the OAuth client secret",
 }
 
 // Server functions that change nothing an operation orders: sessions,
 // keystrokes, and signing what the browser takes to a Relay.
 const notOperations: Record<string, string> = {
-  "apps.ts:claimAppTerminal": "Takes over this person's terminal session",
-  "apps.ts:restartAppTerminal": "Restarts this person's terminal session",
-  "apps.ts:writeAppTerminal": "Keystrokes, streamed to the Relay",
   "browser-accounts.ts:rememberActiveBrowserAccountSession":
     "Sets this browser's account cookie",
-  "databases.ts:claimDatabaseTerminal":
-    "Takes over this person's terminal session",
-  "databases.ts:restartDatabaseTerminal":
-    "Restarts this person's terminal session",
-  "databases.ts:writeDatabaseTerminal": "Keystrokes, streamed to the Relay",
   "github-sync.ts:startGitHubConnection":
     "Signs the state for GitHub's redirect; changes nothing",
-  "platform.ts:claimKilnTerminal": "Takes over this person's terminal session",
-  "platform.ts:restartKilnTerminal": "Restarts this person's terminal session",
-  "platform.ts:writeKilnTerminal": "Keystrokes, streamed to the Relay",
   "relay-capability.ts:issueBrowserCapabilities":
     "Signs short-lived capabilities; changes nothing",
   "relay-capability.ts:issueFileCapability":
     "Signs a short-lived capability; changes nothing",
+  "relay-capability.ts:issueFilePreviewCapability":
+    "Signs a preview link that only reads one file; changes nothing",
   "relay-desktop.ts:openRelayDesktop":
     "Opens this person's desktop session, coordinated by the Relay's own registry",
   "relay-desktop.ts:closeRelayDesktop": "Ends this person's desktop session",
-  "relay-host.ts:claimRelayTerminal":
-    "Takes over this person's terminal session",
-  "relay-host.ts:restartRelayTerminal":
-    "Restarts this person's terminal session",
-  "relay-host.ts:writeRelayTerminal": "Keystrokes, streamed to the Relay",
   "relay.ts:sendRelayConsoleCommand":
     "Console input, which the Relay orders in the game server's lifecycle lane",
+  "terminals.ts:claimTerminal": "Takes over this person's terminal session",
+  "terminals.ts:restartTerminal": "Restarts this person's terminal session",
+  "terminals.ts:writeTerminal": "Keystrokes, streamed to the Relay",
 }
 
 // The session checks every handler must reach.
@@ -128,10 +140,12 @@ const sessionChecks = new Set([
 
 const webRoot = resolve(import.meta.dirname, "../..")
 const authFile = resolve(webRoot, "src/server/auth.ts")
-const cliAccessFile = resolve(webRoot, "src/effect/cli-access.ts")
 const operationFile = resolve(webRoot, "src/operations/operation.ts")
 const durableOperationFile = resolve(webRoot, "src/operations/durable.ts")
-const cliRouteFile = resolve(webRoot, "src/routes/api.cli.v1.$.ts")
+const cliApiHandlersFile = resolve(
+  webRoot,
+  "src/server/cli-api/handlers.server.ts"
+)
 const deleteConfirmationFile = resolve(
   webRoot,
   "src/lib/delete-confirmation.server.ts"
@@ -184,20 +198,71 @@ describe("API authentication", () => {
     ).toEqual([])
   })
 
-  // Read-only CLI links must not change anything, so every Effect the CLI
-  // API runs for POST, PUT, PATCH, or DELETE must reach `requireCliWrite`.
-  it("refuses read-only CLI links on mutating endpoints", () => {
-    const reaches = reachabilityChecker(checker, isCliWriteCheck)
-    const calls = mutatingCliCalls(program, checker)
-    expect(calls.length).toBeGreaterThan(5)
+  // The CLI API is defined once (docs/cli-api.md), so what each endpoint
+  // requires is read from its definition rather than trusted to its handler.
+  it("authenticates every CLI API endpoint", () => {
+    const endpoints = cliApiEndpoints()
+    expect(endpoints.length).toBeGreaterThan(10)
+    expect(
+      endpoints
+        .filter(
+          ({ endpoint }) =>
+            !endpoint.middlewares.has(CliAuthentication) ||
+            !endpoint.middlewares.has(CliRequests)
+        )
+        .map(({ id }) => id)
+    ).toEqual([])
+  })
 
-    const unchecked = calls
-      .filter(
-        ({ name, declaration }) =>
-          !(name in readOnlyCliCalls) && !reaches(declaration)
+  it("refuses read-only credentials on every CLI API change", () => {
+    const changing = cliApiEndpoints().filter(({ changes }) => changes)
+    expect(
+      changing
+        .filter(
+          ({ endpoint, id }) =>
+            !endpoint.middlewares.has(CliChanges) &&
+            !(id in readOnlyCliEndpoints)
+        )
+        .map(({ id }) => id)
+    ).toEqual([])
+    // A GET is a read: one marked as changing something isn't one.
+    expect(
+      cliApiEndpoints()
+        .filter(
+          ({ changes, endpoint }) =>
+            !changes && endpoint.middlewares.has(CliChanges)
+        )
+        .map(({ id }) => id)
+    ).toEqual([])
+    expect(
+      Object.keys(readOnlyCliEndpoints).filter(
+        (id) => !changing.some((endpoint) => endpoint.id === id)
       )
-      .map(({ name }) => name)
-    expect(unchecked).toEqual([])
+    ).toEqual([])
+  })
+
+  it("runs every CLI API change as an operation", { timeout: 60_000 }, () => {
+    const reaches = reachabilityChecker(checker, isCliOperationRun)
+    const handlers = cliApiHandlers(program)
+    const endpoints = cliApiEndpoints()
+    // Every endpoint's handler is found, so none escapes the check below.
+    expect(
+      endpoints.filter(({ id }) => !handlers.has(id)).map(({ id }) => id)
+    ).toEqual([])
+    const changing = endpoints.filter(({ changes }) => changes)
+    expect(
+      changing
+        .filter(
+          ({ id }) =>
+            !(id in cliEndpointsNotOperations) && !reaches(handlers.get(id)!)
+        )
+        .map(({ id }) => id)
+    ).toEqual([])
+    expect(
+      Object.keys(cliEndpointsNotOperations).filter(
+        (id) => !changing.some((endpoint) => endpoint.id === id)
+      )
+    ).toEqual([])
   })
 
   it(
@@ -212,10 +277,10 @@ describe("API authentication", () => {
       })
       expect(unconfirmed).toEqual([])
 
-      const cliCalls = mutatingCliCalls(program, checker)
-      const unconfirmedCli = confirmedCliDeletions.filter((name) => {
-        const call = cliCalls.find((candidate) => candidate.name === name)
-        return !call || !reaches(call.declaration)
+      const cliHandlers = cliApiHandlers(program)
+      const unconfirmedCli = confirmedCliDeletions.filter((id) => {
+        const handler = cliHandlers.get(id)
+        return !handler || !reaches(handler)
       })
       expect(unconfirmedCli).toEqual([])
     }
@@ -334,42 +399,55 @@ function handlerArgument(node: ts.Expression): ts.Node | undefined {
     : undefined
 }
 
-// Effects from other modules called by the CLI route's mutating handlers.
-function mutatingCliCalls(program: ts.Program, checker: ts.TypeChecker) {
-  const route = program.getSourceFile(cliRouteFile)
-  if (!route) throw new Error("Missing the CLI API route")
-  const calls = new Map<string, ts.Node>()
-  const visitHandler = (node: ts.Node) => {
-    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
-      let symbol = checker.getSymbolAtLocation(node.expression)
-      if (symbol && symbol.flags & ts.SymbolFlags.Alias) {
-        symbol = checker.getAliasedSymbol(symbol)
-      }
-      const declaration = symbol?.declarations?.[0]
-      if (
-        declaration &&
-        node.expression.text.endsWith("Effect") &&
-        declaration.getSourceFile() !== route &&
-        isSourceDeclaration(declaration)
-      ) {
-        calls.set(node.expression.text, declaration)
+// Every endpoint of the CLI API, and whether its method changes something.
+function cliApiEndpoints() {
+  return Object.values(CliApi.groups).flatMap((group) =>
+    Object.values(group.endpoints).map((endpoint) => ({
+      id: `${group.identifier}.${endpoint.identifier}`,
+      endpoint,
+      changes: !["GET", "HEAD", "OPTIONS"].includes(endpoint.method),
+    }))
+  )
+}
+
+// Each CLI API endpoint's handler, by `group.endpoint`: the function given
+// to `handlers.handle("endpoint", ...)` inside
+// `HttpApiBuilder.group(CliApi, "group", ...)`.
+function cliApiHandlers(program: ts.Program) {
+  const file = program.getSourceFile(cliApiHandlersFile)
+  if (!file) throw new Error("Missing the CLI API handlers")
+  const handlers = new Map<string, ts.Node>()
+  const visitGroup = (group: string, node: ts.Node) => {
+    if (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      node.expression.name.text === "handle"
+    ) {
+      const [name, handler] = node.arguments
+      if (name && ts.isStringLiteral(name) && handler) {
+        handlers.set(`${group}.${name.text}`, handler)
       }
     }
-    ts.forEachChild(node, visitHandler)
+    ts.forEachChild(node, (child) => visitGroup(group, child))
   }
   const visit = (node: ts.Node) => {
     if (
-      ts.isPropertyAssignment(node) &&
-      ts.isIdentifier(node.name) &&
-      ["POST", "PUT", "PATCH", "DELETE"].includes(node.name.text)
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      ts.isIdentifier(node.expression.expression) &&
+      node.expression.expression.text === "HttpApiBuilder" &&
+      node.expression.name.text === "group"
     ) {
-      visitHandler(node.initializer)
-      return
+      const [, group, build] = node.arguments
+      if (group && ts.isStringLiteral(group) && build) {
+        visitGroup(group.text, build)
+        return
+      }
     }
     ts.forEachChild(node, visit)
   }
-  visit(route)
-  return [...calls].map(([name, declaration]) => ({ name, declaration }))
+  visit(file)
+  return handlers
 }
 
 // Whether code reaches a target declaration through the functions it
@@ -528,11 +606,14 @@ function isOperationRun(declaration: ts.Node) {
   )
 }
 
-function isCliWriteCheck(declaration: ts.Node) {
+// The CLI API runs operations as effects, which a server function doesn't.
+function isCliOperationRun(declaration: ts.Node) {
   return (
-    declaration.getSourceFile().fileName === cliAccessFile &&
-    ts.isFunctionDeclaration(declaration) &&
-    declaration.name?.text === "requireCliWrite"
+    isOperationRun(declaration) ||
+    (declaration.getSourceFile().fileName === operationFile &&
+      ts.isVariableDeclaration(declaration) &&
+      ts.isIdentifier(declaration.name) &&
+      declaration.name.text === "runOperation")
   )
 }
 

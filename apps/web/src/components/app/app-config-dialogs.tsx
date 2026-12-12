@@ -33,11 +33,14 @@ import {
   type GitHubSourceDraft,
 } from "@/components/app/app-github-source-fields"
 import {
+  appConfigQueryOptions,
   appDeploymentSummaryQueryOptions,
   queryKeys,
 } from "@/lib/query-options"
 import { saveAppGitHubSource } from "@/server/app-deployments"
-import { deployApp, updateAppConfig } from "@/server/apps"
+import { deployInstanceAgain } from "@/lib/instance-actions"
+import type { AppMountChange } from "@/lib/app-mount-changes"
+import { updateAppConfig, updateAppMounts } from "@/server/apps"
 
 // Dialogs that change what an app runs. Each saves only its own fields, then
 // deploys when asked; changes otherwise apply on the next deploy.
@@ -46,11 +49,9 @@ export type EditableAppConfig = AppConfig
 export type SaveNext = "deploy" | "stay"
 
 export function useAppConfigSave(
-  app: Pick<App, "id" | "permissions" | "relayId">,
-  routeId: string
+  app: Pick<App, "id" | "permissions" | "relayId">
 ) {
-  const queryClient = useQueryClient()
-  const navigate = useNavigate()
+  const saved = useAfterAppSave(app)
   return useMutation({
     mutationFn: async ({
       config,
@@ -77,60 +78,142 @@ export function useAppConfigSave(
         })
         return { config: saved.config, next }
       }
-      if (next === "deploy") {
-        await deployApp({ data: { appId: app.id, relayId: app.relayId } })
-      }
+      if (next === "deploy") await deployAgain(app)
       return { config: result.config, next }
     },
-    onSuccess: async ({ config, next }, { config: changed }) => {
-      // First, so a volume just added is known before a row shows it.
-      if (changed.mounts) {
-        await queryClient.invalidateQueries({
-          queryKey: queryKeys.appVolumes(app.relayId, app.id),
+    onSuccess: async ({ config, next }, { github }) => {
+      // Another repository's file, though its branch and path are the same.
+      if (github) {
+        void saved.queryClient.invalidateQueries({
+          queryKey: ["app-github-source-file", app.relayId, app.id],
         })
       }
-      queryClient.setQueryData(
-        queryKeys.apps.config(app.relayId, app.id),
-        (current: { environmentHidden: boolean } | undefined) => ({
-          config,
-          environmentHidden: current?.environmentHidden ?? false,
-        })
-      )
-      await Promise.all([
-        queryClient.invalidateQueries({
-          queryKey: instanceInventoryScope({
-            kind: "app",
-            relayId: app.relayId,
-            id: app.id,
-          }),
-        }),
-        // Its rail shows the repository only while GitHub is its source.
-        queryClient.invalidateQueries({
-          queryKey: queryKeys.appDeployments.summary(app.relayId, app.id),
-        }),
-      ])
-      if (next === "deploy") {
-        // It runs once any deployment running ends.
-        showToast({ message: "Saved, deploy queued", type: "success" })
-      }
-      // Follow the deployment as it happens.
-      if (next === "deploy" && app.permissions.includes("app.logs.read")) {
-        await navigate({
-          params: { appId: routeId },
-          search: { stream: "deployment" },
-          to: "/app/$appId/logs",
-        })
-        return
-      }
-      if (next !== "deploy") showToast({ message: "Saved", type: "success" })
+      await saved.after({ config: () => config, mounts: false, next })
     },
     onError: (error) => showAppOperationError("Could not save", error),
   })
 }
 
+/**
+ * Saves changes to what the app mounts, a mount at a time
+ * (`AppMountChange`), then deploys when asked.
+ */
+export function useAppMountsSave(
+  app: Pick<App, "id" | "permissions" | "relayId">
+) {
+  const saved = useAfterAppSave(app)
+  return useMutation({
+    mutationFn: async ({
+      changes,
+      next,
+    }: {
+      changes: ReadonlyArray<AppMountChange>
+      next: SaveNext
+    }) => {
+      const result = await updateAppMounts({
+        data: { appId: app.id, changes: [...changes], relayId: app.relayId },
+      })
+      // Saved either way: a deploy that fails leaves the change saved, so
+      // the dialog closes on what was saved rather than offering a change
+      // made already.
+      const deployed =
+        next === "deploy"
+          ? await recoverPromise(
+              () => deployAgain(app).then(() => null),
+              (error) =>
+                error instanceof Error ? error : new Error(String(error))
+            )
+          : null
+      return {
+        deployError: deployed,
+        mounts: result.mounts,
+        next: deployed ? ("stay" as const) : next,
+      }
+    },
+    onSuccess: async ({ deployError, mounts, next }) => {
+      await saved.after({
+        config: (current) => ({ ...current, mounts }),
+        mounts: true,
+        next,
+        quiet: deployError !== null,
+      })
+      if (deployError) {
+        showAppOperationError("Saved, but could not deploy", deployError)
+      }
+    },
+    onError: (error) => showAppOperationError("Could not save", error),
+  })
+}
+
+const deployAgain = (app: Pick<App, "id" | "relayId">) =>
+  deployInstanceAgain({ id: app.id, kind: "app", relayId: app.relayId })
+
+// What every save of the app does once it's saved: what's cached follows
+// it, and a deploy asked for is followed as it happens.
+function useAfterAppSave(app: Pick<App, "id" | "permissions" | "relayId">) {
+  const queryClient = useQueryClient()
+  const navigate = useNavigate()
+  const after = async ({
+    config,
+    mounts,
+    next,
+    quiet = false,
+  }: {
+    config: (current: EditableAppConfig) => EditableAppConfig
+    /** Whether what it mounts changed. */
+    mounts: boolean
+    next: SaveNext
+    /** Whether the caller says how it went instead. */
+    quiet?: boolean
+  }) => {
+    // First, so a volume just added is known before a row shows it.
+    if (mounts) {
+      await queryClient.invalidateQueries({
+        queryKey: queryKeys.appVolumes(app.relayId, app.id),
+      })
+    }
+    // The rest of what's cached stays: the Brick it follows, and what that
+    // holds, are read from here.
+    queryClient.setQueryData(
+      appConfigQueryOptions(app.relayId, app.id).queryKey,
+      (current) => current && { ...current, config: config(current.config) }
+    )
+    await Promise.all([
+      queryClient.invalidateQueries({
+        queryKey: instanceInventoryScope({
+          kind: "app",
+          relayId: app.relayId,
+          id: app.id,
+        }),
+      }),
+      // Its rail shows the repository only while GitHub is its source.
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.appDeployments.summary(app.relayId, app.id),
+      }),
+    ])
+    if (next === "deploy") {
+      // It runs once any deployment running ends.
+      showToast({ message: "Saved, deploy queued", type: "success" })
+    }
+    // Follow the deployment as it happens.
+    if (next === "deploy" && app.permissions.includes("instance.logs.read")) {
+      await navigate({
+        params: { appId: app.id },
+        search: { stream: "deployment" },
+        to: "/app/$appId/logs",
+      })
+      return
+    }
+    if (next !== "deploy" && !quiet) {
+      showToast({ message: "Saved", type: "success" })
+    }
+  }
+  return { after, queryClient }
+}
+
 export const appDocuments = {
   compose: {
-    hint: "Services reach each other by name. Containers keep nothing across deploys; mount a volume from the Volumes section to keep data.",
+    hint: "Services reach each other by name. A named volume the file declares is kept on a Kiln volume; anything else a container writes is lost on the next deploy.",
     noun: "Compose file",
     path: "compose.yaml",
     placeholder:
@@ -166,37 +249,41 @@ export function AppDocumentDialog({
   // Where the cursor opens, such as at a volume's definition.
   cursorAt?: number | undefined
   kind: AppDocumentKind
+  // A line above the document, such as what of it isn't the person's.
+  notice?: React.ReactNode
   onOpenChange: (open: boolean) => void
-  routeId: string
   saved: string
 }) {
   return (
     <AppCodeDialog
       {...props}
-      configFor={(draft) => ({ [kind]: draft })}
+      saveAs={{ config: (draft) => ({ [kind]: draft }) }}
       document={appDocuments[kind]}
     />
   )
 }
 
 // Any text the app's config keeps, read or edited in the code dialog, and
-// saved into the config as `configFor` places it.
+// saved as `saveAs` places it: into the config, or as a change to a mount.
 export function AppCodeDialog({
   app,
   canManage,
-  configFor,
+  saveAs,
   deploying,
   document,
   cursorAt,
+  notice,
   onOpenChange,
-  routeId,
   saved,
 }: {
   app: Pick<App, "containers" | "id" | "permissions" | "relayId">
   canManage: boolean
-  configFor: (draft: string) => Partial<EditableAppConfig>
+  saveAs:
+    | { config: (draft: string) => Partial<EditableAppConfig> }
+    | { mounts: (draft: string) => ReadonlyArray<AppMountChange> }
   deploying: boolean
   cursorAt?: number | undefined
+  notice?: React.ReactNode
   document: {
     hint: string
     noun: string
@@ -207,21 +294,28 @@ export function AppCodeDialog({
     >["wrapPreference"]
   }
   onOpenChange: (open: boolean) => void
-  routeId: string
   saved: string
 }) {
   const [draft, setDraft] = React.useState(saved)
-  const save = useAppConfigSave(app, routeId)
+  const saveConfig = useAppConfigSave(app)
+  const saveMounts = useAppMountsSave(app)
   const submit = async (next: SaveNext) => {
     // The mutation reports failures; the dialog stays open for them.
     const done = await recoverPromise(
       () =>
-        save.mutateAsync({ config: configFor(draft), next }).then(() => true),
+        ("mounts" in saveAs
+          ? saveMounts.mutateAsync({ changes: saveAs.mounts(draft), next })
+          : saveConfig.mutateAsync({ config: saveAs.config(draft), next })
+        ).then(() => true),
       () => false
     )
     if (done) onOpenChange(false)
   }
-  const pending = save.isPending ? save.variables.next : null
+  const pending = saveConfig.isPending
+    ? saveConfig.variables.next
+    : saveMounts.isPending
+      ? saveMounts.variables.next
+      : null
 
   return (
     <Dialog open onOpenChange={onOpenChange}>
@@ -277,6 +371,7 @@ export function AppCodeDialog({
           }
           cursorAt={cursorAt}
           languagePath={document.path}
+          notice={notice}
           noun={document.noun}
           title={document.path}
           wrapPreference={document.wrapPreference}
@@ -308,13 +403,11 @@ export function AppSourceDialog({
   app,
   deploying,
   onOpenChange,
-  routeId,
   saved,
 }: {
   app: Pick<App, "id" | "permissions" | "relayId">
   deploying: boolean
   onOpenChange: (open: boolean) => void
-  routeId: string
   saved: EditableAppConfig
 }) {
   const initial = React.useMemo<SourceDraft>(
@@ -344,7 +437,7 @@ export function AppSourceDialog({
   }, [summary.data?.savedSource])
   const [github, setGitHub] = React.useState<GitHubSourceDraft | null>(null)
   const githubDraft = github ?? savedGitHub ?? emptyGitHubSourceDraft()
-  const save = useAppConfigSave(app, routeId)
+  const save = useAppConfigSave(app)
   const dirty =
     draft.command !== initial.command ||
     draft.image !== initial.image ||

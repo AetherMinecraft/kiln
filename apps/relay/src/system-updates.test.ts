@@ -1,8 +1,16 @@
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises"
+import { randomUUID } from "node:crypto"
+import {
+  access,
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  writeFile,
+} from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { it as effectIt } from "@effect/vitest"
-import { Effect, Exit, Fiber } from "effect"
+import { Effect, Exit, Fiber, Metric } from "effect"
 import { beforeEach, describe, expect } from "vite-plus/test"
 
 import { relaySnapshotSchema } from "@workspace/contracts"
@@ -290,6 +298,113 @@ describe("system updates", () => {
       )
   )
 
+  // The Relay reports its updates on every snapshot, and a Relay's own
+  // update finishes after its replacement starts, so the replacement counts
+  // it, once, however often it looks again or restarts, and however long
+  // after it finished the Relay comes back. Updates recorded before the
+  // count existed are never counted.
+  effectIt.effect(
+    "counts a finished update once, across the Relay's replacement and restarts",
+    () =>
+      withTemporaryDataDirectory((dataDirectory) =>
+        Effect.gen(function* () {
+          const manager = yield* Effect.promise(() =>
+            docker.manager({ dataDirectory })
+          )
+          const operation = yield* manager.start({
+            ...relayTarget,
+            version: "0.1.0",
+          })
+          yield* manager.updates()
+          expect(yield* finishedUpdates()).toEqual([])
+
+          const replaced = yield* Effect.promise(() =>
+            docker.manager({ dataDirectory })
+          )
+          yield* replaced.updates()
+          // The Relay was down for days after it finished.
+          yield* recordOutcome(dataDirectory, {
+            ...operation,
+            error: "The replacement never became healthy",
+            finishedAt: new Date(
+              Date.now() - 3 * 24 * 60 * 60_000
+            ).toISOString(),
+            rolledBack: true,
+            status: "failed",
+          })
+          const { countable: _, ...historic } = operation
+          yield* recordOutcome(dataDirectory, {
+            ...historic,
+            component: "hearth",
+            finishedAt: new Date().toISOString(),
+            id: randomUUID(),
+            status: "succeeded",
+            version: "0.0.9",
+          })
+          yield* replaced.updates()
+          yield* replaced.updates()
+          const restarted = yield* Effect.promise(() =>
+            docker.manager({ dataDirectory })
+          )
+          yield* restarted.updates()
+          yield* manager.updates()
+
+          expect(yield* finishedUpdates()).toEqual([
+            {
+              attributes: expect.objectContaining({
+                "kiln.update.component": "relay",
+                "kiln.update.outcome": "rolled_back",
+                "kiln.update.to_version": "0.1.0",
+              }),
+              count: 1,
+            },
+          ])
+        }).pipe(Effect.provideService(Metric.MetricRegistry, new Map()))
+      )
+  )
+
+  // A record's ID names its counted marker, so one that doesn't match its
+  // file's name must not choose where that marker goes.
+  effectIt.effect(
+    "ignores a record whose ID isn't the one its file is named by",
+    () =>
+      withTemporaryDataDirectory((dataDirectory) =>
+        Effect.gen(function* () {
+          const manager = yield* Effect.promise(() =>
+            docker.manager({ dataDirectory })
+          )
+          const operation = yield* manager.start({
+            ...relayTarget,
+            version: "0.1.0",
+          })
+          yield* Effect.promise(() =>
+            writeFile(
+              join(dataDirectory, "updates", `${randomUUID()}.json`),
+              JSON.stringify({
+                ...operation,
+                finishedAt: new Date().toISOString(),
+                id: "../escaped",
+                status: "succeeded",
+              })
+            )
+          )
+          const restarted = yield* Effect.promise(() =>
+            docker.manager({ dataDirectory })
+          )
+          yield* restarted.updates()
+
+          expect(yield* finishedUpdates()).toEqual([])
+          const escaped = yield* Effect.promise(() =>
+            access(join(dataDirectory, "escaped.counted")).then(
+              () => true,
+              () => false
+            )
+          )
+          expect(escaped).toBe(false)
+        }).pipe(Effect.provideService(Metric.MetricRegistry, new Map()))
+      )
+  )
+
   effectIt.effect("rejects a container labeled for another installation", () =>
     withTemporaryDataDirectory((dataDirectory) =>
       Effect.gen(function* () {
@@ -309,6 +424,49 @@ describe("system updates", () => {
       })
     )
   )
+
+  // Regression: the installer starts the Relay without the installation
+  // label, and Kiln installed on it fixes the installation ID, so the Relay
+  // refused to update itself.
+  effectIt.effect(
+    "updates the Relay's own unlabeled container, but no other",
+    () =>
+      withTemporaryDataDirectory((dataDirectory) =>
+        Effect.gen(function* () {
+          const manager = yield* Effect.promise(() =>
+            docker.manager(
+              {
+                dataDirectory,
+                installationId: "0b7e5f0e-6d0f-4a4f-9a51-0f1f6c1d2a3b",
+                installationIdConfigured: true,
+              },
+              {
+                ownContainer: Effect.sync(
+                  () => fakeDocker.container("kiln-relay")!.id
+                ),
+              }
+            )
+          )
+
+          const relay = yield* manager.inspect("custom-relay-hostname")
+          expect(relay.sameInstallation).toBe(true)
+          expect(relay.eligible).toBe(true)
+
+          const hearth = yield* manager.inspect("hearth-hostname")
+          expect(hearth.sameInstallation).toBe(false)
+          expect(hearth.eligible).toBe(false)
+
+          const operation = yield* manager.start({
+            ...relayTarget,
+            version: "0.1.0",
+          })
+          expect(operation).toMatchObject({ status: "running" })
+          expect(
+            docker.helpers.get(`kiln-updater-${operation.batchId}`)?.running
+          ).toBe(true)
+        })
+      )
+  )
 })
 
 function removeTemporaryDirectory(directory: string): Promise<void> {
@@ -325,6 +483,19 @@ function withTemporaryDataDirectory<TResult, TError, TRequirements>(
     Effect.promise(() => mkdtemp(join(tmpdir(), "kiln-system-updates-"))),
     use,
     (directory) => Effect.promise(() => removeTemporaryDirectory(directory))
+  )
+}
+
+// What the Relay counted of finished updates, by attributes.
+function finishedUpdates() {
+  return Metric.snapshot.pipe(
+    Effect.map((snapshots) =>
+      snapshots.flatMap((snapshot) =>
+        snapshot.id === "relay.update.finished" && snapshot.type === "Counter"
+          ? [{ attributes: snapshot.attributes, count: snapshot.state.count }]
+          : []
+      )
+    )
   )
 }
 

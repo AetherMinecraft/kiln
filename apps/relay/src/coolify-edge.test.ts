@@ -8,7 +8,7 @@ import { exclusive, laneKeys } from "./operation-lanes.js"
 import { fakeDocker } from "./test/docker.js"
 import { relayHarness } from "./test/relay.js"
 
-const serverId = "a".repeat(40)
+const serverId = "a".repeat(12)
 const route: RelayStoredWebRoute = {
   hostname: "map.example.com",
   id: "b00d4423",
@@ -17,7 +17,6 @@ const route: RelayStoredWebRoute = {
   path: null,
   stripPrefix: false,
   httpsRedirect: true,
-  primary: false,
   redirect: null,
   www: "none",
   targetPort: 8080,
@@ -53,19 +52,6 @@ async function coolifyRelay() {
     routed: () => server.networks.has(edge),
   }
 }
-
-it("leaves Coolify's routing alone while the Relay is paused, and repairs it once resumed", async () => {
-  const relay = await coolifyRelay()
-  relay.harness.lanes.setPaused(true)
-  relay.drift()
-
-  await vi.advanceTimersByTimeAsync(30_000)
-  expect(relay.routed()).toBe(false)
-
-  relay.harness.lanes.setPaused(false)
-  await vi.advanceTimersByTimeAsync(30_000)
-  await vi.waitFor(() => expect(relay.routed()).toBe(true))
-})
 
 it("skips Coolify's upkeep while a route change holds the routes", async () => {
   const relay = await coolifyRelay()

@@ -114,10 +114,6 @@ import {
 import { IdentityName } from "@/components/identity-name"
 import { InstanceCard, InstanceStatus } from "@/components/instance-card"
 import { statusColumnWidth } from "@/components/instance-name-presentation"
-import {
-  RelayMemoryCell,
-  RelayMemoryValue,
-} from "@/components/relay-memory-cell"
 import { UserIdentity } from "@/components/user-identity"
 import { relaysCollectionOptions } from "@/lib/collections/relays"
 import { relayAddress } from "@/lib/relay-route"
@@ -554,8 +550,6 @@ function RelayTable({
             <div className="flex w-full min-w-0 items-center gap-1">
               <Link
                 to="/relay/$relayId"
-                // The full ID always resolves; the route shortens it when no
-                // other Relay shares its short ID.
                 params={{ relayId: relay.id }}
                 preload="intent"
                 className={cn(
@@ -570,7 +564,7 @@ function RelayTable({
                   meta={
                     <span title={relay.id}>
                       {relay.nodeArch ?? "unknown"} <span aria-hidden>•</span>{" "}
-                      {shortRelayId(relay.id)}
+                      {relay.id}
                     </span>
                   }
                   metaClassName="font-mono"
@@ -592,28 +586,9 @@ function RelayTable({
         meta: dataTableColumnMeta({
           width: {
             base: "minmax(0,1fr)",
-            // Fit the icon, architecture, and short ID; long names truncate.
+            // Fit the icon, architecture, and ID; long names truncate.
             lg: "12rem",
           },
-        }),
-      }),
-      relayTableColumnHelper.display({
-        id: "memory",
-        header: "Memory",
-        enableSorting: false,
-        cell: ({ row }) => (
-          <RelayMemoryCell
-            connected={
-              row.original.instanceState.phase === "ready" &&
-              row.original.instanceState.observation.reachability ===
-                "connected"
-            }
-            relayId={row.original.id}
-          />
-        ),
-        meta: dataTableColumnMeta({
-          hideBelow: "lg",
-          width: "7.5rem",
         }),
       }),
       relayTableColumnHelper.accessor((relay) => relay.hostname, {
@@ -846,11 +821,6 @@ const RelayEditButton = React.memo(function RelayEditButton({
 // A pending Relay shows what its row will once accepted.
 const relayPendingCells: PendingInvitationCells = {
   relay: (invitation) => <PendingInvitationCard invitation={invitation} />,
-  memory: (invitation) => (
-    <span className={pendingRowDetailClassName}>
-      <RelayMemoryValue memory={invitation.relay?.memory} />
-    </span>
-  ),
   host: ({ relay }) =>
     relay ? (
       <DataTableTextCell
@@ -1280,10 +1250,6 @@ function relayFavorite(relay: RelayTableItem): InstanceFavorite {
 
 function relayRowKey(relay: RelayTableItem): string {
   return relay.id
-}
-
-function shortRelayId(id: string): string {
-  return id.slice(0, 7)
 }
 
 function relayProxyMode(value: FormDataEntryValue | null) {

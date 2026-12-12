@@ -1,3 +1,4 @@
+import { instanceKind } from "@workspace/contracts"
 import * as React from "react"
 import { useSuspenseQuery } from "@tanstack/react-query"
 import { Link, Outlet, useNavigate, useSearch } from "@tanstack/react-router"
@@ -171,11 +172,13 @@ function scheduleScopeOptions(
   )
   const options: Array<ServerPickerOption<ScheduleScopeKind>> = []
   for (const target of targets) {
-    if (!target.available) continue
+    // A volume is no instance to scope automations to; its schedules show
+    // under its Relay's other targets, or unscoped.
+    if (!target.available || target.kind === "volume") continue
     options.push({
       description: `${scheduleTargetKindLabel(target.kind)} · ${target.relayName} · ${target.id}`,
       id: target.id,
-      kind: target.kind === "instance" ? "server" : target.kind,
+      kind: instanceKind(target.kind),
       name:
         target.kind === "instance"
           ? (instancesById.get(`${target.relayId}:${target.id}`)?.name ??

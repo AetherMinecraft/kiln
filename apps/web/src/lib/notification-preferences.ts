@@ -1,4 +1,5 @@
 import { Predicate } from "effect"
+import { INSTANCE_ID_SOURCE, scopeTypeSchema } from "@workspace/contracts"
 import { z } from "zod"
 
 import {
@@ -38,9 +39,18 @@ export const notificationScopeLabels = {
 
 /** What a person can turn off about one resource, by what it can send. */
 export const resourceNotificationKinds = {
-  app: ["app.deployed", "app.image-update", "security.report"],
-  database: ["resource.disk-limit", "security.report"],
-  instance: ["security.report"],
+  app: ["app.deployed", "instance.image-update", "security.report"],
+  database: [
+    "resource.disk-limit",
+    "instance.image-update",
+    "instance.brick-update",
+    "security.report",
+  ],
+  instance: [
+    "instance.image-update",
+    "instance.brick-update",
+    "security.report",
+  ],
   relay: ["kiln.updated", "security.report"],
 } as const satisfies Record<
   NotificationResource["type"],
@@ -94,9 +104,14 @@ export const notificationPreferenceGroups = [
         label: "Deployments",
       },
       {
-        description: "An App's image has a newer version.",
-        kind: "app.image-update",
-        label: "App updates available",
+        description: "An instance's image has a newer version.",
+        kind: "instance.image-update",
+        label: "Updates available",
+      },
+      {
+        description: "An instance's Brick has a newer revision of its recipe.",
+        kind: "instance.brick-update",
+        label: "Brick updates available",
       },
       {
         description: "A scan found new vulnerabilities.",
@@ -108,12 +123,12 @@ export const notificationPreferenceGroups = [
         kind: "resource.disk-limit",
         label: "Disk limit warnings",
       },
-      // A finished move waits in the inbox to offer deleting the old server.
+      // A finished move waits in the inbox to offer deleting the old one.
       {
         description: "A move or copy you started ended.",
         inboxRequired: true,
-        kind: "server.migration",
-        label: "Game Server moves and copies",
+        kind: "resource.migration",
+        label: "Moves and copies",
       },
     ],
     label: "Instances",
@@ -149,6 +164,12 @@ export const notificationPreferenceGroups = [
         description: "Hearth or a Relay moved to a newer version.",
         kind: "kiln.updated",
         label: "Kiln updated",
+      },
+      {
+        adminOnly: true,
+        description: "Kiln has no recent backup off its machine.",
+        kind: "kiln.backup-overdue",
+        label: "Kiln backup overdue",
       },
     ],
     label: "Kiln",
@@ -188,13 +209,15 @@ const kindsWithRequiredInbox: ReadonlySet<NotificationKind> = new Set(
 const allKinds: ReadonlyArray<NotificationKind> = [
   "kiln.release",
   "kiln.updated",
+  "kiln.backup-overdue",
   "access.invited",
   "access.removed",
   "resource.disk-limit",
-  "app.image-update",
+  "instance.image-update",
+  "instance.brick-update",
   "app.deployed",
   "security.report",
-  "server.migration",
+  "resource.migration",
 ] satisfies ReadonlyArray<NotificationKind>
 
 const storedKindSchema = z.object({
@@ -211,14 +234,18 @@ const scopeSchema = z.enum(notificationScopes)
 const resourcePreferenceSchema = z.object({
   kinds: z.record(z.string(), z.literal(false)),
   name: z.string().min(1).max(191),
-  type: z.enum(["app", "database", "instance", "relay"]),
+  type: scopeTypeSchema.exclude(["tunnel"]),
 })
 
-// However long `notificationResourceKey` gets; this is one person's setting.
+// `<type>:<relayId>:<id>`, as `notificationResourceKey` makes it.
 const resourceKeySchema = z
   .string()
-  .max(160)
-  .regex(/^(app|database|instance|relay):[^:]+:[^:]+$/)
+  .regex(
+    new RegExp(
+      `^(app|database|instance|relay):${INSTANCE_ID_SOURCE}:${INSTANCE_ID_SOURCE}$`,
+      "u"
+    )
+  )
 
 // Enough for anyone, and a limit on what one setting can grow to.
 const resourcePreferenceLimit = 500

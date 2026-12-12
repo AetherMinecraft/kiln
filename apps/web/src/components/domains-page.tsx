@@ -52,6 +52,7 @@ import { HearthMark } from "@/components/hearth-mark"
 import { InfraSyncButton } from "@/components/infra-sync-button"
 import { AdoptRecordButton } from "@/components/web-hostname-dns"
 import { InstanceCard } from "@/components/instance-card"
+import { ManualDomainsCard } from "@/components/manual-domains-card"
 import { statusColumnWidth } from "@/components/instance-name-presentation"
 import {
   ServerScopePicker,
@@ -84,7 +85,6 @@ import {
   type DataTableSearchStore,
 } from "@/lib/data-table-search"
 import type { DataTableSource } from "@/lib/data-table-source"
-import { appRouteIdentifier } from "@/lib/app-route"
 import {
   appDirectoryQueryOptions,
   domainSettingsQueryOptions,
@@ -92,7 +92,6 @@ import {
   queryKeys,
   serverDirectoryQueryOptions,
 } from "@/lib/query-options"
-import { relayInstanceRouteId } from "@/lib/relay-fleet"
 import {
   resyncDomainAssignments,
   type ManagedDomainOverview,
@@ -208,8 +207,6 @@ interface DomainScope {
 /** A game server or app to scope to, with where its domains are managed. */
 type ScopeOption = ServerPickerOption<"app" | "server"> & {
   kind: "app" | "server"
-  /** The `/server/$serverId` or `/app/$appId` param. */
-  routeId: string
 }
 
 export const DomainsPage = React.memo(function DomainsPage({
@@ -268,7 +265,7 @@ export const DomainsPage = React.memo(function DomainsPage({
   )
   const rows = React.useMemo(() => {
     const inScope = (
-      kind: DomainScope["kind"],
+      kind: DomainScope["kind"] | "database",
       resourceId: string,
       relayId: string
     ) =>
@@ -303,7 +300,15 @@ export const DomainsPage = React.memo(function DomainsPage({
 
   return (
     <WorkspacePage
-      rail={<DomainsRail settings={data} onOpenConnection={openConnection} />}
+      rail={
+        <>
+          <DomainsRail settings={data} onOpenConnection={openConnection} />
+          <ManualDomainsCard
+            canManagePlatform={data.canManagePlatform}
+            domains={data.manualDomains}
+          />
+        </>
+      }
       railClassName="xl:w-76 2xl:w-88"
       summary={
         <ServerScopePicker<"app" | "server">
@@ -395,15 +400,13 @@ function useScopeOptions(): Array<ScopeOption> {
         name: server.name,
         relayId: server.relayId,
         relayName: server.relayName,
-        routeId: relayInstanceRouteId(server.relayId, server.id),
       })),
-      ...(apps ?? []).map((app, _index, all): ScopeOption => ({
+      ...(apps ?? []).map((app): ScopeOption => ({
         id: app.id,
         kind: "app",
         name: app.name,
         relayId: app.relayId,
         relayName: app.relayName,
-        routeId: appRouteIdentifier(all, app),
       })),
     ],
     [apps, servers]
@@ -744,7 +747,7 @@ function ManageDomainsButton({ target }: { target: ScopeOption }) {
       {target.kind === "app" ? (
         <Link
           to="/app/$appId/network"
-          params={{ appId: target.routeId }}
+          params={{ appId: target.id }}
           preload="intent"
         >
           {content}
@@ -752,7 +755,7 @@ function ManageDomainsButton({ target }: { target: ScopeOption }) {
       ) : (
         <Link
           to="/server/$serverId/network"
-          params={{ serverId: target.routeId }}
+          params={{ serverId: target.id }}
           preload="intent"
         >
           {content}
@@ -1047,9 +1050,9 @@ function webResourceRef(hostname: WebHostnameOverview) {
     relayId: hostname.relayId,
     resourceId: hostname.resource.id,
     resourceType:
-      hostname.resource.kind === "app"
-        ? ("app" as const)
-        : ("instance" as const),
+      hostname.resource.kind === "server"
+        ? ("instance" as const)
+        : hostname.resource.kind,
   }
 }
 
@@ -1068,7 +1071,7 @@ const DomainServerCell = React.memo(function DomainServerCell({
   return (
     <Link
       to="/server/$serverId/console"
-      params={{ serverId: server.routeId }}
+      params={{ serverId: domain.instanceId }}
       preload="intent"
       className="group/server-link flex min-h-14 w-full min-w-0 items-center px-3 outline-none focus-visible:ring-2 focus-visible:ring-ring/40 focus-visible:ring-inset"
     >
@@ -1083,7 +1086,7 @@ const DomainServerCell = React.memo(function DomainServerCell({
         }}
         meta={
           [server.game, server.implementation].filter(Boolean).join(" · ") ||
-          domain.instanceId.slice(0, 8)
+          domain.instanceId
         }
         metaClassName="font-mono"
         name={server.name}
@@ -1122,8 +1125,8 @@ const HostnameResourceCell = React.memo(function HostnameResourceCell({
     <InstanceCard
       className="min-w-0 flex-1"
       instance={
-        resource.kind === "app"
-          ? { id: resource.id, kind: "app", relayId: hostname.relayId }
+        resource.kind !== "server"
+          ? { id: resource.id, kind: resource.kind, relayId: hostname.relayId }
           : {
               brickId: resource.brickId,
               id: resource.id,
@@ -1144,7 +1147,16 @@ const HostnameResourceCell = React.memo(function HostnameResourceCell({
   return resource.kind === "app" ? (
     <Link
       to="/app/$appId/network"
-      params={{ appId: resource.routeId }}
+      params={{ appId: resource.id }}
+      preload="intent"
+      className={className}
+    >
+      {card}
+    </Link>
+  ) : resource.kind === "database" ? (
+    <Link
+      to="/db/$databaseId/network"
+      params={{ databaseId: resource.id }}
       preload="intent"
       className={className}
     >
@@ -1153,7 +1165,7 @@ const HostnameResourceCell = React.memo(function HostnameResourceCell({
   ) : (
     <Link
       to="/server/$serverId/network"
-      params={{ serverId: resource.routeId }}
+      params={{ serverId: resource.id }}
       preload="intent"
       className={className}
     >
@@ -1273,6 +1285,13 @@ function deleteDisabledReason(row: DomainRow): string | null {
       ? null
       : "Needs network access to this game server"
   }
+  // A database's names are its own, deleted as its Domains table deletes
+  // them.
+  if (row.hostname.resource.kind === "database") {
+    return row.hostname.canManage
+      ? null
+      : "Needs access to change this database's domains"
+  }
   // A route's record follows the route; deleting it alone would come back.
   if (!row.hostname.generated || row.hostname.routed) {
     return "Remove its web route to delete it"
@@ -1335,7 +1354,16 @@ function ResourceNetworkLink({
     <Link
       {...props}
       to="/app/$appId/network"
-      params={{ appId: resource.routeId }}
+      params={{ appId: resource.id }}
+      preload="intent"
+    >
+      {children}
+    </Link>
+  ) : resource.kind === "database" ? (
+    <Link
+      {...props}
+      to="/db/$databaseId/network"
+      params={{ databaseId: resource.id }}
       preload="intent"
     >
       {children}
@@ -1344,7 +1372,7 @@ function ResourceNetworkLink({
     <Link
       {...props}
       to="/server/$serverId/network"
-      params={{ serverId: resource.routeId }}
+      params={{ serverId: resource.id }}
       preload="intent"
     >
       {children}

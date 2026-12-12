@@ -52,7 +52,7 @@ const privateAddresses = (() => {
   return list
 })()
 
-function isPrivateAddress(host: string): boolean {
+export function isPrivateAddress(host: string): boolean {
   const family = isIP(host)
   return (
     family !== 0 && privateAddresses.check(host, family === 6 ? "ipv6" : "ipv4")
@@ -176,10 +176,12 @@ export function checkAddedRelayPublicRoute(relayId: string): void {
     forkAppWorker(
       runOperation(checkAddedRelay, relayId, { user: null }).pipe(
         Effect.tap((outcome) =>
+          // Not why it stays: the reason names the Relay's address, which
+          // telemetry doesn't export.
           Effect.logInfo(
             outcome.status === "direct"
               ? "The Relay moved to its public route"
-              : `The Relay stays connected through Hearth: ${outcome.reason}`
+              : "The Relay stays connected through Hearth"
           )
         ),
         Effect.catchCause((cause) =>

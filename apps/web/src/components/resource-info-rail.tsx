@@ -1,26 +1,30 @@
+import { instanceKind } from "@workspace/contracts"
 import * as React from "react"
 import { useQuery } from "@tanstack/react-query"
+import { useNavigate } from "@tanstack/react-router"
 import {
   Activity,
   Archive,
   Check,
-  Container,
   Copy,
-  LoaderCircle,
+  PackagePlus,
   Users,
 } from "lucide-react"
 
 import { cn } from "@workspace/ui/lib/utils"
 
 import {
-  InfoCopyValue,
-  InfoFact,
-  InfoRailCard,
   InfoRailGroup,
   InfoRailLink,
   InfoRailRow,
 } from "@/components/info-page"
+import { InstanceGroupRailCard } from "@/components/instance-groups/group-rail-card"
 import { RelayKindIcon } from "@/components/instance-kind-icon"
+import {
+  InstanceUpdatesStatus,
+  instanceUpdatesQueryOptions,
+  type UpdatedInstance,
+} from "@/components/instance-updates"
 import { OwnerCard } from "@/components/owner-card"
 import { ResourceNotificationsCard } from "@/components/resource-notifications-card"
 import { InfoRailSecurityLink } from "@/components/resource-security-link"
@@ -39,15 +43,12 @@ import {
   resourceOwnerQueryOptions,
   resourceUserCountQueryOptions,
 } from "@/lib/query-options"
-import {
-  relayRouteIdentifier,
-  type RelayDirectoryEntry,
-} from "@/lib/relay-route"
+import type { RelayDirectoryEntry } from "@/lib/relay-route"
 
 // The Info rail of an instance that runs on a Relay, a game server or a
 // database (an app's rail reuses its Relay link): links to its Relay, who can reach it, its activity, and its
-// backups, each shown only to those who can open it, then its owner and its
-// container.
+// backups, each shown only to those who can open it, then its owner. Its
+// container has a section of its own on the page.
 
 export interface RailResource {
   // "instance" is a game server.
@@ -58,11 +59,9 @@ export interface RailResource {
 }
 
 export function InstanceInfoRail({
-  container,
   relayName,
   resource,
 }: {
-  container: React.ReactNode
   // The Relay's name as the instance reports it, for those who can't list
   // Relays.
   relayName: string
@@ -75,18 +74,48 @@ export function InstanceInfoRail({
         <InfoRailUsersLink resource={resource} />
         <InfoRailActivityLink resource={resource} />
         <InfoRailBackupsLink resource={resource} />
+        <InfoRailUpdatesRow resource={resource} />
         <InfoRailSecurityLink
           relayId={resource.relayId}
           resourceId={resource.id}
           resourceType={resource.kind}
         />
       </InfoRailGroup>
+      <InfoRailGroupCard resource={resource} />
       <InfoRailOwner resource={resource} />
-      {container}
       <InfoRailNotifications resource={resource} />
     </>
   )
 }
+
+// The group it is in, for anyone who can see it; changing that takes the
+// permission that renames it.
+const InfoRailGroupCard = React.memo(function InfoRailGroupCard({
+  resource,
+}: {
+  resource: RailResource
+}) {
+  const { data: capabilities } = useQuery(accessCapabilitiesQueryOptions())
+  const { id, kind, name, relayId } = resource
+  const instance = React.useMemo(
+    () => ({ id, kind: instanceKind(kind), name, relayId }),
+    [id, kind, name, relayId]
+  )
+  const canGroup = capabilities
+    ? kind === "instance"
+      ? canAccessInstancePermission(
+          capabilities,
+          { id, relayId },
+          "instance.configuration.write"
+        )
+      : canAccessDatabasePermission(
+          capabilities,
+          { id, relayId },
+          "database.delete"
+        )
+    : false
+  return <InstanceGroupRailCard canGroup={canGroup} instance={instance} />
+})
 
 // What this person can hear about it depends on what they can do with it.
 const InfoRailNotifications = React.memo(function InfoRailNotifications({
@@ -102,14 +131,24 @@ const InfoRailNotifications = React.memo(function InfoRailNotifications({
   )
   const kinds = React.useMemo((): ReadonlyArray<NotificationKind> => {
     if (!capabilities) return []
+    // An update is told to whoever may take it.
     if (kind === "instance")
-      return canAccessInstancePermission(
-        capabilities,
-        { id, relayId },
-        "instance.configuration.write"
-      )
-        ? ["security.report"]
-        : []
+      return [
+        ...(canAccessInstancePermission(
+          capabilities,
+          { id, relayId },
+          "instance.deploy"
+        )
+          ? (["instance.image-update"] as const)
+          : []),
+        ...(canAccessInstancePermission(
+          capabilities,
+          { id, relayId },
+          "instance.configuration.write"
+        )
+          ? (["security.report"] as const)
+          : []),
+      ]
     return [
       ...(canAccessDatabasePermission(
         capabilities,
@@ -121,13 +160,105 @@ const InfoRailNotifications = React.memo(function InfoRailNotifications({
       ...(canAccessDatabasePermission(
         capabilities,
         { id, relayId },
-        "database.power"
+        "instance.deploy"
+      )
+        ? (["instance.image-update"] as const)
+        : []),
+      ...(canAccessDatabasePermission(
+        capabilities,
+        { id, relayId },
+        "instance.power.restart"
       )
         ? (["security.report"] as const)
         : []),
     ]
   }, [capabilities, id, kind, relayId])
   return <ResourceNotificationsCard kinds={kinds} resource={subject} />
+})
+
+// Whether its image has a newer release out, and what Kiln does about it.
+// Whoever may deploy it decides that, and takes an update.
+const InfoRailUpdatesRow = React.memo(function InfoRailUpdatesRow({
+  resource,
+}: {
+  resource: RailResource
+}) {
+  const navigate = useNavigate()
+  const { id, kind, relayId } = resource
+  const updatedKind = instanceKind(kind)
+  const { data: updates } = useQuery(
+    instanceUpdatesQueryOptions({ id, kind: updatedKind, relayId })
+  )
+  const select = React.useCallback(
+    (capabilities: NavigationAccessCapabilities) =>
+      kind === "database"
+        ? canAccessDatabasePermission(
+            capabilities,
+            { id, relayId },
+            "instance.deploy"
+          )
+        : canAccessInstancePermission(
+            capabilities,
+            { id, relayId },
+            "instance.deploy"
+          ),
+    [id, kind, relayId]
+  )
+  const { data: canDeploy = false } = useQuery({
+    ...accessCapabilitiesQueryOptions(),
+    select,
+  })
+  // Its Logs page lists its deployments, for whoever can read its logs.
+  const selectLogs = React.useCallback(
+    (capabilities: NavigationAccessCapabilities) =>
+      kind === "database"
+        ? canAccessDatabasePermission(
+            capabilities,
+            { id, relayId },
+            "instance.logs.read"
+          )
+        : canAccessInstancePermission(
+            capabilities,
+            { id, relayId },
+            "instance.logs.read"
+          ),
+    [id, kind, relayId]
+  )
+  const { data: canReadLogs = false } = useQuery({
+    ...accessCapabilitiesQueryOptions(),
+    select: selectLogs,
+  })
+  const instance = React.useMemo(
+    (): UpdatedInstance => ({
+      canDeploy,
+      followDeployment: canReadLogs
+        ? () =>
+            kind === "database"
+              ? navigate({
+                  params: { databaseId: id },
+                  search: { stream: "deployment" },
+                  to: "/db/$databaseId/logs",
+                })
+              : navigate({
+                  params: { serverId: id },
+                  to: "/server/$serverId/logs",
+                })
+        : undefined,
+      id,
+      kind: updatedKind,
+      relayId,
+    }),
+    [canDeploy, canReadLogs, id, kind, navigate, relayId, updatedKind]
+  )
+  if (!updates) return null
+  return (
+    <InfoRailRow
+      action={<InstanceUpdatesStatus instance={instance} updates={updates} />}
+      leading={<PackagePlus />}
+    >
+      Updates
+    </InfoRailRow>
+  )
 })
 
 function railScope(resource: RailResource) {
@@ -156,77 +287,6 @@ const InfoRailOwner = React.memo(function InfoRailOwner({
   )
 })
 
-// Where the instance lives on the Relay and the limits it runs under. Values
-// the Relay reports separately show a spinner until they arrive.
-export function InfoContainerCard({
-  containerId,
-  cpu,
-  dataDirectory,
-  disk,
-  memory,
-  name,
-  pending = false,
-}: {
-  containerId: string | null
-  cpu?: React.ReactNode
-  // The instance's folder on the Relay's host; null when the Relay doesn't
-  // say.
-  dataDirectory: string | null
-  disk: React.ReactNode
-  memory: React.ReactNode
-  name: string | null
-  pending?: boolean
-}) {
-  const unknown = pending ? (
-    <LoaderCircle
-      aria-label="Loading"
-      className="size-3.5 animate-spin text-muted-foreground"
-    />
-  ) : (
-    <span className="text-muted-foreground">—</span>
-  )
-  return (
-    <InfoRailCard icon={<Container />} title="Container">
-      <InfoFact label="Name">
-        {name ? <InfoCopyValue label="container name" value={name} /> : unknown}
-      </InfoFact>
-      <InfoFact label="ID">
-        {/* Shortened as Docker shows it; the full ID is what's copied. */}
-        {containerId ? (
-          <InfoCopyValue
-            display={containerId.slice(0, 12)}
-            label="container ID"
-            value={containerId}
-          />
-        ) : (
-          <span className="text-muted-foreground">Not created</span>
-        )}
-      </InfoFact>
-      <InfoFact label="Data">
-        {dataDirectory ? (
-          <InfoCopyValue
-            display="Copy path"
-            label="data path"
-            mono={false}
-            value={dataDirectory}
-          />
-        ) : (
-          unknown
-        )}
-      </InfoFact>
-      <InfoFact label="CPU">
-        {cpu ?? (
-          <span className="text-muted-foreground" title="No CPU limit">
-            —
-          </span>
-        )}
-      </InfoFact>
-      <InfoFact label="Memory">{memory}</InfoFact>
-      <InfoFact label="Disk">{disk}</InfoFact>
-    </InfoRailCard>
-  )
-}
-
 // The Relay the instance runs on, with its ID to copy. It opens the Relay for
 // those who manage it; others see just the name the instance reports.
 export function InfoRailRelayLink({
@@ -239,9 +299,7 @@ export function InfoRailRelayLink({
   const select = React.useCallback(
     (relays: Array<RelayDirectoryEntry>) => {
       const relay = relays.find((candidate) => candidate.id === relayId)
-      return relay
-        ? { name: relay.name, routeId: relayRouteIdentifier(relays, relay) }
-        : null
+      return relay ? { name: relay.name, id: relay.id } : null
     },
     [relayId]
   )
@@ -257,7 +315,7 @@ export function InfoRailRelayLink({
   return (
     <InfoRailLink
       to="/relay/$relayId/info"
-      params={{ relayId: data.routeId }}
+      params={{ relayId: data.id }}
       action={copyId}
       leading={<RelayKindIcon />}
     >

@@ -1,11 +1,35 @@
+import {
+  hostedScopeTypeSchema,
+  resourceKindSchema,
+  resourceTypeSchema,
+} from "./instance-kind.js"
 import { z } from "zod"
 
 export { validateBrickIconSvg } from "./brick-icons"
 
 import {
   MAXIMUM_INSTANCE_NAME_LENGTH,
+  MAXIMUM_PORT_NAME_LENGTH,
   MINIMUM_INSTANCE_DISK_LIMIT_BYTES,
 } from "./instance-limits.js"
+import { APP_COMMAND_MAX_LENGTH, APP_IMAGE_MAX_LENGTH } from "./app-bricks.js"
+import {
+  backupIdSchema,
+  backupLocalSourceSchema,
+  backupRemoteSourceSchema,
+} from "./backups.js"
+import { readBrick } from "./brick-conversion.js"
+import { GITHUB_REPOSITORY_NAME_PATTERN } from "./git-repository.js"
+import {
+  brickIdSchema,
+  brickInputValueSchema,
+  brickInputValuesSchema,
+  brickRecipeSchema,
+  brickSchema,
+  brickSourceSchema,
+} from "./brick-recipe.js"
+import { instanceIdSchema } from "./instance-id.js"
+import { RELAY_VOLUME_NAME_MAX_LENGTH } from "./relay-volume-name.js"
 import { relayInstanceLifecycleEventSchema } from "./instance-lifecycle.js"
 import {
   NO_RESOURCE_LIMITS,
@@ -16,6 +40,9 @@ import {
 } from "./resource-limits.js"
 import { relayInstanceStateReasonSchema } from "./instance-state-reason.js"
 import {
+  WEB_ROUTE_NAME_MAX_LENGTH,
+  WEB_ROUTE_REDIRECT_MAX_LENGTH,
+  WEB_ROUTE_WWW_MODES,
   webRouteEndpoints,
   webRouteHostnames,
   wwwCounterpart,
@@ -37,22 +64,41 @@ import {
 import {
   relayTailscaleDomainSchema,
   relayTailscaleHostnameSchema,
-  relayTailscaleSubdomainSchema,
+  tunnelNameSchema,
 } from "./tailscale.js"
 
 export * from "./access-permissions.js"
 export * from "./web-routes.js"
 export * from "./relay-protocol.js"
+export * from "./storage-grants.js"
 export * from "./relay-transfers.js"
 export * from "./installation-id.js"
+export * from "./installation-setup.js"
+export * from "./kiln-settings.js"
+export * from "./recovery-code.js"
+export * from "./backup-passwords.js"
 export * from "./container-identity.js"
 export * from "./relay-join.js"
 export * from "./release-version.js"
 export * from "./minecraft-java.js"
+export * from "./brick-recipe.js"
+export * from "./brick-v1.js"
+export * from "./brick-conversion.js"
 export * from "./cli.js"
+export * from "./relay-subject.js"
+export * from "./cli-api/index.js"
+export { RELAY_VOLUME_NAME_MAX_LENGTH } from "./relay-volume-name.js"
 export * from "./instance-limits.js"
 export * from "./resource-limits.js"
+export * from "./relay-capacity.js"
 export * from "./database-login.js"
+export * from "./app-bricks.js"
+export * from "./app-environment.js"
+export * from "./database-bricks.js"
+export * from "./tunnel-bricks.js"
+export * from "./group-bricks.js"
+export * from "./kiln-file.js"
+export * from "./yaml.js"
 export * from "./security.js"
 export * from "./instance-overview.js"
 export * from "./icon-images.js"
@@ -67,9 +113,17 @@ export * from "./file-sync.js"
 export * from "./tailscale.js"
 export * from "./snbt.js"
 export * from "./database-browser.js"
+export * from "./database-dumps.js"
 export * from "./app-keys.js"
+export * from "./instance-id.js"
+export * from "./instance-kind.js"
+export * from "./instance-id-migration.js"
+export * from "./permission-migrations.js"
 
-export const relayIdSchema = z.string().regex(/^[A-Za-z\d_-]{43}$/u)
+// A Relay's ID is an instance ID like any other's; its public-key
+// fingerprint, which authenticates it, is a separate value.
+export const relayIdSchema = instanceIdSchema
+export const relayFingerprintSchema = z.string().regex(/^[A-Za-z\d_-]{43}$/u)
 
 export const relayAuditQuerySchema = z
   .object({
@@ -116,7 +170,7 @@ export const relayDesiredStateSchema = z.enum(["stopped", "running"])
 // Every kind of instance provisions through the same steps: it waits for
 // Hearth to claim it, waits its turn, prepares its storage and network,
 // pulls its image, creates its container, and finishes setting up.
-export const provisioningKindSchema = z.enum(["server", "database", "app"])
+export const provisioningKindSchema = resourceKindSchema
 
 export const provisioningWorkPhaseSchema = z.enum([
   "preparing",
@@ -169,22 +223,23 @@ export const databaseEngineSchema = z.enum([
   "valkey",
 ])
 
-export const databaseIdSchema = z.string().regex(/^[a-f0-9]{40}$/u)
+export const databaseIdSchema = instanceIdSchema
 
-export const relayDatabaseNameSchema = z.string().trim().min(1).max(120)
+/** The longest name a database or an App may have. */
+export const MAXIMUM_RESOURCE_NAME_LENGTH = 120
+export const relayDatabaseNameSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(MAXIMUM_RESOURCE_NAME_LENGTH)
 
 // What joins a database's network, by its kind's code name: a game server,
 // an App (every service of it), or another database.
-export const databaseConnectionMemberKindSchema = z.enum([
-  "instance",
-  "app",
-  "database",
-])
+export const databaseConnectionMemberKindSchema = resourceTypeSchema
 
 export const databaseConnectionMemberSchema = z
   .object({
-    // Game servers, Apps, and databases all have 40-character IDs.
-    id: z.string().regex(/^[a-f0-9]{40}$/u),
+    id: instanceIdSchema,
     kind: databaseConnectionMemberKindSchema,
   })
   .strict()
@@ -199,7 +254,7 @@ export const relayDatabaseMemberSchema = z
     // game server, `database-<id>` for a database, and each App service's
     // alias.
     hostnames: z.array(z.string().min(1).max(253)),
-    id: z.string().regex(/^[a-f0-9]{40}$/u),
+    id: instanceIdSchema,
     kind: databaseConnectionMemberKindSchema,
     // Names it doesn't answer to yet: it takes them when its containers
     // join, or, for one that joined before members had names, when it next
@@ -210,6 +265,51 @@ export const relayDatabaseMemberSchema = z
     saved: z.boolean(),
   })
   .strict()
+
+/**
+ * A database's public address: the names in its Domains table, each with a
+ * certificate of its own, the first's serving a client that names none, and
+ * the port its gate publishes on its Relay's host.
+ */
+export const relayDatabasePublicSchema = z
+  .object({
+    hostnames: z
+      .array(z.string().max(253).regex(z.regexes.domain))
+      .min(1)
+      .max(16)
+      .refine((names) => new Set(names).size === names.length, {
+        message: "Each name is listed once",
+      }),
+    port: z.number().int().min(1).max(65_535),
+  })
+  .strict()
+
+export type RelayDatabasePublic = z.infer<typeof relayDatabasePublicSchema>
+
+/** Where opening a database to the internet stands. */
+export const relayDatabasePublicStateSchema = z.enum([
+  // None of its names resolve to the Relay yet.
+  "waiting_for_dns",
+  // Traefik is asking Let's Encrypt for a certificate.
+  "getting_certificate",
+  // It has a certificate and its gate is starting.
+  "opening",
+  "open",
+  // It can't open; `error` says why.
+  "failed",
+])
+
+export const relayDatabasePublicStatusSchema = relayDatabasePublicSchema
+  .extend({
+    certificateExpiresAt: z.string().datetime().nullable(),
+    error: z.string().max(280).nullable(),
+    state: relayDatabasePublicStateSchema,
+  })
+  .strict()
+
+export type RelayDatabasePublicStatus = z.infer<
+  typeof relayDatabasePublicStatusSchema
+>
 
 export const relayManagedDatabaseSchema = z
   .object({
@@ -222,11 +322,12 @@ export const relayManagedDatabaseSchema = z
     image: z.string().min(1).max(512),
     internalPort: z.number().int().min(1).max(65_535),
     members: z.array(relayDatabaseMemberSchema),
-    // Relays before resource-limits-v1 report neither.
     limits: observedResourceLimitsSchema.default(NO_RESOURCE_LIMITS),
     /** The data volume's size when the Relay last measured it. */
     diskUsedBytes: z.number().int().nonnegative().nullable().default(null),
     name: relayDatabaseNameSchema,
+    /** Its public address and where opening it stands; null while private. */
+    public: relayDatabasePublicStatusSchema.nullable().default(null),
     observedState: z.enum([
       "provisioning",
       "starting",
@@ -236,22 +337,50 @@ export const relayManagedDatabaseSchema = z
     ]),
     /** Where its provisioning is, until the database exists. */
     provisioning: provisioningStateSchema.optional(),
-    shortId: z.string().regex(/^[a-f0-9]{8}$/u),
     /** When its container last started; null while it isn't running. */
     startedAt: z.string().datetime().nullable().default(null),
     status: z.string().min(1).max(280),
     supportsImportExport: z.boolean(),
+    /**
+     * The Brick it runs, by its ID. One made before databases ran Bricks is
+     * read as the Brick of its engine.
+     */
+    brickId: z.string().min(1).max(64).optional(),
+    // Which revision of its Brick's recipe it was made from.
+    brickRevision: z.number().int().min(1).optional(),
+    /**
+     * Its Brick's answers that aren't secret, such as its version, which a
+     * copy of it is made with.
+     */
+    variables: z
+      .record(
+        z.string().regex(/^[a-z][a-z0-9_]{0,47}$/u),
+        brickInputValueSchema
+      )
+      .default({}),
   })
   .strict()
 
+/**
+ * A database to create: the Brick it runs, with its answers, and the name
+ * and login Kiln gives it. Hearth reads the Brick from its catalog and
+ * sends it whole, as it does a game server's.
+ */
 export const relayCreateDatabaseSchema = z
   .object({
     databaseName: databaseNameFieldSchema,
-    engine: databaseEngineSchema,
     id: databaseIdSchema,
     name: relayDatabaseNameSchema,
     password: z.string().min(24).max(256),
+    recipe: brickSourceSchema,
+    recipeDefinition: brickRecipeSchema,
     username: databaseUsernameSchema,
+    variables: z
+      .record(
+        z.string().regex(/^[a-z][a-z0-9_]{0,47}$/u),
+        brickInputValueSchema
+      )
+      .default({}),
   })
   .strict()
 
@@ -261,20 +390,6 @@ export const relayPrepareDatabaseSchema = relayCreateDatabaseSchema.extend({
 
 export const relayProvisionDatabaseSchema = z
   .object({ databaseId: databaseIdSchema })
-  .strict()
-
-export const relayDatabaseActionSchema = z
-  .object({
-    action: z.enum(["start", "stop", "restart", "kill"]),
-    databaseId: databaseIdSchema,
-  })
-  .strict()
-
-export const relayDatabaseLimitsSchema = z
-  .object({
-    databaseId: databaseIdSchema,
-    limits: resourceLimitsInputSchema,
-  })
   .strict()
 
 export const relayDeleteDatabaseSchema = z
@@ -290,14 +405,24 @@ export const relayDeleteDatabaseSchema = z
  * the Relay refuses every change to it but its final backup and its
  * deletion; unfrozen, it is a resource like any other again.
  */
-export const relayResourceFreezeSchema = z
-  .object({
-    deletionId: z.uuid(),
-    id: z.string().regex(/^[a-f0-9]{40}$/u),
-    // A volume is a Kiln volume, by its ID; an App's own volumes go with it.
-    kind: z.enum(["app", "database", "instance", "volume"]),
-  })
-  .strict()
+export const relayResourceFreezeSchema = z.discriminatedUnion("kind", [
+  z
+    .object({
+      deletionId: z.uuid(),
+      id: instanceIdSchema,
+      kind: resourceTypeSchema,
+    })
+    .strict(),
+  // A volume is a Kiln volume, by its own 40-character ID; an App's own
+  // volumes go with it.
+  z
+    .object({
+      deletionId: z.uuid(),
+      id: z.string().regex(/^[a-f0-9]{40}$/u),
+      kind: z.literal("volume"),
+    })
+    .strict(),
+])
 
 export type RelayResourceFreeze = z.infer<typeof relayResourceFreezeSchema>
 
@@ -325,6 +450,16 @@ export const relayDatabaseNetworkSchema = z
     "A database can't connect to itself"
   )
 
+// Opens a database to the internet at a name and port, or closes it with
+// null. The Relay gets the name's certificate, gives it to the database, and
+// starts the gate that holds the port, refusing clients without TLS.
+export const relayDatabasePublicWriteSchema = z
+  .object({
+    databaseId: databaseIdSchema,
+    public: relayDatabasePublicSchema.nullable(),
+  })
+  .strict()
+
 // Hands the Relay the database connections Hearth kept in Apps' configs,
 // once per Relay. Repeating it changes nothing more: the Relay adds what it
 // doesn't have, for Apps and databases it still has.
@@ -334,7 +469,7 @@ export const relayDatabaseNetworkImportSchema = z
       .array(
         z
           .object({
-            appId: z.string().regex(/^[a-f0-9]{40}$/u),
+            appId: instanceIdSchema,
             databaseIds: z.array(databaseIdSchema).min(1).max(32),
           })
           .strict()
@@ -386,32 +521,28 @@ export const relayDatabaseContainerSchema = z
 
 export const relayDatabaseWipeSchema = relayDatabaseExportSchema
 
-export const relayStateDatabaseReadSchema = z
-  .object({ request: databaseReadRequestSchema })
-  .strict()
-
 export const relayDatabaseDataReadSchema = relayDatabaseExportSchema.extend({
   request: databaseReadRequestSchema,
 })
 
-// Database terminals live on the Relay: one session per person per database,
-// kept while any Hearth viewer is attached and for an idle timeout after.
-const databaseTerminalIdSchema = z.string().regex(/^[A-Za-z0-9_.-]{22,96}$/u)
-const databaseTerminalSizeShape = {
+// Terminals live on the Relay: one session per person per target, kept while
+// any Hearth viewer is attached and for an idle timeout after.
+const terminalIdSchema = z.string().regex(/^[A-Za-z0-9_.-]{22,96}$/u)
+const terminalSizeShape = {
   cols: z.number().int().min(10).max(500),
   rows: z.number().int().min(4).max(300),
 }
 
-export const databaseTerminalEndReasonSchema = z.enum([
+export const terminalEndReasonSchema = z.enum([
   // The client exited, for example after \q or exit.
   "exited",
-  // The database container stopped or restarted underneath the client.
-  "database-stopped",
+  // The container stopped or restarted underneath the client.
+  "stopped",
   // No viewer was attached for the idle timeout.
   "timed-out",
   // Someone asked for a fresh session.
   "restarted",
-  // The database is being deleted, which ends every session on it.
+  // What it runs in is being deleted, which ends every session on it.
   "deleting",
   // The client could not be started, as when the container has no shell, or
   // its connection failed.
@@ -420,32 +551,19 @@ export const databaseTerminalEndReasonSchema = z.enum([
 
 // Which page sets the session's size and is being typed in: the page the
 // output is for, another of the person's pages, or none yet.
-export const databaseTerminalControlSchema = z.enum(["self", "other", "none"])
+export const terminalControlSchema = z.enum(["self", "other", "none"])
 
-export const databaseTerminalEndSchema = z
+export const terminalEndSchema = z
   .object({
     at: z.string().datetime(),
-    reason: databaseTerminalEndReasonSchema,
+    reason: terminalEndReasonSchema,
   })
   .strict()
 
-export const relayDatabaseTerminalAttachSchema = relayDatabaseExportSchema
-  .extend({
-    ...databaseTerminalSizeShape,
-    // Chosen by Hearth per viewer; output for it is pushed to Hearth.
-    attachmentId: databaseTerminalIdSchema,
-    idleTimeoutMs: z
-      .number()
-      .int()
-      .min(60_000)
-      .max(24 * 60 * 60_000),
-  })
-  .strict()
-
-// Not strict, like the output pushes: a newer Relay may add fields.
-export const relayDatabaseTerminalAttachedSchema = z.object({
+// Not strict, like the output pushes.
+export const relayTerminalAttachedSchema = z.object({
   cols: z.number().int(),
-  control: databaseTerminalControlSchema,
+  control: terminalControlSchema,
   // The session's output so far, as the screen and scrollback a terminal
   // shows, ready to write into an empty terminal.
   snapshot: z.string(),
@@ -454,16 +572,12 @@ export const relayDatabaseTerminalAttachedSchema = z.object({
   // pushed again so the page receives it whole.
   offset: z.number().int().nonnegative(),
   // How the person's session before this one ended, if the Relay knows.
-  previous: databaseTerminalEndSchema.nullable(),
+  previous: terminalEndSchema.nullable(),
   rows: z.number().int(),
   // The state change the snapshot is in; pushes continue after it.
   seq: z.number().int().nonnegative(),
-  sessionId: databaseTerminalIdSchema,
+  sessionId: terminalIdSchema,
   startedAt: z.string().datetime(),
-  // The Relay answers the client's queries to the terminal (cursor position,
-  // device attributes, the colors `terminalColorQuery` reads), so pages
-  // don't. Older Relays leave them to the pages.
-  answersQueries: z.boolean().optional(),
 })
 
 // The colors Hearth's terminal shows, as `#rrggbb`: its 16 ANSI colors, and
@@ -550,55 +664,9 @@ function isTerminalColor(spec: string) {
   return /^#(?:[\da-f]{3}){1,4}$/.test(value)
 }
 
-export const relayDatabaseTerminalHeartbeatSchema = z
-  .object({ attachmentIds: z.array(databaseTerminalIdSchema).max(1_000) })
-  .strict()
-
-export const relayDatabaseTerminalDetachSchema = z
-  .object({ attachmentId: databaseTerminalIdSchema })
-  .strict()
-
-const databaseTerminalSessionShape = {
-  databaseId: databaseIdSchema,
-  sessionId: databaseTerminalIdSchema,
-}
-
-// Ends the person's session on a database; their pages attach to a new one.
-export const relayDatabaseTerminalRestartSchema = z
-  .object({ databaseId: databaseIdSchema })
-  .strict()
-
 // The most input one terminal write carries; pages split larger pastes.
-export const DATABASE_TERMINAL_WRITE_MAX_CHARACTERS = 64 * 1024
+export const TERMINAL_WRITE_MAX_CHARACTERS = 64 * 1024
 
-export const relayDatabaseTerminalWriteSchema = z
-  .object({
-    ...databaseTerminalSessionShape,
-    data: z.string().min(1).max(DATABASE_TERMINAL_WRITE_MAX_CHARACTERS),
-  })
-  .strict()
-
-// Makes a page the one in control, sized to its window. The page in control
-// claims again when its window resizes.
-export const relayDatabaseTerminalClaimSchema = z
-  .object({
-    ...databaseTerminalSessionShape,
-    ...databaseTerminalSizeShape,
-    attachmentId: databaseTerminalIdSchema,
-  })
-  .strict()
-
-// Host shells use the same session protocol as database and app terminals.
-export const relayHostTerminalAttachSchema =
-  relayDatabaseTerminalAttachSchema.omit({
-    databaseId: true,
-    password: true,
-    username: true,
-  })
-export const relayHostTerminalWriteSchema =
-  relayDatabaseTerminalWriteSchema.omit({ databaseId: true })
-export const relayHostTerminalClaimSchema =
-  relayDatabaseTerminalClaimSchema.omit({ databaseId: true })
 export const relayHostFilesSchema = z.object({
   // `mounting` while the Relay restarts itself with the host's filesystem.
   status: z.enum(["disabled", "unmounted", "mounting", "ready"]),
@@ -610,15 +678,20 @@ export const relayHostFilesSchema = z.object({
   mountError: z.string().nullable(),
 })
 export type RelayHostFiles = z.infer<typeof relayHostFilesSchema>
+// What asking the Relay to mount its host's filesystem did: `mounting` while
+// it restarts with it, `ready` when it was already mounted.
+export const relayHostFilesMountSchema = z.object({
+  status: z.enum(["mounting", "ready"]),
+})
+export type RelayHostFilesMount = z.infer<typeof relayHostFilesMountSchema>
 export const relayHostAccessSchema = z.object({
   terminal: z.boolean(),
   files: relayHostFilesSchema,
   /**
    * The Relay's data folder on its host, where its database and the bundled
-   * Traefik's files are, for opening them in its host files. Absent from
-   * older Relays.
+   * Traefik's files are, for opening them in its host files.
    */
-  dataDirectory: z.string().min(1).optional(),
+  dataDirectory: z.string().min(1),
 })
 
 // The node's desktop, as the Relay finds it (apps/relay/src/desktop.ts):
@@ -684,37 +757,17 @@ export const relayDesktopDetachSchema = z.object({
   ticket: relayDesktopTicketSchema,
 })
 
-// A Docker named volume on a Relay. Kiln manages two kinds, each with a
-// stable ID that names it to backups and deletion:
-//
-// - `kiln`: one Kiln made for Apps to share, named `kiln-<short ID>-<slug>`
-//   after its ID and the name it was made with. No App owns it; any App's
-//   configuration may mount it.
-// - `app`: one an App's Compose project declares, owned by that App. Its ID
-//   is `<App ID>/<name in the Compose file>`, which redeploys keep.
+// A Docker named volume on a Relay. A Kiln volume, kind `kiln`, is one Kiln
+// made, named `kiln-<short ID>-<slug>` after its ID and the name it was
+// made with, however it came to be: added in Hearth, kept by a Brick, or
+// declared in an App's Compose file, which its Relay points at the volume
+// when it deploys. No App owns one; any App may mount it, and its ID names
+// it to backups and deletion.
 //
 // The Relay's own data volume, kind `relay`, is the platform backup's and
 // has no ID.
 export const relayVolumeIdSchema = z.string().regex(/^[a-f0-9]{40}$/u)
-// The key a Compose file declares a volume under.
-export const composeVolumeNameSchema = z
-  .string()
-  .regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/u)
-  .max(128)
-const volumeAppIdSchema = z.string().regex(/^[a-f0-9]{40}$/u)
-export const appVolumeIdSchema = z
-  .string()
-  .regex(/^[a-f0-9]{40}\/[a-zA-Z0-9][a-zA-Z0-9_.-]*$/u)
-  .max(169)
-export const relayManagedVolumeIdSchema = z.union([
-  relayVolumeIdSchema,
-  appVolumeIdSchema,
-])
-/** The ID of the volume an App's Compose project declares under `name`. */
-export function appVolumeId(appId: string, name: string): string {
-  return `${appId}/${name}`
-}
-export const RELAY_VOLUME_NAME_MAX_LENGTH = 64
+const volumeAppIdSchema = instanceIdSchema
 export const relayVolumeNameSchema = z
   .string()
   .trim()
@@ -735,25 +788,22 @@ export const relayVolumeMountSchema = z.object({
 // or one of its containers mounts it now.
 export const relayVolumeUserSchema = z.object({
   appId: volumeAppIdSchema,
+  // The key the App's Compose file declares the volume under, when it is
+  // the volume Kiln keeps for that key; null for any other use of it.
+  composeKey: z.string().nullable(),
   configured: z.boolean(),
   mounted: z.boolean(),
 })
 export const relayVolumeSchema = z.object({
   createdAt: z.string().nullable(),
   dockerName: z.string().min(1),
-  // Null for the Relay's own data volume, and for a volume an App's project
-  // made under a name another of its volumes now holds, such as after the
-  // Compose file renamed it.
-  id: relayManagedVolumeIdSchema.nullable(),
-  kind: z.enum(["app", "kiln", "relay"]),
+  // Null for the Relay's own data volume.
+  id: relayVolumeIdSchema.nullable(),
+  kind: z.enum(["kiln", "relay"]),
   // Where its files are on the host.
   mountpoint: z.string().nullable(),
   mounts: z.array(relayVolumeMountSchema),
   name: z.string(),
-  // The App whose Compose project made it, and the name it has there.
-  owner: z
-    .object({ appId: volumeAppIdSchema, volume: composeVolumeNameSchema })
-    .nullable(),
   // Null until Docker has measured it.
   sizeBytes: z.number().int().nonnegative().nullable(),
   users: z.array(relayVolumeUserSchema),
@@ -783,9 +833,36 @@ export const relayVolumesSchema = z.object({
     ready: z.boolean(),
     reason: z.string().nullable(),
   }),
+  // Kiln volumes Apps name, in a configuration or a Compose file, that
+  // the Relay doesn't have: data a backup of the App would leave out.
+  missing: z.array(
+    z.object({ appId: volumeAppIdSchema, volumeId: relayVolumeIdSchema })
+  ),
   uncovered: z.array(relayUncoveredMountSchema),
   volumes: z.array(relayVolumeSchema),
 })
+/**
+ * The volumes an App's backup takes with it: every Kiln volume it uses,
+ * whichever other Apps use that one too.
+ */
+export function appBackupVolumes<
+  Volume extends Pick<
+    z.infer<typeof relayVolumeSchema>,
+    "id" | "kind" | "users"
+  >,
+>(
+  appId: string,
+  volumes: ReadonlyArray<Volume>
+): Array<Volume & { id: string }> {
+  return volumes.flatMap((volume) =>
+    volume.id !== null &&
+    volume.kind === "kiln" &&
+    volume.users.some((user) => user.appId === appId)
+      ? [{ ...volume, id: volume.id }]
+      : []
+  )
+}
+
 // The part of a volume's Docker name its name gives: lowercase letters,
 // digits, and dashes, as Docker allows.
 export function relayVolumeSlug(name: string): string {
@@ -894,28 +971,40 @@ export type RelayUncoveredMount = z.infer<typeof relayUncoveredMountSchema>
 // Relay to Hearth: output for one attachment, in order. `ended` arrives with
 // the session's last output. Not strict: a Relay newer than its Hearth may
 // send fields this Hearth doesn't know yet.
-export const hearthDatabaseTerminalOutputSchema = z.object({
-  attachmentId: databaseTerminalIdSchema,
+export const hearthTerminalOutputSchema = z.object({
+  attachmentId: terminalIdSchema,
   // The session's size this output is shown at.
   cols: z.number().int().min(10).max(500),
-  control: databaseTerminalControlSchema,
+  control: terminalControlSchema,
   // Raw terminal bytes, base64 encoded; chunks may split characters.
   data: z.string(),
-  ended: databaseTerminalEndSchema.nullable(),
+  ended: terminalEndSchema.nullable(),
   offset: z.number().int().nonnegative(),
   rows: z.number().int().min(4).max(300),
   // Numbers each change to size and control, in order. A page knows its
   // claim took effect once it sees the number the claim returned.
   seq: z.number().int().nonnegative(),
-  sessionId: databaseTerminalIdSchema,
+  sessionId: terminalIdSchema,
 })
 
 // Apps run any container workload: a Docker image, a Dockerfile, or a
 // Compose project. Hearth keeps each app's configuration; the Relay deploys
 // it and reports the containers it finds by their labels.
-export const appIdSchema = z.string().regex(/^[a-f0-9]{40}$/u)
+export const appIdSchema = instanceIdSchema
 
 export const appNameSchema = relayDatabaseNameSchema
+
+// The volumes an App's Compose file will find under these keys, made before
+// its first deployment and named as the App's: what a copy of an App is
+// given to be filled before it ever runs.
+export const relayAppVolumesKeepSchema = z.strictObject({
+  appId: volumeAppIdSchema,
+  keys: z.array(z.string().min(1).max(255)).max(32),
+  name: appNameSchema,
+})
+export const relayAppVolumesKeptSchema = z.array(
+  z.strictObject({ id: relayVolumeIdSchema, key: z.string() })
+)
 
 // GitHub builds a Dockerfile or runs a Compose file from a repository. Hearth
 // keeps which repository; the Relay gets the commit to deploy with each
@@ -928,6 +1017,12 @@ export const appSourceTypeSchema = z.enum([
 ])
 
 export const appGitHubBuildSchema = z.enum(["dockerfile", "compose"])
+
+/** Where a repository's file of each kind is when no one says. */
+export const appGitHubBuildPaths = {
+  compose: "compose.yaml",
+  dockerfile: "Dockerfile",
+} as const satisfies Record<z.infer<typeof appGitHubBuildSchema>, string>
 
 // A file in a repository, from its root: no leading slash, no `..`.
 export const appRepositoryPathSchema = z
@@ -947,10 +1042,16 @@ export const appRepositoryPathSchema = z
     "Use a path inside the repository, like Dockerfile or deploy/compose.yaml"
   )
 
-// owner/name, as GitHub spells them.
 export const githubRepositoryNameSchema = z
   .string()
-  .regex(/^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}$/u)
+  .regex(GITHUB_REPOSITORY_NAME_PATTERN)
+
+export const githubBranchNameSchema = z
+  .string()
+  .trim()
+  .min(1, "Choose a branch")
+  .max(255)
+  .refine((branch) => !branch.includes(".."), "Invalid branch name")
 
 export const gitCommitShaSchema = z.string().regex(/^[a-f0-9]{40}$/u)
 
@@ -966,6 +1067,9 @@ export const relayAppGitHubCheckoutSchema = z
     token: z.string().min(1).max(1_024),
   })
   .strict()
+
+/** How many ports one App publishes at most. */
+export const MAXIMUM_APP_PORTS = 32
 
 export const appPortSchema = z
   .object({
@@ -1052,15 +1156,22 @@ export const appMountsSchema = z
 export const appConfigSchema = z
   .object({
     // Replaces the image's command, for images and Dockerfiles.
-    command: z.string().max(4_000),
+    command: z.string().max(APP_COMMAND_MAX_LENGTH),
     compose: z.string().max(400_000),
     dockerfile: z.string().max(200_000),
     // KEY=VALUE lines, as in an env file.
     environment: z.string().max(65_536),
-    image: z.string().trim().max(512),
+    // How its container is checked, for images and Dockerfiles: a command
+    // run in it with its shell, which succeeds once the App is ready. It
+    // takes the place of a health check the image has. A Compose project
+    // says each service's in its own file.
+    healthcheck: z
+      .strictObject({ command: z.string().min(1).max(2_048) })
+      .optional(),
+    image: z.string().trim().max(APP_IMAGE_MAX_LENGTH),
     // Configs saved before mounts have none.
     mounts: appMountsSchema.default([]),
-    ports: z.array(appPortSchema).max(32),
+    ports: z.array(appPortSchema).max(MAXIMUM_APP_PORTS),
     serviceLimits: appServiceLimitsSchema.default({}),
     sourceType: appSourceTypeSchema,
   })
@@ -1097,13 +1208,15 @@ export const relayAppContainerMountSchema = z.object({
 export const relayAppContainerSchema = z.object({
   createdAt: z.string().datetime().nullable(),
   exitCode: z.number().int().nullable(),
+  // The TCP ports it says it listens on, published on the Relay or not.
+  exposedPorts: z.array(z.number().int().min(1).max(65_535)).default([]),
   id: z.string().min(1),
   image: z.string(),
   labels: z.record(z.string(), z.string()),
-  // The memory and CPU it runs with. Absent from older Relays.
-  limits: observedResourceLimitsSchema.optional(),
-  // What it mounts. Absent from older Relays.
-  mounts: z.array(relayAppContainerMountSchema).optional(),
+  // The memory and CPU it runs with.
+  limits: observedResourceLimitsSchema,
+  // What it mounts.
+  mounts: z.array(relayAppContainerMountSchema),
   name: z.string().min(1),
   networks: z.array(z.string()),
   ports: z.array(appPortSchema),
@@ -1152,7 +1265,6 @@ export const relayAppSchema = z.object({
   provisioning: provisioningStateSchema.optional(),
   // Databases the Relay keeps it connected to, joined on every deploy.
   savedDatabaseIds: z.array(databaseIdSchema),
-  shortId: z.string().regex(/^[a-f0-9]{8}$/u),
   status: z.string().min(1).max(280),
 })
 
@@ -1175,9 +1287,23 @@ export const relayProvisionAppSchema = z.object({ appId: appIdSchema }).strict()
 /** A manifest digest, as registries name an image's exact content. */
 export const imageDigestSchema = z.string().regex(/^sha256:[a-f0-9]{64}$/u)
 
+// The Brick an instance was installed from, and which revision of it:
+// what Hearth compares with the catalog's to offer a newer recipe.
+export const relayInstalledBrickSchema = z.object({
+  revision: z.number().int().min(1),
+  source: brickSourceSchema,
+})
+
 export const relayDeployAppSchema = z
   .object({
+    /** Private App networks granted by Hearth when installing a group. */
+    peers: z.array(instanceIdSchema).max(15).optional(),
+    storageGateway: z.literal(true).optional(),
     appId: appIdSchema,
+    // The Brick its configuration was made from, for an App that follows
+    // one. The Relay keeps it on the containers it deploys, to say which
+    // revision runs.
+    brick: relayInstalledBrickSchema.optional(),
     config: appConfigSchema,
     // Required when the config's source is GitHub.
     github: relayAppGitHubCheckoutSchema.optional(),
@@ -1190,125 +1316,140 @@ export const relayDeployAppSchema = z
   })
   .strict()
 
-// What image apps' tags name in their registries now, against the images
-// their containers run. Each app names the image its saved config deploys.
-export const relayAppImageCheckSchema = z
+/**
+ * Deploying an instance again: one request for every kind, which names the
+ * kind beside its ID. A game server and a database deploy as they are set
+ * up, under the deployment Hearth recorded, which names its log on the
+ * Relay. An App's configuration is Hearth's, so its deploy carries what it
+ * deploys.
+ */
+export const relayDeployInstanceSchema = z.discriminatedUnion("kind", [
+  z
+    .object({
+      deploymentId: z.uuid(),
+      id: instanceIdSchema,
+      kind: z.literal("instance"),
+    })
+    .strict(),
+  z
+    .object({
+      deploymentId: z.uuid(),
+      id: instanceIdSchema,
+      kind: z.literal("database"),
+      // A newer revision of its Brick to install with the deploy, in place
+      // of deploying it again as it is.
+      recipe: brickSourceSchema.optional(),
+      recipeDefinition: brickRecipeSchema.optional(),
+      // Answers it takes in place of those it has, with that revision: its
+      // version, as its Kiln file moves it to another. None secret.
+      variables: brickInputValuesSchema.optional(),
+    })
+    .strict()
+    .refine(
+      (deploy) => deploy.variables === undefined || deploy.recipeDefinition,
+      "New answers come with the revision of its Brick they answer"
+    ),
+  relayDeployAppSchema
+    .omit({ appId: true })
+    .extend({ id: appIdSchema, kind: z.literal("app") })
+    .strict(),
+  // Its two containers made again from their images, pulled anew.
+  z
+    .object({
+      deploymentId: z.uuid(),
+      id: instanceIdSchema,
+      kind: z.literal("tunnel"),
+    })
+    .strict(),
+])
+
+// Asks what each of these instances' image tags name now, against what
+// their containers run. One kind a request, since reading each kind is its
+// own permission.
+export const relayInstanceImageCheckSchema = z
   .object({
-    apps: z
+    instances: z
       .array(
         z
           .object({
-            appId: appIdSchema,
-            image: z.string().trim().min(1).max(512),
+            id: instanceIdSchema,
+            // An App's image as its config names it, which may have changed
+            // since it deployed. A game server and a database run what
+            // their container was made from, which the Relay reads itself.
+            image: z.string().trim().min(1).max(512).optional(),
           })
           .strict()
       )
       .min(1)
       .max(16),
+    kind: resourceTypeSchema,
   })
   .strict()
 
-export const relayAppImageCheckResultSchema = z.discriminatedUnion("status", [
-  // The tag's digest now, and the digest the app runs: the one it
-  // deployed, or for a container deployed before Kiln labelled that, the
-  // digests its image was pulled as.
-  z.object({
-    appId: appIdSchema,
-    latestDigest: imageDigestSchema,
-    runningDigests: z.array(imageDigestSchema),
-    status: z.literal("checked"),
-  }),
-  // The app's container runs another image than the one named, as when
-  // its config changed since it deployed.
-  z.object({ appId: appIdSchema, status: z.literal("changed") }),
-  z.object({ appId: appIdSchema, status: z.literal("not_deployed") }),
-  // A deployment is running; its outcome decides what runs.
-  z.object({ appId: appIdSchema, status: z.literal("deploying") }),
-  z.object({
-    appId: appIdSchema,
-    error: z.string().max(500),
-    status: z.literal("error"),
-  }),
-])
+// Said with every answer, whatever the image check found.
+const installedBrick = { brick: relayInstalledBrickSchema.optional() }
 
-export const relayAppImageCheckResultsSchema = z.array(
-  relayAppImageCheckResultSchema
+export const relayInstanceImageCheckResultSchema = z.discriminatedUnion(
+  "status",
+  [
+    // The image it runs by tag, that tag's digest now, and the digest it
+    // runs: the one it deployed, or for a container Kiln didn't label with
+    // one, the digests its image was pulled as.
+    z.object({
+      ...installedBrick,
+      id: instanceIdSchema,
+      image: z.string().min(1).max(512),
+      latestDigest: imageDigestSchema,
+      runningDigests: z.array(imageDigestSchema),
+      status: z.literal("checked"),
+    }),
+    // Its container runs another image than the one named, as when an
+    // App's config changed since it deployed.
+    z.object({
+      ...installedBrick,
+      id: instanceIdSchema,
+      status: z.literal("changed"),
+    }),
+    z.object({
+      ...installedBrick,
+      id: instanceIdSchema,
+      status: z.literal("not_deployed"),
+    }),
+    // A deployment is running; its outcome decides what runs.
+    z.object({
+      ...installedBrick,
+      id: instanceIdSchema,
+      status: z.literal("deploying"),
+    }),
+    // It names a digest, which never moves, or no image at all: an App
+    // built from a Dockerfile, or run as a Compose project.
+    z.object({
+      ...installedBrick,
+      id: instanceIdSchema,
+      status: z.literal("pinned"),
+    }),
+    z.object({
+      ...installedBrick,
+      error: z.string().max(500),
+      id: instanceIdSchema,
+      status: z.literal("error"),
+    }),
+  ]
 )
 
-// One of the app's recent deployments, with its log: the running one, or one
-// the Relay kept.
-export const relayAppDeploymentReadSchema = z
-  .object({ appId: appIdSchema, deploymentId: z.string().min(1).max(64) })
-  .strict()
+export const relayInstanceImageCheckResultsSchema = z.array(
+  relayInstanceImageCheckResultSchema
+)
 
 /** Stops an App's running deployment, as before it's deleted. */
 export const relayAppDeploymentAbortSchema = z
   .object({ appId: appIdSchema })
   .strict()
 
-export const relayAppLimitsSchema = z
-  .object({
-    appId: appIdSchema,
-    serviceLimits: appServiceLimitsSchema,
-  })
-  .strict()
-
-export const relayAppActionSchema = z
-  .object({
-    action: z.enum(["start", "stop", "restart", "kill"]),
-    appId: appIdSchema,
-  })
-  .strict()
-
 export const relayDeleteAppSchema = z
   .object({
     appId: appIdSchema,
     deleteData: z.boolean().default(true),
-    // The App's own volumes its deletion may take, by ID: those it planned
-    // to, and backed up if asked. Any other stays. Left out, every volume
-    // only the App's own Compose projects made and nothing mounts goes.
-    volumeIds: z.array(appVolumeIdSchema).max(256).optional(),
-  })
-  .strict()
-
-// App terminals are full shells in one of the app's services, sessions kept
-// like a database's: one per person per service.
-const appTerminalTargetShape = {
-  appId: appIdSchema,
-  service: appServiceNameSchema,
-}
-
-export const relayAppTerminalAttachSchema = z
-  .object({
-    ...appTerminalTargetShape,
-    ...databaseTerminalSizeShape,
-    attachmentId: databaseTerminalIdSchema,
-    idleTimeoutMs: z
-      .number()
-      .int()
-      .min(60_000)
-      .max(24 * 60 * 60_000),
-  })
-  .strict()
-
-export const relayAppTerminalRestartSchema = z
-  .object(appTerminalTargetShape)
-  .strict()
-
-export const relayAppTerminalWriteSchema = z
-  .object({
-    ...appTerminalTargetShape,
-    data: z.string().min(1).max(DATABASE_TERMINAL_WRITE_MAX_CHARACTERS),
-    sessionId: databaseTerminalIdSchema,
-  })
-  .strict()
-
-export const relayAppTerminalClaimSchema = z
-  .object({
-    ...appTerminalTargetShape,
-    ...databaseTerminalSizeShape,
-    attachmentId: databaseTerminalIdSchema,
-    sessionId: databaseTerminalIdSchema,
   })
   .strict()
 
@@ -1323,145 +1464,13 @@ export const BRICK_INSTANCE_NAME_SUFFIX = " Server"
 export const RECOMMENDED_MAXIMUM_BRICK_ID_LENGTH =
   MAXIMUM_INSTANCE_NAME_LENGTH - BRICK_INSTANCE_NAME_SUFFIX.length
 
-export const brickIdSchema = z.string().regex(/^[a-z0-9][a-z0-9.-]{0,63}$/u)
-
 export function brickIdExceedsRecommendedLength(id: string): boolean {
   return id.length > RECOMMENDED_MAXIMUM_BRICK_ID_LENGTH
 }
 
-export const brickVariableValueSchema = z.union([
-  z.string().max(8_192),
-  z.number().finite(),
-  z.boolean(),
-])
+// A v1 variable's value and a v2 input's are the same thing.
+export const brickVariableValueSchema = brickInputValueSchema
 
-export const brickVariableSchema = z
-  .object({
-    type: z.enum(["string", "number", "boolean"]),
-    label: z.string().min(1).max(80),
-    description: z.string().min(1).max(280),
-    required: z.boolean(),
-    sensitive: z.boolean().default(false),
-    default: brickVariableValueSchema.optional(),
-    options: z.array(brickVariableValueSchema).min(1).max(64).optional(),
-    rules: z
-      .object({
-        pattern: z.string().max(512).optional(),
-        min: z.number().finite().optional(),
-        max: z.number().finite().optional(),
-        minLength: z.number().int().min(0).max(8_192).optional(),
-        maxLength: z.number().int().min(1).max(8_192).optional(),
-      })
-      .strict()
-      .optional(),
-  })
-  .strict()
-
-export const brickReadinessSchema = z
-  .object({
-    logs: z.array(z.string().trim().min(1).max(256)).min(1).max(8),
-  })
-  .strict()
-
-export const brickConsoleSchema = z
-  .object({
-    stopCommands: z.array(z.string().trim().min(1).max(128)).min(1).max(8),
-  })
-  .strict()
-
-export const brickRecipeSchema = z
-  .object({
-    format: z.literal("kiln.brick/v1"),
-    metadata: z
-      .object({
-        id: brickIdSchema,
-        name: z.string().min(1).max(80),
-        description: z.string().min(1).max(280),
-        game: z.string().min(1).max(80),
-        author: z.string().min(1).max(80),
-        icon: z.string().trim().min(1).max(2_048).optional(),
-        color: z
-          .string()
-          .regex(/^#[\da-f]{6}$/iu, "Brick colors must use #rrggbb")
-          .optional(),
-        documentation: z.url().max(2_048).optional(),
-        tags: z
-          .array(z.string().regex(/^[a-z0-9][a-z0-9-]{0,31}$/u))
-          .max(12)
-          .optional(),
-      })
-      .strict(),
-    variables: z.record(
-      z.string().regex(/^[a-z][a-z0-9_]{0,47}$/u),
-      brickVariableSchema
-    ),
-    runtime: z
-      .object({
-        image: z.string().min(1).max(512),
-        name: z.string().min(1).max(80),
-        environment: z.record(
-          z.string().regex(/^[A-Z_][A-Z0-9_]*$/u),
-          z.string().max(8_192)
-        ),
-        entrypoint: z.array(z.string().max(2_048)).max(32).optional(),
-        command: z.array(z.string().max(2_048)).max(64).optional(),
-        workingDirectory: z.string().startsWith("/").max(256).optional(),
-        stopSignal: z
-          .string()
-          .regex(/^SIG[A-Z0-9]+$/u)
-          .optional(),
-        user: z
-          .string()
-          .regex(/^[0-9]+(?::[0-9]+)?$/u)
-          .optional(),
-        resources: z
-          .object({
-            memory: z.string().min(1).max(128),
-            memoryReservation: z.string().min(1).max(128).optional(),
-            pids: z.number().int().min(16).max(32_768).default(512),
-          })
-          .strict(),
-        storage: z
-          .object({ mount: z.string().startsWith("/").max(256) })
-          .strict(),
-      })
-      .strict(),
-    readiness: brickReadinessSchema.optional(),
-    console: brickConsoleSchema.optional(),
-    network: z
-      .object({
-        mode: z.enum(["minecraft-backend", "direct"]),
-        primaryPort: z.string().regex(/^[a-z][a-z0-9-]{0,31}$/u),
-        supportsSrv: z.boolean().default(false),
-        hostname: z.string().min(1).max(256).optional(),
-        ports: z
-          .array(
-            z
-              .object({
-                name: z.string().regex(/^[a-z][a-z0-9-]{0,31}$/u),
-                container: z.number().int().min(1).max(65_535),
-                protocol: z.enum(["tcp", "udp", "both"]),
-                host: z.number().int().min(1).max(65_535).optional(),
-              })
-              .strict()
-          )
-          .min(1)
-          .max(16),
-      })
-      .strict(),
-    constraints: z
-      .object({
-        architectures: z
-          .array(z.enum(["amd64", "arm64"]))
-          .min(1)
-          .optional(),
-      })
-      .strict()
-      .default({}),
-  })
-  .strict()
-
-export const brickSourceSchema = z.string().trim().url().max(2_048)
 export const relayInstanceNameSchema = z
   .string()
   .trim()
@@ -1499,84 +1508,13 @@ export function relayDiskAllocationAvailableBytes(
   return Math.max(remainingBytes, currentLimitBytes)
 }
 
-export const brickSchema = brickRecipeSchema.extend({
-  iconSvg: z
-    .string()
-    .max(64 * 1024)
-    .optional(),
-  source: brickSourceSchema,
-})
-
-export const builtinTailscaleBrickId = "tailscale"
-export const builtinTailscaleBrickSource =
-  "https://kiln.site/bricks/builtin/tailscale"
-export const builtinTailscaleBrick = brickSchema.parse({
-  format: "kiln.brick/v1",
-  metadata: {
-    id: builtinTailscaleBrickId,
-    name: "Tailscale",
-    description: "Private tailnet access for servers managed by Kiln.",
-    game: "Networking",
-    author: "Kiln",
-    tags: ["networking", "private"],
-  },
-  variables: {
-    domain: {
-      type: "string",
-      label: "Private domain",
-      description: "Domain used for private server names.",
-      required: true,
-      sensitive: false,
-      default: "test",
-    },
-  },
-  runtime: {
-    image: "tailscale/tailscale:stable",
-    name: "Tailscale",
-    environment: {},
-    resources: {
-      memory: "64m",
-      memoryReservation: "16m",
-      pids: 128,
-    },
-    storage: { mount: "/config" },
-  },
-  network: {
-    mode: "direct",
-    primaryPort: "dns-tcp",
-    ports: [
-      { name: "dns-tcp", container: 53, protocol: "tcp" },
-      { name: "dns-udp", container: 53, protocol: "udp" },
-    ],
-  },
-  constraints: {},
-  source: builtinTailscaleBrickSource,
-})
-
 export const brickVariableValuesSchema = z.record(
   z.string().regex(/^[a-z][a-z0-9_]{0,47}$/u),
   brickVariableValueSchema
 )
 
-export const relayInstanceTailscaleSchema = z
-  .object({
-    enabled: z.boolean().default(false),
-    subdomain: relayTailscaleSubdomainSchema.optional(),
-  })
-  .strict()
-  .superRefine((value, context) => {
-    if (value.enabled && !value.subdomain) {
-      context.addIssue({
-        code: "custom",
-        message: "Enter a Tailscale subdomain",
-        path: ["subdomain"],
-      })
-    }
-  })
-
 export const relayCreateInstanceSchema = z.object({
-  // Hearth sends `limits` to Relays with `resource-limits-v1`, and
-  // `diskLimitBytes` alone to older ones.
+  // The disk limit when `limits` names none.
   diskLimitBytes: relayRequestedDiskLimitBytesSchema.default(
     DEFAULT_INSTANCE_DISK_LIMIT_BYTES
   ),
@@ -1584,28 +1522,68 @@ export const relayCreateInstanceSchema = z.object({
   name: relayInstanceNameSchema.optional(),
   recipe: brickSourceSchema,
   recipeDefinition: brickRecipeSchema.optional(),
-  tailscale: relayInstanceTailscaleSchema
-    .default({ enabled: false })
-    .optional(),
   variables: brickVariableValuesSchema,
   start: z.boolean().default(true),
 })
 
 export const relayPrepareInstanceSchema = relayCreateInstanceSchema.extend({
   idempotencyKey: z.uuid(),
-  instanceId: z.string().regex(/^[a-f0-9]{40}$/u),
+  instanceId: instanceIdSchema,
 })
 
 export const relayProvisionInstanceSchema = z.object({
-  instanceId: z.string().regex(/^[a-f0-9]{40}$/u),
+  instanceId: instanceIdSchema,
 })
 
-export const relayInstanceLimitsWriteSchema = z
+// Claiming a game server's provisioning names the deployment Hearth
+// recorded its install as, which names the install's log on the Relay.
+export const relayClaimInstanceProvisioningSchema =
+  relayProvisionInstanceSchema.extend({ deploymentId: z.uuid() })
+
+// The ID a deployment's log goes by on its Relay: the one Hearth gave a
+// game server's or a database's, or the one the Relay gave an App's. It
+// names the log's file, so it is only ever letters, digits and dashes.
+export const relayDeploymentIdSchema = z.string().regex(/^[0-9A-Za-z-]{1,64}$/u)
+
+// One of an instance's recent deployments, with its log, for every kind:
+// the running one, or one the Relay kept.
+export const relayDeploymentReadSchema = z
   .object({
-    instanceId: z.string().regex(/^[a-f0-9]{40}$/u),
-    limits: resourceLimitsSchema,
+    deploymentId: relayDeploymentIdSchema,
+    id: instanceIdSchema,
+    kind: hostedScopeTypeSchema,
   })
   .strict()
+
+/**
+ * Changing an instance's resource limits: one request for every kind, which
+ * names the kind beside its ID. A game server's are what it will have,
+ * whole, from its next restart; a database's are the ones that change; an
+ * App's are each service's.
+ */
+export const relayInstanceLimitsWriteSchema = z.discriminatedUnion("kind", [
+  z
+    .object({
+      id: instanceIdSchema,
+      kind: z.literal("instance"),
+      limits: resourceLimitsSchema,
+    })
+    .strict(),
+  z
+    .object({
+      id: databaseIdSchema,
+      kind: z.literal("database"),
+      limits: resourceLimitsInputSchema,
+    })
+    .strict(),
+  z
+    .object({
+      id: appIdSchema,
+      kind: z.literal("app"),
+      serviceLimits: appServiceLimitsSchema,
+    })
+    .strict(),
+])
 
 export const relayUpdateInstanceStartupSchema = z
   .object({
@@ -1613,13 +1591,14 @@ export const relayUpdateInstanceStartupSchema = z
     limits: resourceLimitsInputSchema.optional(),
     recipe: brickSourceSchema.optional(),
     recipeDefinition: brickRecipeSchema.optional(),
-    reinstall: z.boolean().optional(),
-    tailscale: relayInstanceTailscaleSchema.optional(),
+    // The deployment Hearth recorded a change of Brick as, which names its
+    // log on the Relay. Absent for other startup changes.
+    deploymentId: z.uuid().optional(),
     variables: brickVariableValuesSchema.optional(),
     start: z.boolean().default(true),
   })
   .superRefine((value, context) => {
-    if (value.reinstall !== true && value.variables === undefined) {
+    if (value.variables === undefined) {
       context.addIssue({
         code: "custom",
         message: "Enter startup variables",
@@ -1628,113 +1607,88 @@ export const relayUpdateInstanceStartupSchema = z
     }
   })
 
-export const relayTailscaleSettingsSchema = z
-  .object({
-    dnsPort: z.number().int().min(1).max(65_535).default(53),
-    domain: relayTailscaleDomainSchema,
-    hostname: relayTailscaleHostnameSchema,
-  })
-  .strip()
+export const relayTailscaleAuthKeySchema = z
+  .string()
+  .trim()
+  .min(16)
+  .max(512)
+  .regex(/^tskey-[A-Za-z0-9?=_-]+$/u, "Enter a Tailscale auth key")
 
-export const relayTailscaleInstallSchema = z
-  .object({
-    authKey: z
-      .string()
-      .trim()
-      .min(16)
-      .max(512)
-      .regex(/^tskey-[A-Za-z0-9?=_-]+$/u, "Enter a Tailscale auth key"),
-  })
-  .strict()
+export const tunnelIdSchema = instanceIdSchema
 
-export const relayTailscaleStackIdSchema = z.string().regex(/^[a-f0-9]{40}$/u)
+export const MAXIMUM_TUNNEL_BINDINGS = 245
 
-export const MAXIMUM_TAILSCALE_STACK_BINDINGS = 245
-
-export const relayTailscaleStackBindingInputSchema = z
+export const tunnelBindingInputSchema = z
   .object({
     enabled: z.boolean().default(true),
-    hostname: relayTailscaleSubdomainSchema,
     // A game server, an App's service, or a database (see
     // `tailscaleMemberIdSchema`).
     memberId: tailscaleMemberIdSchema,
   })
   .strict()
 
-export const relayTailscaleStackApplySchema = z
+/**
+ * The Brick a tunnel was made from, as its Relay keeps it: which it is, and
+ * the images it runs, resolved when it was made. One made before tunnels
+ * ran Bricks reads as Kiln's `tailscale` Brick, with no source.
+ */
+export const tunnelBrickRecordSchema = z
   .object({
-    authKey: relayTailscaleInstallSchema.shape.authKey.optional(),
-    bindings: z
-      .array(relayTailscaleStackBindingInputSchema)
-      .max(MAXIMUM_TAILSCALE_STACK_BINDINGS),
-    domain: relayTailscaleDomainSchema,
-    hostname: relayTailscaleHostnameSchema,
-    id: relayTailscaleStackIdSchema,
-    name: relayInstanceNameSchema,
+    id: brickIdSchema,
+    images: z
+      .object({
+        dns: z.string().min(1).max(512),
+        tailscale: z.string().min(1).max(512),
+      })
+      .strict(),
+    revision: z.number().int().min(1),
+    source: brickSourceSchema.nullable(),
   })
   .strict()
 
-export const relayTailscaleStackDnsRecordSchema = z
+export const tunnelApplySchema = z
+  .object({
+    authKey: relayTailscaleAuthKeySchema.optional(),
+    // The Brick it is made from, given when it is made: a tunnel keeps the
+    // one it was made from.
+    brick: z
+      .object({ definition: brickRecipeSchema, source: brickSourceSchema })
+      .strict()
+      .optional(),
+    bindings: z.array(tunnelBindingInputSchema).max(MAXIMUM_TUNNEL_BINDINGS),
+    // Its tailnet's TLDs, which its CoreDNS answers for.
+    domains: z.array(relayTailscaleDomainSchema).min(1).max(16),
+    hostname: relayTailscaleHostnameSchema,
+    id: tunnelIdSchema,
+    name: relayInstanceNameSchema,
+    // The tailnet it is one of: its Tailscale account's tunnels.
+    tailnetId: instanceIdSchema,
+  })
+  .strict()
+
+// One of a member's names in its tailnet, whole, and the address it has
+// on the tunnel that answers for it.
+export const tunnelDnsRecordSchema = z
   .object({
     address: z.ipv4(),
-    hostname: relayTailscaleSubdomainSchema,
+    name: tunnelNameSchema,
   })
   .strict()
 
-export const relayTailscaleStackDnsSchema = z
+export const tunnelDnsSchema = z
   .object({
-    id: relayTailscaleStackIdSchema,
-    records: z.array(relayTailscaleStackDnsRecordSchema).max(4_096),
+    id: tunnelIdSchema,
+    records: z.array(tunnelDnsRecordSchema).max(4_096),
   })
   .strict()
 
-export const relayTailscaleStackRemoveSchema = z
+export const tunnelRemoveSchema = z
   .object({
     controlPlaneDeviceRemoved: z.boolean().default(false),
-    id: relayTailscaleStackIdSchema,
+    id: tunnelIdSchema,
     mode: z.enum(["prepare", "commit", "rollback"]).default("commit"),
   })
   .strict()
-
-export const relayTailscaleStatusSchema = z
-  .object({
-    connected: z.boolean(),
-    coreDnsRunning: z.boolean(),
-    dnsAddress: z.string().nullable(),
-    installed: z.boolean(),
-    ipv4Address: z.ipv4().nullable(),
-    ipv6Address: z.ipv6().nullable(),
-    message: z.string().nullable(),
-    state: z.enum([
-      "not-installed",
-      "stopped",
-      "connecting",
-      "connected",
-      "error",
-    ]),
-  })
-  .strict()
-
-export const relayTailscaleOverviewSchema = z
-  .object({
-    settings: relayTailscaleSettingsSchema.nullable(),
-    status: relayTailscaleStatusSchema,
-  })
-  .strict()
-
-export const relayNetworkingSchema = z.object({
-  enabled: z.boolean(),
-  domain: z
-    .string()
-    .trim()
-    .min(1)
-    .max(120)
-    .regex(
-      /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/u
-    ),
-  address: z.union([z.ipv4(), z.ipv6()]),
-  dnsPort: z.number().int().min(1).max(65_535).default(53),
-})
 
 export const relayProxyModeSchema = z.enum([
   "none",
@@ -1861,11 +1815,14 @@ export const relayInstanceWebRouteIdSchema = z.union([
 ])
 
 // A label shown beside the hostname. Empty when the route has none.
-export const relayInstanceWebRouteNameSchema = z.string().trim().max(32)
+export const relayInstanceWebRouteNameSchema = z
+  .string()
+  .trim()
+  .max(WEB_ROUTE_NAME_MAX_LENGTH)
 
 // Whether the hostname's www counterpart (www.example.com for example.com,
 // or example.com for www.example.com) redirects to it or serves the same.
-export const relayWebRouteWwwSchema = z.enum(["none", "redirect", "serve"])
+export const relayWebRouteWwwSchema = z.enum(WEB_ROUTE_WWW_MODES)
 
 // A route that sends its visitors to another URL instead of a port.
 export const relayWebRouteRedirectSchema = z
@@ -1878,7 +1835,7 @@ export const relayWebRouteRedirectSchema = z
         normalize: true,
         protocol: /^https?$/u,
       })
-      .max(2_048),
+      .max(WEB_ROUTE_REDIRECT_MAX_LENGTH),
   })
   .strict()
 
@@ -1887,6 +1844,10 @@ const relayInstanceWebRouteConfigurationSchema = z
     hostname: webRouteHostnameSchema,
     // Whether plain HTTP requests redirect to HTTPS, or are served as well.
     httpsRedirect: z.boolean().default(true),
+    // Set by the Kiln file its App follows: the file's to change or take
+    // away, and held against a change by hand. Hearth says which are; its
+    // Relay only keeps the mark with the route. Never a game server's.
+    kilnFile: z.literal(true).optional(),
     name: relayInstanceWebRouteNameSchema.default(""),
     path: z
       .string()
@@ -1899,9 +1860,10 @@ const relayInstanceWebRouteConfigurationSchema = z
         "Use an encoded URL path without spaces or routing metacharacters"
       )
       .nullable(),
-    // The domain shown for the server or app, such as in its header.
-    primary: z.boolean().default(false),
     redirect: relayWebRouteRedirectSchema.nullable().default(null),
+    // Which of an App's services it reaches. None for a game server's, which
+    // is one container.
+    service: appServiceNameSchema.optional(),
     stripPrefix: z.boolean().default(true),
     // The port it serves; none for a redirect.
     targetPort: z.number().int().min(1).max(65_535).nullable(),
@@ -1945,7 +1907,6 @@ function relayInstanceWebRouteArraySchema<
     .max(16)
     .superRefine((routes, context) => {
       const seen = new Set<string>()
-      let primary = false
       routes.forEach((item, index) => {
         const issue = (message: string, field: string) =>
           context.addIssue({ code: "custom", message, path: [index, field] })
@@ -1972,13 +1933,8 @@ function relayInstanceWebRouteArraySchema<
               "redirect"
             )
           }
-          if (item.primary) issue("A redirect can't be primary", "primary")
         } else if (item.targetPort === null) {
           issue("Enter the port the route serves", "targetPort")
-        }
-        if (item.primary) {
-          if (primary) issue("Only one route can be primary", "primary")
-          primary = true
         }
       })
     })
@@ -1991,6 +1947,28 @@ export const relayInstanceWebRoutesSchema = relayInstanceWebRouteArraySchema(
   relayInstanceWebRouteSchema
 )
 
+/**
+ * The web routes a Relay had marked primary before Hearth kept each
+ * instance's primary address, until Hearth has taken them.
+ */
+export const relayCarriedPrimaryRoutesSchema = z
+  .object({
+    routes: z.array(
+      z
+        .object({
+          id: relayInstanceWebRouteIdSchema,
+          resourceId: instanceIdSchema,
+          resourceType: z.enum(["app", "instance"]),
+        })
+        .strict()
+    ),
+  })
+  .strict()
+
+export const relayForgetCarriedPrimaryRoutesSchema = z
+  .object({ routeIds: z.array(relayInstanceWebRouteIdSchema).max(4_096) })
+  .strict()
+
 export const relayInstanceWebRouteStateSchema = z
   .object({
     edgeConnected: z.boolean(),
@@ -2002,27 +1980,101 @@ export const relayInstanceWebRouteStateSchema = z
   })
   .strict()
 
-// App web routes are server routes aimed at one of the app's services.
-export const relayAppWebRouteInputSchema =
-  relayInstanceWebRouteInputSchema.extend({ service: appServiceNameSchema })
+/** The service an App's web route reaches: its only one, unless it says. */
+export function webRouteService(route: { readonly service?: string }): string {
+  return route.service ?? APP_SERVICE
+}
 
-export const relayAppWebRouteSchema = relayInstanceWebRouteSchema.extend({
-  service: appServiceNameSchema,
-})
-
-export const relayAppWebRouteStateSchema =
-  relayInstanceWebRouteStateSchema.extend({
-    routes: relayInstanceWebRouteArraySchema(relayAppWebRouteSchema),
+/**
+ * Web routes as one kind of instance saves them: an App's each name the
+ * service they reach, and a game server's, which has none, never do. It's
+ * the only difference between them.
+ */
+export function relayWebRouteInputsSchemaFor(kind: "app" | "instance") {
+  return relayInstanceWebRouteInputsSchema.superRefine((routes, context) => {
+    routes.forEach((route, index) => {
+      if ((route.service !== undefined) === (kind === "app")) return
+      context.addIssue({
+        code: "custom",
+        message:
+          kind === "app"
+            ? "Choose the service the route reaches"
+            : "A game server's route reaches no service",
+        path: [index, "service"],
+      })
+    })
   })
+}
 
-export const relayAppWebRoutesWriteSchema = z
+// Names that point elsewhere, as ones being moved here: no certificate is
+// asked for until they're released, since Let's Encrypt would check the old
+// place and fail.
+const holdCertificatesSchema = z
+  .array(z.string().min(1).max(253))
+  .max(1_000)
+  .optional()
+
+/**
+ * An instance's web routes: one request reads them and one saves them, for
+ * every kind that has any, naming the kind beside its ID.
+ */
+export const relayInstanceWebRoutesReadSchema = z.discriminatedUnion("kind", [
+  z.object({ id: instanceIdSchema, kind: z.literal("instance") }).strict(),
+  z.object({ id: appIdSchema, kind: z.literal("app") }).strict(),
+])
+
+export const relayInstanceWebRoutesWriteSchema = z.discriminatedUnion("kind", [
+  z
+    .object({
+      holdCertificates: holdCertificatesSchema,
+      id: instanceIdSchema,
+      kind: z.literal("instance"),
+      routes: relayWebRouteInputsSchemaFor("instance"),
+    })
+    .strict(),
+  z
+    .object({
+      holdCertificates: holdCertificatesSchema,
+      id: appIdSchema,
+      kind: z.literal("app"),
+      routes: relayWebRouteInputsSchemaFor("app"),
+    })
+    .strict(),
+])
+
+/**
+ * What a Relay's own Traefik answers for each hostname of an instance's
+ * routes: what the instance does, nothing it has a route for yet, or that it
+ * can't reach the instance. Null for a Relay whose websites another proxy
+ * serves, which it can't ask.
+ */
+export const relayInstanceWebRoutesCheckSchema = z
   .object({
-    appId: appIdSchema,
-    routes: relayInstanceWebRouteArraySchema(relayAppWebRouteInputSchema),
+    answers: z
+      .array(
+        z
+          .object({
+            hostname: z.string(),
+            state: z.enum(["served", "unrouted", "down"]),
+          })
+          .strict()
+      )
+      .nullable(),
   })
   .strict()
 
 export const RELAY_PROXY_TRIAL_PATH = "/.well-known/kiln-route"
+
+/**
+ * Whether something answers at a public host's website ports, asked of a Relay
+ * for how another network sees it. Never of a private address.
+ */
+export const relayWebReachInputSchema = z
+  .object({ host: z.string().trim().min(1).max(253) })
+  .strict()
+export const relayWebReachResultSchema = z
+  .object({ reached: z.boolean() })
+  .strict()
 
 export const relayProxyDiagnosticsSchema = z
   .object({
@@ -2039,6 +2091,10 @@ export const relayProxyDiagnosticsSchema = z
     publicReachability: z.enum(["unknown", "reachable", "unreachable"]),
     status: z.enum(["blocked", "disabled", "hearth", "ready", "starting"]),
     warnings: z.array(z.string()),
+    // Whether App domains and game server web routes are served: by the
+    // Relay's own Traefik or Coolify's, or, on the Relay that runs Kiln in
+    // Hearth mode, by the Traefik in front of Hearth.
+    webRoutes: z.boolean(),
   })
   .strict()
 
@@ -2059,9 +2115,7 @@ export const relayProxyConfigurationSchema = z.object({
         service: z.string().nullable(),
       }),
       path: z.string().nullable(),
-      // Absent from older Relays.
-      primary: z.boolean().default(false),
-      redirect: relayWebRouteRedirectSchema.nullable().default(null),
+      redirect: relayWebRouteRedirectSchema.nullable(),
       stripPrefix: z.boolean(),
       targetPort: z.number().int().nullable(),
       // Where requests go: the upstream it proxies to, or a redirect's URL.
@@ -2084,7 +2138,7 @@ export const relayPendingCertificateSchema = z.object({
   /** The game server or App whose route serves it. */
   owner: z.object({
     id: z.string().min(1),
-    kind: z.enum(["app", "server"]),
+    kind: resourceKindSchema,
   }),
   /** `dns`: its name doesn't resolve yet, so Traefik doesn't ask. */
   waitingFor: z.enum(["certificate", "dns"]),
@@ -2099,6 +2153,11 @@ export const relayCertificateCheckInputSchema = z.object({
   /** The game server or App whose route it should be. */
   owner: relayPendingCertificateSchema.shape.owner,
 })
+
+/** Names whose records now point at the Relay. */
+export const relayCertificateReleaseInputSchema = z
+  .object({ hostnames: z.array(z.string().min(1).max(253)).min(1).max(1_000) })
+  .strict()
 
 /** What a hostname still waits for (null once it has one), and whether Traefik asked. */
 export const relayCertificateCheckResultSchema = z.object({
@@ -2135,8 +2194,7 @@ export const relayInstanceResourcesSchema = z.object({
     .optional(),
 })
 
-// What the Relay applied; `null` means no limit. Relays before
-// `resource-limits-v1` send no CPU limit and 0 for no memory limit.
+// What the Relay applied; `null` means no limit.
 export const relayInstanceLimitsSchema = z.object({
   cpuMillis: z.number().int().positive().nullable().default(null),
   diskBytes: relayDiskLimitBytesSchema.nullable(),
@@ -2155,7 +2213,11 @@ export const relayInstancePortIdSchema = z
     "Port allocation ID is invalid"
   )
 
-export const relayInstancePortNameSchema = z.string().trim().min(1).max(32)
+export const relayInstancePortNameSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(MAXIMUM_PORT_NAME_LENGTH)
 
 export const relayInstancePortProtocolSchema = z.enum(["tcp", "udp", "both"])
 
@@ -2294,6 +2356,34 @@ export const relayInstancePortAllocationsSchema = relayInstancePortArraySchema(
   relayInstancePortAllocationSchema
 )
 
+/**
+ * A game server's ports as a save of them was derived from: every
+ * allocation in full, public port included, and the game port set aside
+ * for its next restart, null when there's none. The Relay compares all of
+ * it with what it has, inside the server's lane and before it changes
+ * anything, and refuses the save (`state_conflict`) on any difference, so
+ * a save it accepts was derived from the ports as they stand.
+ */
+export const relayInstancePortsStateSchema = z
+  .object({
+    allocations: z.array(relayInstancePortAllocationSchema).max(16),
+    pendingPrimaryPort: relayInstancePendingPrimaryPortSchema.nullable(),
+  })
+  .strict()
+
+/**
+ * A save of a game server's whole list of ports. `expected` is the state a
+ * list derived inside Hearth's lane was derived from (one port added,
+ * changed or removed), which the Relay checks, and which lets it answer a
+ * list that asks for nothing new without touching the container. The
+ * Network page's save sends null: it saves the list a person edited, not
+ * one derived from a read, and the Relay saves it as it is.
+ */
+export const relayInstancePortsWriteSchema = z.object({
+  expected: relayInstancePortsStateSchema.nullable(),
+  ports: relayInstancePortInputsSchema,
+})
+
 export const relaySavedDatabaseConnectionSchema = z.object({
   databaseId: databaseIdSchema,
   relayId: relayIdSchema,
@@ -2306,8 +2396,7 @@ export const relayRemoveDatabaseConnectionSchema = z.object({
 })
 
 export const relayInstanceSchema = z.object({
-  id: z.string().regex(/^[a-f0-9]{40}$/u),
-  shortId: z.string().regex(/^[a-f0-9]{8}$/u),
+  id: instanceIdSchema,
   name: z.string().min(1),
   game: z.string().min(1),
   implementation: z.string().min(1),
@@ -2331,6 +2420,16 @@ export const relayInstanceSchema = z.object({
   status: z.string(),
   brickId: brickIdSchema.optional(),
   brickFormat: z.string().min(1).optional(),
+  // Which revision of its Brick's recipe it was installed from.
+  brickRevision: z.number().int().min(1).optional(),
+  // What its Brick says it is. Anything that depends on what an instance is
+  // reads these, never its Brick's ID or how its network is set up.
+  brickKind: z.enum(["game-server", "database", "app"]).optional(),
+  brickType: z.string().min(1).max(32).optional(),
+  // Whether its Brick says its console completes commands.
+  brickConsoleCompletion: z.boolean().optional(),
+  // As containers are labelled and backups record it. It follows from the
+  // type: `minecraft-backend` for `minecraft`, `direct` for anything else.
   brickNetworkMode: z.enum(["direct", "minecraft-backend"]).optional(),
   brickPrimaryPort: z.number().int().min(1).max(65_535).optional(),
   brickPrimaryPortProtocol: relayInstancePortProtocolSchema.optional(),
@@ -2344,7 +2443,6 @@ export const relayInstanceSchema = z.object({
   publicPort: z.number().int().min(1).max(65_535).optional(),
   pendingPrimaryPort: relayInstancePendingPrimaryPortSchema.optional(),
   ports: relayInstancePortAllocationsSchema.or(z.tuple([])).default([]),
-  tailscale: relayInstanceTailscaleSchema.default({ enabled: false }),
   variables: brickVariableValuesSchema.optional(),
   managedByRelay: z.boolean().default(false),
   // Limits saved since its container was made, which it takes when it next
@@ -2359,10 +2457,22 @@ export const relayInstanceSchema = z.object({
   provisioning: relayInstanceProvisioningSchema.optional(),
 })
 
-export const relayTailscaleStackBindingSchema =
-  relayTailscaleStackBindingInputSchema.extend({
-    address: z.ipv4(),
-  })
+/**
+ * What a save of a game server's ports did: the server as it left it,
+ * whether it changed anything, and whether it made the container again.
+ * A game port set aside for the next restart changes the ports without
+ * making the container again; a save that asked for nothing new does
+ * neither.
+ */
+export const relayInstancePortsWriteResultSchema = z.object({
+  changed: z.boolean(),
+  instance: relayInstanceSchema,
+  recreated: z.boolean(),
+})
+
+export const tunnelBindingSchema = tunnelBindingInputSchema.extend({
+  address: z.ipv4(),
+})
 
 /**
  * Rewrites a stack saved before members were typed: its bindings named the
@@ -2404,33 +2514,38 @@ export function migrateLegacyTailscaleBindings(
   }
 }
 
-export const relayTailscaleStackConfigSchema = z
+export const tunnelConfigSchema = z
   .object({
-    bindings: z
-      .array(relayTailscaleStackBindingSchema)
-      .max(MAXIMUM_TAILSCALE_STACK_BINDINGS),
-    domain: relayTailscaleDomainSchema,
+    bindings: z.array(tunnelBindingSchema).max(MAXIMUM_TUNNEL_BINDINGS),
+    brick: tunnelBrickRecordSchema,
+    // Its tailnet's TLDs, which its CoreDNS answers for.
+    domains: z.array(relayTailscaleDomainSchema).min(1).max(16),
     hostname: relayTailscaleHostnameSchema,
-    id: relayTailscaleStackIdSchema,
+    id: tunnelIdSchema,
     name: relayInstanceNameSchema,
+    tailnetId: instanceIdSchema,
     subnet: z.string().regex(/^10\.(?:\d{1,3}\.){2}0\/24$/u),
   })
   .strict()
 
-export const relayTailscaleStackSchema = z
+export const tunnelSchema = z
   .object({
-    bindings: z.array(relayTailscaleStackBindingSchema),
+    bindings: z.array(tunnelBindingSchema),
+    brick: tunnelBrickRecordSchema,
     components: z
       .object({
         coreDnsRunning: z.boolean(),
         tailscaleRunning: z.boolean(),
       })
       .strict(),
-    domain: relayTailscaleDomainSchema,
+    // Its tailnet's TLDs, which its CoreDNS answers for.
+    domains: z.array(relayTailscaleDomainSchema).min(1).max(16),
     hostname: relayTailscaleHostnameSchema,
-    id: relayTailscaleStackIdSchema,
-    instance: relayInstanceSchema,
+    id: tunnelIdSchema,
     name: relayInstanceNameSchema,
+    // Its Tailscale container's, which its CoreDNS container follows.
+    observedState: relayObservedStateSchema,
+    tailnetId: instanceIdSchema,
     status: z
       .object({
         connected: z.boolean(),
@@ -2443,72 +2558,33 @@ export const relayTailscaleStackSchema = z
   })
   .strict()
 
-export const relayTailscaleStacksSchema = z.array(relayTailscaleStackSchema)
+export const tunnelsSchema = z.array(tunnelSchema)
 
 /**
- * What a Tailscale network's DNS is made from on one node
- * (`relay.tailscale.stack.state`): its members, each marked frozen while its
- * resource is frozen for deletion, and whether the node is being removed
- * from the network. Hearth builds every node's records from these: the
- * enabled members that aren't frozen, of nodes not being removed.
+ * What a tailnet's DNS is made from on one tunnel (`tunnel.state`): its
+ * members, each marked frozen while its resource is frozen for deletion,
+ * and whether the tunnel is being removed. Hearth builds every tunnel's
+ * records from these: the enabled members that aren't frozen, of tunnels
+ * not being removed.
  */
-export const relayTailscaleStackStateSchema = z
+export const tunnelStateSchema = z
   .object({
-    bindings: z.array(
-      relayTailscaleStackBindingSchema.extend({ frozen: z.boolean() })
-    ),
-    id: relayTailscaleStackIdSchema,
+    bindings: z.array(tunnelBindingSchema.extend({ frozen: z.boolean() })),
+    id: tunnelIdSchema,
     removalPending: z.boolean(),
+    tailnetId: instanceIdSchema,
   })
   .strict()
 
-export const relayTailscaleStackStatesSchema = z.array(
-  relayTailscaleStackStateSchema
-)
+export const tunnelStatesSchema = z.array(tunnelStateSchema)
 
-export type RelayTailscaleStackState = z.infer<
-  typeof relayTailscaleStackStateSchema
->
+export type TunnelState = z.infer<typeof tunnelStateSchema>
 
 export const relayNodeCapabilitySchema = z.enum([
   "schedule-continue-on-failure",
   "tailscale-stacks",
   "tailscale-staged-removal",
 ])
-
-const relayMemoryBytesSchema = z.number().int().nonnegative()
-
-/**
- * Memory used by the Relay itself, separate from the host totals in
- * `RelayNode.memory`. `process` is the Relay's Node.js process. `container` is
- * the Relay container's cgroup v2 accounting, which also counts page cache the
- * kernel charged to the Relay (for example from walking server directories or
- * reading files for backups); that cache is reclaimable, so it is reported as
- * `fileBytes` rather than folded into the process numbers. `container` is null
- * when the Relay is not in a cgroup v2 container or the files are unreadable.
- */
-export const relayProcessMemorySchema = z.object({
-  process: z.object({
-    rssBytes: relayMemoryBytesSchema,
-    heapUsedBytes: relayMemoryBytesSchema,
-    heapTotalBytes: relayMemoryBytesSchema,
-    externalBytes: relayMemoryBytesSchema,
-    arrayBuffersBytes: relayMemoryBytesSchema,
-  }),
-  container: z
-    .object({
-      /** `memory.current`: everything charged to the cgroup. */
-      usedBytes: relayMemoryBytesSchema,
-      /** `memory.max`, or null when the cgroup is unlimited. */
-      limitBytes: relayMemoryBytesSchema.nullable(),
-      anonBytes: relayMemoryBytesSchema.nullable(),
-      fileBytes: relayMemoryBytesSchema.nullable(),
-      activeFileBytes: relayMemoryBytesSchema.nullable(),
-      inactiveFileBytes: relayMemoryBytesSchema.nullable(),
-      kernelBytes: relayMemoryBytesSchema.nullable(),
-    })
-    .nullable(),
-})
 
 /**
  * A Hearth or Relay update a Relay ran, from its own records. Its result
@@ -2590,8 +2666,6 @@ export const relayNodeSchema = z.object({
    */
   operatingSystem: z.string().min(1).max(200).optional(),
   connectedAt: z.string().datetime(),
-  /** Absent from Relays that predate memory reporting. */
-  relayMemory: relayProcessMemorySchema.optional(),
   /**
    * The Relay's own usage, sampled like a server's: its container's CPU and
    * memory, and everything Kiln keeps in the Relay's data directory measured
@@ -2652,7 +2726,7 @@ export const relayPlatformServiceSchema = z.object({
   actions: z.array(z.enum(["restart"])).max(4),
   /**
    * Who runs it: this Relay (`kiln`), Coolify, Docker Compose, or something
-   * else. Absent from older Relays.
+   * else. Absent when it has no container and this Relay doesn't run it.
    */
   managedBy: z.enum(["kiln", "coolify", "compose", "external"]).optional(),
   container: z.string().min(1).max(255).nullable(),
@@ -2671,9 +2745,9 @@ export const relayPlatformServiceSchema = z.object({
   ]),
   /**
    * Whether it has a shell to open a terminal in; Hearth's image doesn't.
-   * From Relays with `relay-platform-v2`, and null until checked.
+   * Null until checked.
    */
-  shell: z.boolean().nullable().optional(),
+  shell: z.boolean().nullable(),
   version: z.string().min(1).max(100).nullable(),
 })
 
@@ -2697,23 +2771,28 @@ export const relayPlatformStatusSchema = z.object({
    */
   phase: z.enum(["installing", "ready", "maintenance", "blocked"]),
   /**
-   * The Traefik in front of Hearth, from Relays with `relay-platform-v2`:
-   * the one this Relay runs (`kiln`), Coolify's, or another found on ports
-   * 80 and 443 (`external`). Only Kiln's own can be restarted from here.
+   * The Traefik in front of Hearth: the one this Relay runs (`kiln`),
+   * Coolify's, or another found on ports 80 and 443 (`external`), or null
+   * when there's none. Only Kiln's own can be restarted from here.
    */
-  proxy: relayPlatformProxySchema.nullable().optional(),
+  proxy: relayPlatformProxySchema.nullable(),
+  /**
+   * Whether this Relay holds Kiln's recovery code
+   * (`relay.platform.recovery.read`).
+   */
+  recovery: z.boolean(),
+  /** When Kiln was last restored from a platform backup, and how old it was. */
+  restored: z
+    .object({
+      at: z.string().datetime(),
+      backupCreatedAt: z.string().datetime(),
+      /** Why it failed, after which what was there before was put back. */
+      error: z.string().nullable(),
+      /** Whether what it replaced can be put back. */
+      undo: z.boolean(),
+    })
+    .nullable(),
   services: z.array(relayPlatformServiceSchema).max(8),
-})
-
-// `proxy` needs `relay-platform-v2`.
-export const relayPlatformLogsInputSchema = z.object({
-  lines: z.number().int().min(1).max(2_000).default(500),
-  role: relayPlatformTargetSchema,
-})
-
-export const relayPlatformLogsSchema = z.object({
-  lines: z.array(z.string()).max(2_000),
-  role: relayPlatformTargetSchema,
 })
 
 export const relayPlatformActionInputSchema = z.discriminatedUnion("action", [
@@ -2723,6 +2802,19 @@ export const relayPlatformActionInputSchema = z.discriminatedUnion("action", [
   }),
   // Recreates whatever is missing and starts whatever stopped.
   z.object({ action: z.literal("repair") }),
+  // Stops Hearth, puts a platform backup back, or what the last restore
+  // replaced, and starts Hearth again. Answers once the backup is checked.
+  z.object({
+    action: z.literal("restore"),
+    source: z.discriminatedUnion("kind", [
+      z.object({
+        archive: z.union([backupLocalSourceSchema, backupRemoteSourceSchema]),
+        backupId: backupIdSchema,
+        kind: z.literal("backup"),
+      }),
+      z.object({ kind: z.literal("undo") }),
+    ]),
+  }),
 ])
 
 /** A Relay's Kiln installation ID, and whether it can change (`relay.installation.read`). */
@@ -2757,46 +2849,85 @@ export type RelayPlatformActionInput = z.infer<
 export type RelayPlatformProxy = z.infer<typeof relayPlatformProxySchema>
 export type RelayPlatformTarget = z.infer<typeof relayPlatformTargetSchema>
 
-// A shell in one of Kiln's containers, kept like an app's: one per person
-// per container. Needs `relay-platform-v2`.
-const platformTerminalTargetShape = { role: relayPlatformTargetSchema }
+// Where a terminal's shell runs. Each person has one session per target.
+// - `instance`: a login shell in a game server's container.
+// - `app`: a login shell in one of an App's services.
+// - `database`: a login shell in a database's container.
+// - `relay`: a root shell on the Relay's host.
+// - `platform`: a login shell in one of Kiln's own containers.
+export const terminalTargetSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("instance"), id: instanceIdSchema }).strict(),
+  z
+    .object({
+      kind: z.literal("app"),
+      id: appIdSchema,
+      service: appServiceNameSchema,
+    })
+    .strict(),
+  z.object({ kind: z.literal("database"), id: databaseIdSchema }).strict(),
+  // A tunnel's shell is in its Tailscale container.
+  z.object({ kind: z.literal("tunnel"), id: instanceIdSchema }).strict(),
+  z.object({ kind: z.literal("relay") }).strict(),
+  z
+    .object({ kind: z.literal("platform"), role: relayPlatformTargetSchema })
+    .strict(),
+])
+export type TerminalTarget = z.infer<typeof terminalTargetSchema>
 
-export const relayPlatformTerminalAttachSchema = z
+// Opens the person's session on a target, or attaches to the one they have.
+export const relayTerminalAttachSchema = z
   .object({
-    ...platformTerminalTargetShape,
-    ...databaseTerminalSizeShape,
-    attachmentId: databaseTerminalIdSchema,
+    ...terminalSizeShape,
+    // Chosen by Hearth per viewer; output for it is pushed to Hearth.
+    attachmentId: terminalIdSchema,
     idleTimeoutMs: z
       .number()
       .int()
       .min(60_000)
       .max(24 * 60 * 60_000),
+    target: terminalTargetSchema,
   })
   .strict()
 
-export const relayPlatformTerminalRestartSchema = z
-  .object(platformTerminalTargetShape)
-  .strict()
-
-export const relayPlatformTerminalWriteSchema = z
+// Every other request names the target too, so the Relay checks the same
+// authority for it, and finds the session only on that target.
+export const relayTerminalHeartbeatSchema = z
   .object({
-    ...platformTerminalTargetShape,
-    data: z.string().min(1).max(DATABASE_TERMINAL_WRITE_MAX_CHARACTERS),
-    sessionId: databaseTerminalIdSchema,
+    attachmentIds: z.array(terminalIdSchema).max(1_000),
+    target: terminalTargetSchema,
   })
   .strict()
 
-export const relayPlatformTerminalClaimSchema = z
+export const relayTerminalDetachSchema = z
+  .object({ attachmentId: terminalIdSchema, target: terminalTargetSchema })
+  .strict()
+
+// Ends the person's session on a target; their pages attach to a new one.
+export const relayTerminalRestartSchema = z
+  .object({ target: terminalTargetSchema })
+  .strict()
+
+export const relayTerminalWriteSchema = z
   .object({
-    ...platformTerminalTargetShape,
-    ...databaseTerminalSizeShape,
-    attachmentId: databaseTerminalIdSchema,
-    sessionId: databaseTerminalIdSchema,
+    data: z.string().min(1).max(TERMINAL_WRITE_MAX_CHARACTERS),
+    sessionId: terminalIdSchema,
+    target: terminalTargetSchema,
+  })
+  .strict()
+
+// Makes a page the one in control, sized to its window. The page in control
+// claims again when its window resizes.
+export const relayTerminalClaimSchema = z
+  .object({
+    ...terminalSizeShape,
+    attachmentId: terminalIdSchema,
+    sessionId: terminalIdSchema,
+    target: terminalTargetSchema,
   })
   .strict()
 
 // Hearth's own database, browsed through its MySQL container with the login
-// Hearth itself uses. Needs `relay-platform-database-v1`.
+// Hearth itself uses.
 const platformDatabaseLoginShape = {
   databaseName: z.string().regex(/^[A-Za-z0-9_$]{1,64}$/u),
   password: z.string().min(1).max(512),
@@ -3099,6 +3230,13 @@ export const relayFileMutationInputSchema = z.discriminatedUnion("operation", [
   z.object({
     operation: z.literal("delete"),
     paths: z.array(relayFileMutationPathSchema).min(1).max(500),
+    // False deletes a folder only while it's empty.
+    recursive: z.boolean().optional(),
+  }),
+  // A folder, with any missing folders above it.
+  z.object({
+    operation: z.literal("mkdir"),
+    path: relayFileMutationPathSchema,
   }),
   z.object({
     operation: z.literal("duplicate"),
@@ -3145,9 +3283,48 @@ export const relayFileActivitySchema = z.object({
   files: z.array(relayFileActivityEntrySchema),
 })
 
-export const relayInstanceActionSchema = z.object({
-  action: z.enum(["start", "stop", "restart", "kill"]),
-})
+export const relayPowerActionSchema = z.enum([
+  "start",
+  "stop",
+  "restart",
+  "kill",
+])
+
+/**
+ * A power action on a game server, database or App: one request for every
+ * kind, naming the kind as `resource.freeze` does. A game server may be
+ * named by a reference the Relay resolves.
+ */
+export const relayInstanceActionSchema = z.discriminatedUnion("kind", [
+  z
+    .object({
+      action: relayPowerActionSchema,
+      id: z.string().min(1),
+      kind: z.literal("instance"),
+    })
+    .strict(),
+  z
+    .object({
+      action: relayPowerActionSchema,
+      id: appIdSchema,
+      kind: z.literal("app"),
+    })
+    .strict(),
+  z
+    .object({
+      action: relayPowerActionSchema,
+      id: databaseIdSchema,
+      kind: z.literal("database"),
+    })
+    .strict(),
+  z
+    .object({
+      action: relayPowerActionSchema,
+      id: instanceIdSchema,
+      kind: z.literal("tunnel"),
+    })
+    .strict(),
+])
 
 export const relayConsoleLevelSchema = z.enum([
   "info",
@@ -3180,10 +3357,24 @@ export const relayConsoleLineSchema = z.object({
   segments: z.array(relayConsoleSegmentSchema).optional(),
 })
 
-// Null when the Relay no longer keeps that deployment.
-export const relayAppDeploymentLogSchema = z
+// A deployment as its log records it, for every kind. Whether it rolled
+// over (its new containers took over from the old once healthy) is an
+// App's alone, null for every other kind.
+export const relayDeploymentSummarySchema = z.object({
+  error: z.string().max(2_000).nullable(),
+  finishedAt: z.string().datetime().nullable(),
+  id: relayDeploymentIdSchema,
+  rolling: z.boolean().nullable(),
+  startedAt: z.string().datetime(),
+  state: appDeploymentStateSchema,
+})
+
+// One of an instance's deployments as its Relay logged it: a game server's
+// install, reinstall or change of Brick, a database's redeploy, or an App's
+// deployment. Null when the Relay no longer keeps it.
+export const relayDeploymentLogSchema = z
   .object({
-    deployment: relayAppDeploymentSchema,
+    deployment: relayDeploymentSummarySchema,
     // Lines dropped from the front once the log reached its limits.
     dropped: z.number().int().nonnegative(),
     lines: z.array(relayConsoleLineSchema),
@@ -3333,13 +3524,6 @@ export const relayConsoleCompletionSchema = z.object({
   suggestions: z.array(z.string()).max(100),
 })
 
-export const relayLatestLogSchema = z.object({
-  instanceId: z.string().min(1),
-  path: z.literal("logs/latest.log"),
-  content: z.string(),
-  size: z.number().int().nonnegative(),
-})
-
 export const relayConsoleShareInputSchema = z.object({
   implementation: z.string().min(1),
   version: z.string().min(1),
@@ -3378,6 +3562,29 @@ export const relayCatalogSchema = z.object({
   bricks: z.array(brickSchema),
 })
 
+/**
+ * A catalog as Hearth stored it. Bricks it holds from while recipes were
+ * `kiln.brick/v1` are converted; one that can't be read fails the catalog,
+ * as it always did.
+ */
+export function readRelayCatalog(document: unknown) {
+  if (
+    !document ||
+    typeof document !== "object" ||
+    !("bricks" in document) ||
+    !Array.isArray(document.bricks)
+  ) {
+    return relayCatalogSchema.safeParse(document)
+  }
+  return relayCatalogSchema.safeParse({
+    ...document,
+    bricks: document.bricks.map((brick: unknown) => {
+      const read = readBrick(brick)
+      return read.success ? read.data : brick
+    }),
+  })
+}
+
 export const brickCatalogDocumentSchema = z
   .object({
     format: z.literal("kiln.catalog/v1"),
@@ -3395,6 +3602,33 @@ export function databaseEngineSupportsLogicalBackups(
   return engine === "mysql" || engine === "mariadb" || engine === "postgres"
 }
 
+/**
+ * Why a database's final backup can't be taken, or null when nothing known
+ * of it says so. A final backup is a live dump: its engine has to have dumps
+ * and the database has to be running. `state` is what its Relay holds of it:
+ * `missing`, `provisioning` while it is set up, or its observed state; null
+ * where that isn't known, which only the backup itself can then refuse.
+ */
+export function databaseFinalBackupProblem(
+  engine: DatabaseEngine,
+  state: string | null
+): string | null {
+  if (!databaseEngineSupportsLogicalBackups(engine)) {
+    return `A ${engine} database has no dump to back up`
+  }
+  switch (state) {
+    case null:
+    case "running":
+      return null
+    case "missing":
+      return "Its Relay has nothing of this database left to back up"
+    case "provisioning":
+      return "This database hasn't finished being set up, so it has nothing to back up"
+    default:
+      return "A final backup is a live dump, and this database isn't running"
+  }
+}
+
 // SQL engines whose tables the database viewer can browse and edit.
 export function databaseEngineSupportsBrowsing(
   engine: DatabaseEngine
@@ -3404,8 +3638,11 @@ export function databaseEngineSupportsBrowsing(
 
 export type RelayManagedDatabase = z.infer<typeof relayManagedDatabaseSchema>
 export type RelayCreateDatabase = z.infer<typeof relayCreateDatabaseSchema>
-export type RelayDatabaseAction = z.infer<typeof relayDatabaseActionSchema>
-export type RelayDatabaseLimits = z.infer<typeof relayDatabaseLimitsSchema>
+/** A database's limits to change, as its Relay's manager takes them. */
+export interface RelayDatabaseLimits {
+  databaseId: string
+  limits: z.infer<typeof resourceLimitsInputSchema>
+}
 export type RelayDeleteDatabase = z.infer<typeof relayDeleteDatabaseSchema>
 export type RelayRotateDatabaseCredentials = z.infer<
   typeof relayRotateDatabaseCredentialsSchema
@@ -3428,22 +3665,12 @@ export type RelayDatabaseContainer = z.infer<
 >
 export type RelayDatabaseWipe = z.infer<typeof relayDatabaseWipeSchema>
 export type RelayDatabaseDataRead = z.infer<typeof relayDatabaseDataReadSchema>
-export type DatabaseTerminalControl = z.infer<
-  typeof databaseTerminalControlSchema
->
-export type DatabaseTerminalEnd = z.infer<typeof databaseTerminalEndSchema>
-export type DatabaseTerminalEndReason = z.infer<
-  typeof databaseTerminalEndReasonSchema
->
-export type RelayDatabaseTerminalAttach = z.infer<
-  typeof relayDatabaseTerminalAttachSchema
->
-export type RelayDatabaseTerminalAttached = z.infer<
-  typeof relayDatabaseTerminalAttachedSchema
->
-export type HearthDatabaseTerminalOutput = z.infer<
-  typeof hearthDatabaseTerminalOutputSchema
->
+export type TerminalControl = z.infer<typeof terminalControlSchema>
+export type TerminalEnd = z.infer<typeof terminalEndSchema>
+export type TerminalEndReason = z.infer<typeof terminalEndReasonSchema>
+export type RelayTerminalAttach = z.infer<typeof relayTerminalAttachSchema>
+export type RelayTerminalAttached = z.infer<typeof relayTerminalAttachedSchema>
+export type HearthTerminalOutput = z.infer<typeof hearthTerminalOutputSchema>
 export type RelayDatabaseDataWrite = z.infer<
   typeof relayDatabaseDataWriteSchema
 >
@@ -3455,37 +3682,29 @@ export type AppMountSource = z.infer<typeof appMountSourceSchema>
 export type AppDeploymentState = z.infer<typeof appDeploymentStateSchema>
 export type RelayApp = z.infer<typeof relayAppSchema>
 export type RelayAppContainer = z.infer<typeof relayAppContainerSchema>
-export type RelayAppLimits = z.infer<typeof relayAppLimitsSchema>
+/** An App's limits for each service, as its Relay's manager takes them. */
+export interface RelayAppLimits {
+  appId: string
+  serviceLimits: z.infer<typeof appServiceLimitsSchema>
+}
 export type RelayAppDeployment = z.infer<typeof relayAppDeploymentSchema>
 export type RelayCreateApp = z.input<typeof relayCreateAppSchema>
 export type RelayDeployApp = z.infer<typeof relayDeployAppSchema>
+export type RelayDeployInstance = z.infer<typeof relayDeployInstanceSchema>
 export type AppGitHubBuild = z.infer<typeof appGitHubBuildSchema>
 export type RelayAppGitHubCheckout = z.infer<
   typeof relayAppGitHubCheckoutSchema
 >
-export type RelayAppDeploymentRead = z.infer<
-  typeof relayAppDeploymentReadSchema
+export type RelayInstanceImageCheck = z.infer<
+  typeof relayInstanceImageCheckSchema
 >
-export type RelayAppDeploymentLog = z.infer<typeof relayAppDeploymentLogSchema>
-export type RelayAppImageCheck = z.infer<typeof relayAppImageCheckSchema>
-export type RelayAppImageCheckResult = z.infer<
-  typeof relayAppImageCheckResultSchema
+export type RelayInstanceImageCheckResult = z.infer<
+  typeof relayInstanceImageCheckResultSchema
 >
-export type RelayAppAction = z.infer<typeof relayAppActionSchema>
 export type RelayDeleteApp = z.infer<typeof relayDeleteAppSchema>
-export type RelayAppWebRoute = z.infer<typeof relayAppWebRouteSchema>
-export type RelayAppWebRouteInput = z.infer<typeof relayAppWebRouteInputSchema>
-export type RelayAppWebRouteState = z.infer<typeof relayAppWebRouteStateSchema>
-export type RelayAppTerminalAttach = z.infer<
-  typeof relayAppTerminalAttachSchema
->
 export type BrickId = z.infer<typeof brickIdSchema>
 export type BrickVariableValue = z.infer<typeof brickVariableValueSchema>
-export type BrickVariable = z.infer<typeof brickVariableSchema>
-export type BrickReadiness = z.infer<typeof brickReadinessSchema>
-export type BrickRecipe = z.infer<typeof brickRecipeSchema>
 export type BrickCatalogDocument = z.infer<typeof brickCatalogDocumentSchema>
-export type Brick = z.infer<typeof brickSchema>
 export type RelayCatalog = z.infer<typeof relayCatalogSchema>
 export type RelayCreateInstance = z.infer<typeof relayCreateInstanceSchema>
 export type RelayPrepareInstance = z.infer<typeof relayPrepareInstanceSchema>
@@ -3495,6 +3714,11 @@ export type RelayProvisionInstance = z.infer<
 export type RelayInstanceProvisioning = z.infer<
   typeof relayInstanceProvisioningSchema
 >
+export type RelayDeploymentRead = z.infer<typeof relayDeploymentReadSchema>
+export type RelayDeploymentSummary = z.infer<
+  typeof relayDeploymentSummarySchema
+>
+export type RelayDeploymentLog = z.infer<typeof relayDeploymentLogSchema>
 export type ProvisioningKind = z.infer<typeof provisioningKindSchema>
 export type ProvisioningPhase = z.infer<typeof provisioningPhaseSchema>
 export type ProvisioningWorkPhase = z.infer<typeof provisioningWorkPhaseSchema>
@@ -3502,31 +3726,12 @@ export type ProvisioningState = z.infer<typeof provisioningStateSchema>
 export type RelayUpdateInstanceStartup = z.infer<
   typeof relayUpdateInstanceStartupSchema
 >
-export type RelayNetworking = z.infer<typeof relayNetworkingSchema>
-export type RelayInstanceTailscale = z.infer<
-  typeof relayInstanceTailscaleSchema
->
-export type RelayTailscaleInstall = z.infer<typeof relayTailscaleInstallSchema>
-export type RelayTailscaleOverview = z.infer<
-  typeof relayTailscaleOverviewSchema
->
-export type RelayTailscaleSettings = z.infer<
-  typeof relayTailscaleSettingsSchema
->
-export type RelayTailscaleStack = z.infer<typeof relayTailscaleStackSchema>
-export type RelayTailscaleStackApply = z.infer<
-  typeof relayTailscaleStackApplySchema
->
-export type RelayTailscaleStackBinding = z.infer<
-  typeof relayTailscaleStackBindingSchema
->
-export type RelayTailscaleStackConfig = z.infer<
-  typeof relayTailscaleStackConfigSchema
->
-export type RelayTailscaleStackDns = z.infer<
-  typeof relayTailscaleStackDnsSchema
->
-export type RelayTailscaleStatus = z.infer<typeof relayTailscaleStatusSchema>
+export type Tunnel = z.infer<typeof tunnelSchema>
+export type TunnelBrickRecord = z.infer<typeof tunnelBrickRecordSchema>
+export type TunnelApply = z.infer<typeof tunnelApplySchema>
+export type TunnelBinding = z.infer<typeof tunnelBindingSchema>
+export type TunnelConfig = z.infer<typeof tunnelConfigSchema>
+export type TunnelDns = z.infer<typeof tunnelDnsSchema>
 export type RelayProxyMode = z.infer<typeof relayProxyModeSchema>
 export type RelayProxyBrowserMetadata = z.infer<
   typeof relayProxyBrowserMetadataSchema
@@ -3534,6 +3739,9 @@ export type RelayProxyBrowserMetadata = z.infer<
 export type RelayProxySettings = z.infer<typeof relayProxySettingsSchema>
 export type RelayProxyDiagnostics = z.infer<typeof relayProxyDiagnosticsSchema>
 export type RelayInstanceWebRoute = z.infer<typeof relayInstanceWebRouteSchema>
+export type RelayCarriedPrimaryRoutes = z.infer<
+  typeof relayCarriedPrimaryRoutesSchema
+>
 export type RelayInstanceWebRouteInput = z.infer<
   typeof relayInstanceWebRouteInputSchema
 >
@@ -3551,6 +3759,12 @@ export type RelayInstanceResources = z.infer<
 export type RelayInstanceLimits = z.infer<typeof relayInstanceLimitsSchema>
 export type RelayInstancePortInput = z.infer<
   typeof relayInstancePortInputSchema
+>
+export type RelayInstancePortsState = z.infer<
+  typeof relayInstancePortsStateSchema
+>
+export type RelayInstancePortsWriteResult = z.infer<
+  typeof relayInstancePortsWriteResultSchema
 >
 export type RelayInstancePortLease = z.infer<
   typeof relayInstancePortLeaseSchema
@@ -3578,7 +3792,6 @@ export type RelaySnapshotDelta = z.infer<typeof relaySnapshotDeltaSchema>
 export type RelayNode = z.infer<typeof relayNodeSchema>
 export type RelaySystemUpdate = z.infer<typeof relaySystemUpdateSchema>
 export type RelaySnapshot = z.infer<typeof relaySnapshotSchema>
-export type RelayProcessMemory = z.infer<typeof relayProcessMemorySchema>
 
 /**
  * Builds the control-plane portion of a Relay snapshot update. High-frequency
@@ -3707,7 +3920,6 @@ function relayNodeControlState(node: RelayNode) {
   const {
     cpu: _cpu,
     memory: _memory,
-    relayMemory: _relayMemory,
     relayResources: _relayResources,
     storage: _storage,
     uptimeSeconds: _uptimeSeconds,
@@ -3780,6 +3992,7 @@ export type RelayFileActivityEntry = z.infer<
 export type RelayFileActivity = z.infer<typeof relayFileActivitySchema>
 export type RelayAuditQuery = z.infer<typeof relayAuditQuerySchema>
 export type RelayAuditRecord = z.infer<typeof relayAuditRecordSchema>
+export type RelayPowerAction = z.infer<typeof relayPowerActionSchema>
 export type RelayInstanceAction = z.infer<typeof relayInstanceActionSchema>
 export type RelayConsoleLevel = z.infer<typeof relayConsoleLevelSchema>
 export type RelayConsoleSegment = z.infer<typeof relayConsoleSegmentSchema>
@@ -3818,4 +4031,3 @@ export type RelayConsoleShareInput = z.infer<
 export type RelayMclogsUploadResult = z.infer<
   typeof relayMclogsUploadResultSchema
 >
-export type RelayLatestLog = z.infer<typeof relayLatestLogSchema>

@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto"
+import { generateKeyPairSync, randomUUID } from "node:crypto"
 
 import { assert, layer } from "@effect/vitest"
 import { Cause, Deferred, Effect, Exit, Fiber, Layer } from "effect"
@@ -8,6 +8,7 @@ import { Database } from "@/effect/database"
 import { disposeAppRuntime } from "@/effect/runtime"
 import type { AuthenticatedUser } from "@/lib/auth-session"
 import { fileRootKey } from "@/lib/file-lanes"
+import { encryptPrivateKey } from "@/lib/relay-registry"
 import { exclusive } from "@/operations/lanes"
 import { inLanes } from "@/operations/operation"
 import { testOperationsEngine } from "@/operations/test/engine"
@@ -20,17 +21,26 @@ import {
   insertUser,
 } from "@/test/seed"
 
-import { advanceRelayTransferEffect } from "./relay-transfers.server"
+import {
+  advanceRelayTransferEffect,
+  cancelRelayTransferEffect,
+  relayTransferStatusEffect,
+} from "./relay-transfers.server"
 
 // The Relays are the only fake: the source has packed the transfer, the
 // destination hasn't started pulling it, and every change asked of them is
 // recorded.
 const relayChanges = vi.hoisted(() => [] as Array<string>)
+// Everything asked of them, reads included.
+const relayRequests = vi.hoisted(() => [] as Array<string>)
+// What each destination was asked to pull.
+const pullsStarted = vi.hoisted(() => [] as Array<{ grant: string }>)
 // Called as the source's packed transfer is read, after the first check.
 const onSourceRead = vi.hoisted(() => ({ current: () => {} }))
 vi.mock("@/lib/relay-connection", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/relay-connection")>()),
   relayRpc: async (_relay: unknown, operation: string, payload: unknown) => {
+    relayRequests.push(operation)
     if (operation === "transfer.pull.get") return null
     if (operation === "transfer.source.get") {
       onSourceRead.current()
@@ -47,15 +57,25 @@ vi.mock("@/lib/relay-connection", async (importOriginal) => ({
       }
     }
     relayChanges.push(operation)
+    if (operation === "transfer.pull.start") {
+      pullsStarted.push(payload as { grant: string })
+      // Its record is read on the next look.
+      return null
+    }
     return {}
   },
 }))
+// Hearth signs each pull's grant with the key it's paired to the source
+// under.
+vi.stubEnv("BETTER_AUTH_SECRETS", `1:${"x".repeat(32)}`)
 
 afterAll(() => disposeAppRuntime())
 
-const relayId = "r".repeat(43)
-const sourceId = "a1".repeat(20)
-const destinationId = "b2".repeat(20)
+const relayId = "1".repeat(12)
+const otherRelayId = "2".repeat(12)
+const otherRelayFingerprint = "f".repeat(43)
+const sourceId = "a1".repeat(6)
+const destinationId = "b2".repeat(6)
 const user = {
   email: "mover@example.test",
   emailVerified: true,
@@ -73,13 +93,17 @@ const request = {
 
 // The person's grant on a game server, with just these permissions.
 const grants = new Map<string, string>()
-const allow = (instanceId: string, permissions: ReadonlyArray<string>) =>
+const allow = (
+  instanceId: string,
+  permissions: ReadonlyArray<string>,
+  onRelayId = relayId
+) =>
   Effect.gen(function* () {
     const id = randomUUID()
     grants.set(instanceId, id)
     yield* insertGrant({
       id,
-      relayId,
+      relayId: onRelayId,
       resourceId: instanceId,
       resourceType: "instance",
       userId: user.id,
@@ -158,6 +182,159 @@ describeMysql("Copying files between Relays", () => {
             )
           }
           assert.deepStrictEqual(relayChanges, [])
+        })
+    )
+
+    it.effect(
+      "copies a database only for someone who may back it up and restore it",
+      () =>
+        Effect.gen(function* () {
+          yield* resetDatabase
+          relayRequests.length = 0
+          yield* insertUser(user.id, { emailVerifiedAt: new Date() })
+          yield* insertRelay(relayId)
+          // Exporting and importing a dump uses the database's own login.
+          // Its Relay copies it as its administrator, which those don't
+          // stand for.
+          for (const [databaseId, permission] of [
+            [sourceId, "database.dump.export"],
+            [destinationId, "database.dump.import"],
+          ] as const) {
+            const id = randomUUID()
+            yield* insertGrant({
+              id,
+              relayId,
+              resourceId: databaseId,
+              resourceType: "database",
+              userId: user.id,
+            })
+            yield* insertRows("access_selection", {
+              access_id: id,
+              selection_key: permission,
+              selection_kind: "permission",
+            })
+          }
+          const handle = {
+            destination: { relayId, rootId: `database:${destinationId}` },
+            source: { relayId, rootId: `database:${sourceId}` },
+            transferId: "transfer-database",
+          }
+
+          for (const asked of [
+            relayTransferStatusEffect(user, handle),
+            cancelRelayTransferEffect(user, handle),
+          ]) {
+            const exit = yield* Effect.exit(asked)
+            assert.isTrue(Exit.isFailure(exit))
+            if (Exit.isFailure(exit)) {
+              assert.match(
+                String(Cause.squash(exit.cause)),
+                /^PermissionDeniedError/
+              )
+            }
+          }
+          assert.deepStrictEqual(relayRequests, [])
+        })
+    )
+
+    it.effect(
+      "copies a volume only for someone who may back it up and restore it on its Relay",
+      () =>
+        Effect.gen(function* () {
+          yield* resetDatabase
+          relayRequests.length = 0
+          yield* insertUser(user.id, { emailVerifiedAt: new Date() })
+          yield* insertRelay(relayId)
+          // Configuring the Relay, and reading and writing files, aren't
+          // backing a volume up and restoring it, which its Relay does.
+          const id = randomUUID()
+          yield* insertGrant({
+            id,
+            relayId,
+            resourceId: relayId,
+            resourceType: "relay",
+            userId: user.id,
+          })
+          for (const permission of [
+            "relay.configure",
+            "instance.files.read",
+            "instance.files.write",
+          ]) {
+            yield* insertRows("access_selection", {
+              access_id: id,
+              selection_key: permission,
+              selection_kind: "permission",
+            })
+          }
+          const handle = {
+            destination: { relayId, rootId: `volume:${"b".repeat(40)}` },
+            source: { relayId, rootId: `volume:${"a".repeat(40)}` },
+            transferId: "transfer-volume",
+          }
+
+          for (const asked of [
+            relayTransferStatusEffect(user, handle),
+            cancelRelayTransferEffect(user, handle),
+          ]) {
+            const exit = yield* Effect.exit(asked)
+            assert.isTrue(Exit.isFailure(exit))
+            if (Exit.isFailure(exit)) {
+              assert.match(
+                String(Cause.squash(exit.cause)),
+                /^PermissionDeniedError/
+              )
+            }
+          }
+          assert.deepStrictEqual(relayRequests, [])
+        })
+    )
+
+    it.effect(
+      "has the destination pull under a grant that names it by its key",
+      () =>
+        Effect.gen(function* () {
+          yield* resetDatabase
+          relayChanges.length = 0
+          pullsStarted.length = 0
+          onSourceRead.current = () => {}
+          yield* insertUser(user.id, { emailVerifiedAt: new Date() })
+          yield* insertRelay(relayId, {
+            client_private_key_ciphertext: encryptPrivateKey(
+              generateKeyPairSync("ed25519")
+                .privateKey.export({ format: "pem", type: "pkcs8" })
+                .toString()
+            ),
+          })
+          yield* insertRelay(otherRelayId, {
+            fingerprint: otherRelayFingerprint,
+          })
+          yield* insertInstance(relayId, sourceId)
+          yield* insertInstance(otherRelayId, destinationId)
+          yield* allow(sourceId, ["instance.files.read"])
+          yield* allow(destinationId, ["instance.files.write"], otherRelayId)
+
+          yield* advanceRelayTransferEffect(
+            user,
+            {
+              destination: {
+                path: "",
+                relayId: otherRelayId,
+                rootId: destinationId,
+              },
+              source: request.source,
+            },
+            "transfer-two"
+          )
+
+          // The source lets only the Relay whose key has this fingerprint
+          // fetch, so a grant that named it any other way fetches nothing.
+          assert.strictEqual(pullsStarted.length, 1)
+          const [encoded] = pullsStarted[0]!.grant.split(".")
+          const grant = JSON.parse(
+            Buffer.from(encoded!, "base64url").toString("utf8")
+          ) as { audience: string; peer: string }
+          assert.strictEqual(grant.peer, otherRelayFingerprint)
+          assert.strictEqual(grant.audience, relayId)
         })
     )
   })

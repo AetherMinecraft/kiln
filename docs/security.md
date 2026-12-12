@@ -2,7 +2,7 @@
 
 Kiln checks the software it runs against known vulnerabilities, says plainly
 whether each image and host is safe, and offers what fixes it. Kiln's
-**Security** page (`/kiln/security`, for platform administrators) lists every
+**Security** page (`/kiln/info/security`, for platform administrators) lists every
 image and Relay host, worst first, narrowed with the instance picker. A
 resource's Info rail has a **Security** row with the same word on what it runs,
 for anyone who can see it. It never moves the page, and for administrators it
@@ -146,7 +146,7 @@ goes to people who can act on it:
 | ---------------------------------- | ------------------------------ |
 | A Relay's host and Kiln's services | `relay.update`                 |
 | Game server                        | `instance.configuration.write` |
-| Database                           | `database.power`               |
+| Database                           | `instance.power.restart`       |
 | App                                | `app.manage`                   |
 
 Platform administrators hold all of them. In **Settings → Notifications**,
@@ -171,15 +171,19 @@ image). A platform Relay mounts the `kiln-hearth-data` volume at `/var/lib/kiln`
 so it survives Hearth's updates; a Hearth run any other way without a volume
 there downloads it again each time its container is recreated.
 
-| Variable                    | Where  | Default                                                    |
-| --------------------------- | ------ | ---------------------------------------------------------- |
-| `KILN_RELAY_SYFT_PATH`      | Relay  | `/usr/local/bin/syft`                                      |
-| `KILN_GRYPE_PATH`           | Hearth | `grype` on `PATH`                                          |
-| `KILN_VULNERABILITY_DB_DIR` | Hearth | `/var/lib/kiln/vulnerability-db`, or a temporary directory |
+| Variable                     | Where  | Default                                                    |
+| ---------------------------- | ------ | ---------------------------------------------------------- |
+| `KILN_RELAY_SYFT_PATH`       | Relay  | `/usr/local/bin/syft`                                      |
+| `KILN_GRYPE_PATH`            | Hearth | `grype` on `PATH`                                          |
+| `KILN_VULNERABILITY_DB_DIR`  | Hearth | `/var/lib/kiln/vulnerability-db`, or a temporary directory |
+| `KILN_SECURITY_SCANS_PAUSED` | Hearth | `false`; `true` in the development stack                   |
 
 The Relay's data directory must be a volume, as it is in every supported
-install, so its helpers can hand inventories back to it. Relays older than the
-`security-inventory-v1` feature show as waiting until they're updated.
+install, so its helpers can hand inventories back to it.
+
+`KILN_SECURITY_SCANS_PAUSED` decides whether scans run until a platform
+administrator pauses or resumes them in Security, after which their choice
+holds. The development stack starts with them paused.
 
 ## Limits
 

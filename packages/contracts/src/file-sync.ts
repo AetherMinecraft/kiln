@@ -1,5 +1,7 @@
 import { z } from "zod"
 
+import { instanceIdSchema } from "./instance-id.js"
+
 export const fileSyncRelativePathSchema = z
   .string()
   .min(1)
@@ -63,7 +65,7 @@ export const fileSyncManifestSchema = z
 export const relayFileSyncPrepareSchema = fileSyncDeploymentSchema
   .extend({
     deleteManaged: z.boolean(),
-    instanceId: z.string().regex(/^[a-f\d]{40}$/u),
+    instanceId: instanceIdSchema,
   })
   .strict()
 
@@ -72,7 +74,7 @@ export const relayFileSyncActivateSchema = fileSyncDeploymentSchema
     deletions: z.array(fileSyncDeletionSchema).max(2_000),
     directories: z.array(fileSyncRelativePathSchema).max(2_000),
     files: z.array(fileSyncActivationFileSchema).max(2_000),
-    instanceId: z.string().regex(/^[a-f\d]{40}$/u),
+    instanceId: instanceIdSchema,
     maxDelete: z.number().int().min(0).max(100_000),
   })
   .strict()
@@ -88,7 +90,7 @@ export const relayFileSyncActivateSchema = fileSyncDeploymentSchema
   )
 
 export const relayFileSyncCleanupSchema = fileSyncDeploymentSchema
-  .extend({ instanceId: z.string().regex(/^[a-f\d]{40}$/u) })
+  .extend({ instanceId: instanceIdSchema })
   .strict()
 
 export const relayFileSyncPrepareResultSchema = fileSyncDeploymentSchema

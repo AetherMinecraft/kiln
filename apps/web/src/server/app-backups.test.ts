@@ -4,22 +4,28 @@ import { assert, layer } from "@effect/vitest"
 import { Effect } from "effect"
 import { afterAll, vi } from "vite-plus/test"
 
-import { createAppRecordEffect } from "@/effect/managed-apps"
+import {
+  createAppRecordEffect,
+  updateAppConfigEffect,
+} from "@/effect/managed-apps"
 import { disposeAppRuntime } from "@/effect/runtime"
 import type { AuthenticatedUser } from "@/lib/auth-session"
 import type { AccessPermission } from "@/lib/permissions"
 import {
-  createAppBackupsHandler,
+  getAppBackupsHandler,
   listUnfinishedRestoresHandler,
   resolveUnfinishedRestoreHandler,
 } from "@/server/app-backups.server"
+import { createBackupRunHandler } from "@/server/backup-runs.server"
 import { TestDatabase, describeMysql, resetDatabase } from "@/test/database"
-import { insertGrant, insertRelay, insertRows, selectRows } from "@/test/seed"
+import { insertGrant, insertRelay, insertRows } from "@/test/seed"
 
-const relayId = "r".repeat(43)
-const appId = "a".repeat(40)
-const otherAppId = "b".repeat(40)
+const relayId = "1".repeat(12)
+const appId = "a".repeat(12)
+const otherAppId = "b".repeat(12)
 const kilnVolumeId = "c".repeat(40)
+const goneVolumeId = "d".repeat(40)
+const ownVolumeId = "e".repeat(40)
 const taskId = "0b7c9d2e-4f1a-4c3b-9d8e-7f6a5b4c3d2e"
 
 // The Relay is the only network boundary: it lists volumes and unfinished
@@ -27,6 +33,8 @@ const taskId = "0b7c9d2e-4f1a-4c3b-9d8e-7f6a5b4c3d2e"
 // to a Relay that's offline.
 const relay = vi.hoisted(() => ({
   dispatched: [] as Array<{ batch?: { id: string; size: number } }>,
+  // The Apps that use the Kiln volume.
+  kilnUsers: [] as Array<string>,
   resolved: [] as Array<string>,
   unfinished: [] as Array<{ kind: "app" | "volume"; id: string }>,
 }))
@@ -49,23 +57,25 @@ vi.mock("@/lib/relay-connection", async (importOriginal) => ({
       relay.unfinished = []
       return { resolved: true, taskId: payload.taskId }
     }
+    // It takes whichever volumes a configuration says it mounts.
+    if (operation === "app.volumes.write") return {}
     if (operation !== "relay.volumes.read") throw new Error("Relay is offline")
     const volume = (
       id: string,
-      owner: { appId: string; volume: string } | null,
+      name: string,
       users: ReadonlyArray<string>
     ) => ({
       createdAt: null,
-      dockerName: `docker-${id.replace("/", "-")}`,
+      dockerName: `kiln-${id.slice(0, 8)}`,
       id,
-      kind: owner ? "app" : "kiln",
+      kind: "kiln",
       mountpoint: null,
       mounts: [],
-      name: owner?.volume ?? "media",
-      owner,
+      name,
       sizeBytes: null,
       users: users.map((user) => ({
         appId: user,
+        composeKey: null,
         configured: true,
         mounted: false,
       })),
@@ -74,11 +84,12 @@ vi.mock("@/lib/relay-connection", async (importOriginal) => ({
       filesAvailable: false,
       measuring: false,
       protection: { ready: true, reason: null },
+      missing: [],
       uncovered: [],
       volumes: [
-        volume(`${appId}/pgdata`, { appId, volume: "pgdata" }, [appId]),
-        // Another App mounts the Kiln volume.
-        volume(kilnVolumeId, null, [otherAppId]),
+        // One only the App uses, as its Compose file's or its Brick's is.
+        volume(ownVolumeId, "pgdata", [appId]),
+        volume(kilnVolumeId, "media", relay.kilnUsers),
       ],
     }
   },
@@ -144,9 +155,29 @@ const seed = Effect.gen(function* () {
   yield* resetDatabase
   yield* insertRelay(relayId)
   relay.dispatched = []
+  // Another App mounts the Kiln volume.
+  relay.kilnUsers = [otherAppId]
   relay.resolved = []
   relay.unfinished = []
 })
+
+// Both volumes backed up, by an administrator.
+const backUp = Effect.promise(() =>
+  createBackupRunHandler(
+    { ...user, id: "administrator", role: "admin" },
+    {
+      consistency: "live",
+      name: "Before the upgrade",
+      storageIds: [null],
+      targets: [ownVolumeId, kilnVolumeId].map((id) => ({
+        id,
+        kind: "volume" as const,
+        relayId,
+      })),
+    },
+    "administrator"
+  )
+)
 
 const rejection = (run: () => Promise<unknown>) =>
   Effect.tryPromise({ try: run, catch: (error) => error as Error }).pipe(
@@ -156,42 +187,69 @@ const rejection = (run: () => Promise<unknown>) =>
 
 describeMysql("App backups", () => {
   layer(TestDatabase)((it) => {
-    it.effect("backs up an App's folder and its own volumes as one batch", () =>
-      Effect.gen(function* () {
-        yield* seed
-        yield* createAppRecordEffect({
-          appId,
-          createdBy: "someone-else",
-          name: "Website",
-          relayId,
-        })
-        yield* grant(["app.files.read"])
-
-        yield* Effect.promise(() =>
-          createAppBackupsHandler(user, {
-            appId,
-            consistency: "live",
-            name: "Before the upgrade",
-            relayId,
-            storageIds: [null],
+    // What an App keeps is on the volumes it mounts, one another App uses
+    // too. Each volume's backups are its own to see, and one the App mounts
+    // that its Relay doesn't have is said to be missing.
+    it.effect(
+      "shows each volume an App uses, its backups only to who may see them, and one that is missing",
+      () =>
+        Effect.gen(function* () {
+          yield* seed
+          relay.kilnUsers = [appId, otherAppId]
+          const mount = (id: string, volumeId: string, target: string) => ({
+            id,
+            readOnly: false,
+            service: null,
+            source: { type: "volume" as const, volumeId },
+            target,
           })
-        )
+          yield* createAppRecordEffect({
+            appId,
+            createdBy: "someone-else",
+            mounts: [mount("sharedmount1", kilnVolumeId, "/media")],
+            name: "Website",
+            relayId,
+          })
+          const access = yield* grant(["app.read", "instance.files.read"])
+          yield* backUp
 
-        const backups = yield* selectRows<{
-          batch_id: string | null
-          target_id: string
-          target_kind: string
-        }>("backup")
-        assert.sameDeepMembers(
-          backups.map(({ target_id, target_kind }) => [target_kind, target_id]),
-          [
-            ["app", appId],
-            ["volume", `${appId}/pgdata`],
-          ]
-        )
-        assert.strictEqual(new Set(backups.map((row) => row.batch_id)).size, 1)
-        assert.isNotNull(backups[0]?.batch_id)
-      })
+          const read = Effect.promise(() =>
+            getAppBackupsHandler(user, { appId, relayId })
+          )
+          const shown = Effect.map(read, ({ targets }) =>
+            targets.map((target) => [
+              target.id,
+              target.readable,
+              target.latest !== null,
+            ])
+          )
+          // Someone who may only see the App's is shown that the volume is
+          // one of its, not its backups.
+          assert.sameDeepMembers(yield* shown, [
+            [ownVolumeId, false, false],
+            [kilnVolumeId, false, false],
+          ])
+          yield* insertRows("access_selection", {
+            access_id: access,
+            selection_kind: "permission",
+            selection_key: "backup.read",
+          })
+          assert.sameDeepMembers(yield* shown, [
+            [ownVolumeId, true, true],
+            [kilnVolumeId, true, true],
+          ])
+
+          // A volume its configuration mounts that its Relay doesn't have.
+          assert.deepStrictEqual((yield* read).missing, [])
+          yield* updateAppConfigEffect(relayId, appId, (config) => ({
+            ...config,
+            mounts: [
+              ...config.mounts,
+              mount("gonemount001", goneVolumeId, "/uploads"),
+            ],
+          }))
+          assert.deepStrictEqual((yield* read).missing, [goneVolumeId])
+        })
     )
 
     it.effect(
@@ -203,11 +261,15 @@ describeMysql("App backups", () => {
           const access = yield* grant(["backup.read", "backup.restore"])
 
           const message = yield* rejection(() =>
-            resolveUnfinishedRestoreHandler(user, {
-              action: "finish",
-              relayId,
-              taskId,
-            })
+            resolveUnfinishedRestoreHandler(
+              user,
+              {
+                action: "finish",
+                relayId,
+                taskId,
+              },
+              user.id
+            )
           )
           assert.include(message, "change each App's files")
           assert.deepStrictEqual(relay.resolved, [])
@@ -219,14 +281,18 @@ describeMysql("App backups", () => {
           yield* insertRows("access_selection", {
             access_id: access,
             selection_kind: "permission",
-            selection_key: "app.files.write",
+            selection_key: "instance.files.write",
           })
           yield* Effect.promise(() =>
-            resolveUnfinishedRestoreHandler(user, {
-              action: "finish",
-              relayId,
-              taskId,
-            })
+            resolveUnfinishedRestoreHandler(
+              user,
+              {
+                action: "finish",
+                relayId,
+                taskId,
+              },
+              user.id
+            )
           )
           assert.deepStrictEqual(relay.resolved, [taskId])
         })

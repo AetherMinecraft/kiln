@@ -9,13 +9,11 @@
 import { randomUUID, sign } from "node:crypto"
 
 import {
-  appIdFromFileRoot,
   databaseIdFromFileRoot,
-  isRelayFileRoot,
-  relayPeerTransfersV1Feature,
+  peerTransferAction,
+  volumeIdFromTransferRoot,
   RelayTransferPullSchema,
   RelayTransferSourceSchema,
-  type AccessPermission,
   type RelayPeerEndpoint,
   type RelayPeerTransferGrant,
   type RelayTransferPull,
@@ -33,7 +31,10 @@ import {
   runOperationPromise,
   signedIn,
 } from "@/operations/operation"
-import { requireRelayPermissionEffect } from "@/lib/access-control"
+import {
+  requireFileRootPermissionEffect,
+  requireRelayPermissionsEffect,
+} from "@/lib/access-control"
 import type { AuthenticatedUser } from "@/lib/auth-session"
 import type { PersistedRelay } from "@/lib/relay-registry"
 
@@ -60,11 +61,7 @@ export interface RelayTransferRequest {
 
 /** Something that keeps a transfer from starting, and what fixes it. */
 export interface RelayTransferProblem {
-  readonly code:
-    | "database_root"
-    | "hearth_access"
-    | "relay_offline"
-    | "relay_outdated"
+  readonly code: "hearth_access" | "relay_offline"
   readonly relayId: string
   readonly message: string
   readonly remedy: string
@@ -127,10 +124,10 @@ export const preflightRelayTransferEffect = Effect.fn(
 })
 
 /**
- * What would keep files moving from a root on one Relay to a root on
- * another, whatever the person may do: an offline or outdated Relay, a root
- * that can't be copied as files, or a pairing that doesn't let Hearth move
- * files in or out. The roots needn't exist yet; only their kind matters.
+ * What would keep a root on one Relay from being copied to a root on
+ * another, whatever the person may do: an offline Relay, or a pairing that
+ * doesn't let Hearth take it out or put it in. The roots needn't exist yet;
+ * only their kind matters.
  */
 export const relayTransferProblemsEffect = Effect.fn("RelayTransfers.problems")(
   function* (input: {
@@ -144,19 +141,7 @@ export const relayTransferProblemsEffect = Effect.fn("RelayTransfers.problems")(
       [input.source, input.sourceRootId, "download"],
       [input.destination, input.destinationRootId, "upload"],
     ] as const
-    const { relayConnectionFeatures } = yield* Effect.promise(
-      () => import("@/lib/relay-connection")
-    )
     for (const [relay, rootId, direction] of sides) {
-      if (databaseIdFromFileRoot(rootId) !== null) {
-        problems.push({
-          code: "database_root",
-          message: "Databases can't be copied as files",
-          relayId: relay.id,
-          remedy: "Export the database's dump and import it on the other Relay",
-        })
-        continue
-      }
       if (!(yield* relayReachable(relay))) {
         problems.push({
           code: "relay_offline",
@@ -166,17 +151,16 @@ export const relayTransferProblemsEffect = Effect.fn("RelayTransfers.problems")(
         })
         continue
       }
-      if (!relayConnectionFeatures(relay.id).has(relayPeerTransfersV1Feature)) {
-        problems.push({
-          code: "relay_outdated",
-          message: `${relay.name} can't copy files between Relays yet`,
-          relayId: relay.id,
-          remedy: `Update ${relay.name} to the latest Kiln release`,
-        })
-        continue
-      }
-      const action = clientTransferAction(rootId, direction)
-      if (relay.role !== "full_access" && !relay.actions.includes(action)) {
+      // The source packs and then serves what it packed, under a grant
+      // Hearth signs; the destination installs.
+      const steps =
+        direction === "download"
+          ? (["pack", "serve"] as const)
+          : (["install"] as const)
+      const action = steps
+        .map((step) => peerTransferAction(rootId, step))
+        .find((needed) => !relay.actions.includes(needed))
+      if (relay.role !== "full_access" && action) {
         problems.push({
           code: "hearth_access",
           message: `Hearth isn't allowed to ${direction} files on ${relay.name}`,
@@ -489,8 +473,8 @@ export const cancelRelayTransferEffect = Effect.fn("RelayTransfers.cancel")(
   }
 )
 
-// The person may read files under the source root and write under the
-// destination's, on Relays this Hearth has.
+// The person may copy what the source root holds into the destination's, on
+// Relays this Hearth has.
 const authorizeTransferEffect = Effect.fn("RelayTransfers.authorize")(
   function* (user: AuthenticatedUser, request: RelayTransferRequest) {
     const { activeRelay } = yield* Effect.promise(
@@ -519,47 +503,37 @@ const authorizeTransferEffect = Effect.fn("RelayTransfers.authorize")(
   }
 )
 
+// What copying a root out of or into a Relay takes of the person. A folder's
+// files take what they do anywhere. A database is dumped and restored by
+// its Relay as its backups are, with no login from whoever asks, so it
+// takes what making a backup and taking it off the Relay do, or what
+// restoring one does, as its Relay asks of Hearth's pairing
+// (`peerTransferAction`): never what exporting or importing a dump with the
+// database's own login does. A volume is archived and filled by its Relay
+// as its backups are too, and takes the same on the Relay, as they do.
 function requireRootPermission(
   user: AuthenticatedUser,
   relayId: string,
   rootId: string,
   access: "read" | "write"
 ) {
-  if (isRelayFileRoot(rootId)) {
-    if (rootId !== relayId) {
-      return Effect.fail(new RelayTransferError({ message: "Relay not found" }))
-    }
-    return requireRelayPermissionEffect({
-      permission: `relay.files.${access}` satisfies AccessPermission,
-      relayId,
-      user,
-    })
-  }
-  const appId = appIdFromFileRoot(rootId)
-  if (appId) {
-    return requireRelayPermissionEffect({
-      appId,
-      permission: `app.files.${access}` satisfies AccessPermission,
-      relayId,
-      user,
-    })
-  }
   const databaseId = databaseIdFromFileRoot(rootId)
-  if (databaseId) {
-    return requireRelayPermissionEffect({
-      databaseId,
-      permission:
-        access === "read" ? "database.dump.export" : "database.dump.import",
+  if (databaseId !== null || volumeIdFromTransferRoot(rootId) !== null) {
+    return requireRelayPermissionsEffect({
+      ...(databaseId !== null && { databaseId }),
+      permissions:
+        access === "read"
+          ? ["backup.create", "backup.download"]
+          : ["backup.restore"],
       relayId,
       user,
     })
   }
-  return requireRelayPermissionEffect({
-    instanceId: rootId,
-    permission: `instance.files.${access}` satisfies AccessPermission,
-    relayId,
-    user,
-  })
+  return requireFileRootPermissionEffect(user, relayId, rootId, access).pipe(
+    Effect.catchTag("ResourceNotFoundError", (error) =>
+      Effect.fail(new RelayTransferError({ message: error.message }))
+    )
+  )
 }
 
 // Whether this process can reach the Relay, connecting first if it hasn't:
@@ -576,17 +550,6 @@ function relayReachable(relay: PersistedRelay) {
   )
 }
 
-// The Relay client action Hearth needs on a Relay to move files out of or
-// into a root, as the Relay checks it.
-function clientTransferAction(
-  rootId: string,
-  direction: "download" | "upload"
-): string {
-  if (isRelayFileRoot(rootId)) return `relay.files.${direction}`
-  if (appIdFromFileRoot(rootId) !== null) return `app.files.${direction}`
-  return `instance.files.${direction}`
-}
-
 // A grant for the destination to fetch one artifact from the source, signed
 // with the key Hearth is paired to the source under.
 const signGrant = Effect.fn("RelayTransfers.signGrant")(function* (
@@ -600,13 +563,24 @@ const signGrant = Effect.fn("RelayTransfers.signGrant")(function* (
   const credentials = yield* Effect.tryPromise(() =>
     loadRelayCredentials(source.id)
   )
+  // The source checks the key each request is signed with against this, so
+  // it names the destination by its key, not by its ID.
+  if (!destination.fingerprint) {
+    // Pairing it again in place is refused while this record holds its
+    // address, so the record goes first.
+    return yield* Effect.fail(
+      new Error(
+        `Hearth doesn't know ${destination.name}'s key, so it can't let it fetch from another Relay. Remove ${destination.name} from Hearth and pair it again.`
+      )
+    )
+  }
   const now = Date.now()
   const grant: RelayPeerTransferGrant = {
     audience: source.id,
     expiresAt: now + Duration.toMillis(GRANT_LIFETIME),
     issuedAt: now,
     issuer: credentials.clientId,
-    peer: destination.id,
+    peer: destination.fingerprint,
     sha256: artifact.sha256,
     size: artifact.size,
     transferId: artifact.transferId,

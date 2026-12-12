@@ -8,7 +8,7 @@ import { WebSocket } from "ws"
 import {
   relayBrowserConsoleProtocol,
   relayBrowserProofTranscript,
-  type RelayBrowserCapabilityV2,
+  type RelayBrowserCapability,
   type RelayConsoleLine,
   type RelayManagedDatabase,
 } from "@workspace/contracts"
@@ -23,7 +23,7 @@ import type { FilesystemDriver } from "./files.js"
 import { OperationLanes } from "./operation-lanes.js"
 
 const origin = "https://hearth.test"
-const relayId = "relay-test-fingerprint"
+const relayId = "0123456789ab"
 // A server and a database can share an ID; their consoles stay apart.
 const sharedId = "resource-test"
 const openResources: Array<() => Promise<void>> = []
@@ -178,7 +178,7 @@ async function startRelay(
   const client = {
     actions: clientGrant.actions ?? [
       "instance.console.read",
-      "database.logs.read",
+      "instance.logs.read",
     ],
     createdAt: Date.now(),
     id: "hearth-test",
@@ -250,11 +250,14 @@ async function startRelay(
         authorize: () =>
           Promise.reject(new Error("Not the Hearth this Relay installed")),
         container: (target) => Promise.resolve(`kiln-${target}`),
-      }
+      },
+      (id, component) =>
+        `kiln-ts-${id}${component === "coredns" ? "-dns" : ""}`,
+      () => null
     ),
     docker: {} as DockerDriver,
     filesystem: {} as FilesystemDriver,
-    identity: { fingerprint: relayId } as RelayIdentity,
+    identity: { id: relayId } as RelayIdentity,
     lanes: new OperationLanes(),
     onConsoleStop: () => undefined,
     runEffect: (effect) => Effect.runPromise(effect),
@@ -301,7 +304,7 @@ async function startRelay(
 // Authenticates a socket with a capability built from `overrides`.
 async function authenticate(
   relay: TestRelay,
-  overrides: Partial<RelayBrowserCapabilityV2>
+  overrides: Partial<RelayBrowserCapability>
 ) {
   const socket = relay.connect(origin)
   const messages = messageCollector(socket)
@@ -337,7 +340,7 @@ function sendAuth(
   socket: WebSocket,
   relay: TestRelay,
   challenge: Record<string, unknown>,
-  overrides: Partial<RelayBrowserCapabilityV2>,
+  overrides: Partial<RelayBrowserCapability>,
   keys: { issuerPrivateKey?: KeyObject } = {}
 ): void {
   const authCapability = {
@@ -367,15 +370,15 @@ function sendAuth(
 }
 
 const databaseCapability = {
-  actions: ["database.logs.read"],
+  actions: ["instance.logs.read"],
   instanceId: sharedId,
   resourceKind: "database",
-} satisfies Partial<RelayBrowserCapabilityV2>
+} satisfies Partial<RelayBrowserCapability>
 
 async function attemptAuthentication(
   relay: TestRelay,
   overrides: {
-    capability?: Partial<RelayBrowserCapabilityV2>
+    capability?: Partial<RelayBrowserCapability>
     issuerPrivateKey?: KeyObject
     proofPrivateKey?: KeyObject
     socketOrigin?: string
@@ -421,7 +424,7 @@ function capability(input: {
   capabilityId: string
   keyThumbprint: string
   revision: number
-}): RelayBrowserCapabilityV2 {
+}): RelayBrowserCapability {
   const issuedAt = Date.now()
   return {
     actions: ["instance.console.read"],
@@ -444,7 +447,7 @@ function capability(input: {
 }
 
 function encodeCapability(
-  capability: RelayBrowserCapabilityV2,
+  capability: RelayBrowserCapability,
   privateKey: KeyObject
 ): string {
   const encoded = Buffer.from(JSON.stringify(capability)).toString("base64url")

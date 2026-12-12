@@ -38,17 +38,18 @@ const directAdmissions: Record<string, string> = {
     "The deployment worker, holding the App's lifecycle for the build",
   "apps.ts:app.allocations": "Nested; declared up front with deploys",
   "apps.ts:app.deployment.volumes": "Nested; declared up front with deploys",
+  "apps.ts:app.deployment.volumes.keep":
+    "Nested; a volume its Compose file declares, made as the file is read",
   "lifecycle.ts:instance.allocations":
     "Nested; declared up front with game server changes",
-  "lifecycle.ts:instance.dns":
-    "Nested; the CoreDNS step of a game server's create, startup change, or deletion",
+  "lifecycle.ts:instance.routes":
+    "Nested; the step of a game server's create or startup change that makes its container",
   "lifecycle.ts:tailscale.member.remove":
     "Nested; declared up front with deletion",
   "backups.ts:outcome":
     "The backup worker's tasks, withdrawn if cancelled while they wait",
   "backups.ts:backup.batch":
     "Stopped backup batches, stopping each App once for every member",
-  "backups.ts:backup.coverage": "Nested; declared up front with backups",
   "backups.ts:backup.app.restart":
     "Starting, as the Relay starts, Apps a stopped backup still owes a start",
   "backups.ts:#settleTarRestore":
@@ -60,6 +61,7 @@ const directAdmissions: Record<string, string> = {
   "index.ts:platform.reconcile":
     "The platform worker's pass over Kiln's services",
   "index.ts:platform.restart": "Restarting Hearth once it has its answer",
+  "index.ts:platform.restore": "Restoring Kiln once Hearth has its answer",
   "index.ts:web.certificates.refresh":
     "The certificate worker, applying due certificates to the routes",
 }
@@ -68,13 +70,11 @@ const directAdmissions: Record<string, string> = {
 // persistence order, or admission pressure. One that orders changes to a
 // resource belongs in the lanes instead.
 const semaphores: Record<string, string> = {
-  "apps.ts:#registryLookups": "Bounds registry lookups",
+  "host-ports.ts:#semaphore":
+    "Port leases outlive requests (docs/relay-operations.md)",
+  "image-checks.ts:registryLookups": "Bounds registry lookups",
   "docker.ts:#diskUsageSemaphore": "Bounds disk scans",
   "installation.ts:adoption": "Orders adopting an installation's metadata",
-  "lifecycle.ts:#gamePortSemaphore":
-    "Port leases outlive requests (docs/relay-operations.md)",
-  "lifecycle.ts:#tailscaleDnsSemaphore":
-    "Orders writing Tailscale's CoreDNS file, which starts refresh holding the routes only shared",
   "platform.ts:identifying": "Orders identifying Kiln's services",
   "runtime-recovery.ts:created": "Orders crash recovery's saved state",
   "schedules.ts:#semaphore": "Orders saving schedules",

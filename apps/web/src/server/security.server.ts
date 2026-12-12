@@ -1,6 +1,6 @@
-import type { AccessPermission } from "@workspace/contracts"
+import { instanceKind, type AccessPermission } from "@workspace/contracts"
 
-import { loadAppImageUpdatesEffect } from "@/effect/app-image-updates"
+import { loadInstanceUpdatesEffect } from "@/effect/instance-updates"
 import { loadAppGitHubSourceEffect } from "@/effect/app-deployments"
 import { listRelayAppConfigsEffect } from "@/effect/managed-apps"
 import { listRegistryTagsEffect } from "@/effect/registry-tags"
@@ -11,6 +11,7 @@ import {
   loadSecurityTargetsEffect,
   requestSecurityScanEffect,
   securityResourceNamesEffect,
+  securityScansPausedEffect,
 } from "@/effect/security"
 import { isPlatformAdmin, listUserGrants } from "@/lib/access-control"
 import type { AuthenticatedUser } from "@/lib/auth-session"
@@ -24,6 +25,7 @@ import { effectiveScopePermissions } from "@/lib/resource-permissions"
 import {
   scanRelaySoon,
   securityNotifyPermissions,
+  setSecurityScansPausedEffect,
 } from "@/lib/security-scans.server"
 import {
   groupSecurityFindings,
@@ -42,6 +44,7 @@ import { publishRealtimeChange } from "@/lib/realtime-source.server"
 import { promiseEffect } from "@/effect/promise"
 import {
   operation,
+  platformAdministrator,
   runOperationPromise,
   signedIn,
 } from "@/operations/operation"
@@ -219,7 +222,7 @@ function securityItems(
             ? target.component
             : null,
         fix,
-        name: resource?.name ?? target.resourceId.slice(0, 8),
+        name: resource?.name ?? target.resourceId,
         relayId: target.relayId,
         relayName: resource?.relayName ?? "Relay",
         resourceId: target.resourceId,
@@ -262,7 +265,7 @@ async function securityFixes(
   )
   const imageUpdates = await runAppEffect(
     "security.fixes.imageUpdates",
-    loadAppImageUpdatesEffect(
+    loadInstanceUpdatesEffect(
       [...apps.values()]
         .filter((app) => app.config.sourceType === "image")
         .map((app) => app.appId)
@@ -300,14 +303,17 @@ async function securityFixes(
         return { kind: "game-server" }
       case "app": {
         const app = apps.get(target.resourceId)
-        const allowed = access.holds(target, "app.manage")
+        // Taking an update is a deploy; another version changes the App's
+        // configuration first.
+        const mayDeploy = access.holds(target, "instance.deploy")
+        const mayChange = mayDeploy && access.holds(target, "app.manage")
         const { sourceType } = app?.config ?? {}
         if (sourceType === "image") {
           const update = imageUpdates.get(target.resourceId)
           const image = app?.config.image ?? target.image ?? ""
           return update?.state === "available" && update.latestDigest
-            ? { allowed, image, kind: "deploy-update" }
-            : { allowed, image, kind: "change-version" }
+            ? { allowed: mayDeploy, image, kind: "deploy-update" }
+            : { allowed: mayChange, image, kind: "change-version" }
         }
         const source = sources.get(target.resourceId)
         return {
@@ -360,10 +366,8 @@ async function securityResources(
       if (resources.has(scope)) continue
       resources.set(scope, {
         id: resource.id,
-        kind: resource.type === "instance" ? "server" : resource.type,
-        name:
-          relayNames?.get(`${resource.type}:${resource.id}`) ??
-          resource.id.slice(0, 8),
+        kind: instanceKind(resource.type),
+        name: relayNames?.get(`${resource.type}:${resource.id}`) ?? resource.id,
         relayId: target.relayId,
         relayName,
         scope,
@@ -469,6 +473,9 @@ async function scanSecurityNowFor(
   user: AuthenticatedUser,
   input: { scope: string | null }
 ) {
+  if (await runAppEffect("security.scansPaused", securityScansPausedEffect())) {
+    throw new Error("Scans are paused")
+  }
   const access = await securityAccess(user)
   const parsed = input.scope === null ? null : parseSecurityScope(input.scope)
   if (input.scope !== null && !parsed) throw new Error("Unknown scope")
@@ -520,4 +527,44 @@ async function scanSecurityNowFor(
     })
   }
   return { scopes: scopes.length }
+}
+
+/** Whether scans are paused everywhere, and whether the viewer may change it. */
+export async function getSecurityScanSettingsHandler(): Promise<{
+  canChange: boolean
+  paused: boolean
+}> {
+  const user = await requireEligibleResourceUser()
+  return {
+    canChange: isPlatformAdmin(user),
+    paused: await runAppEffect(
+      "security.scansPaused",
+      securityScansPausedEffect()
+    ),
+  }
+}
+
+// One Hearth-wide setting that no lane guards: pausing twice is pausing.
+const setScansPaused = operation<{ readonly paused: boolean }>()({
+  name: "security.setScansPaused",
+  doing: "Changing whether security scans run",
+  authorize: ({ user }) => platformAdministrator(user),
+  locks: () => [],
+  run: ({ input }) => setSecurityScansPausedEffect(input.paused),
+  audit: () => ({ id: "all", kind: "security" }),
+  publish: () =>
+    publishRealtimeChange({
+      audience: { kind: "authenticated" },
+      topics: ["security"],
+      type: "hearth.invalidate",
+    }),
+})
+
+export async function setSecurityScansPausedHandler(input: {
+  paused: boolean
+}) {
+  await runOperationPromise(setScansPaused, input, {
+    user: await requireEligibleResourceUser(),
+  })
+  return { paused: input.paused }
 }

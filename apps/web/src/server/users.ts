@@ -25,10 +25,17 @@ import {
 } from "@/server/auth"
 import {
   getUserAccessHandler,
+  getUserProfileHandler,
   listManagedUsersHandler,
 } from "@/server/users.server"
 
-export type { ManagedUser, UserAccess } from "@/server/users.server"
+export type {
+  ManagedUser,
+  UserAccess,
+  UserActionAllowance,
+  UserProfile,
+  UserProfileResource,
+} from "@/server/users.server"
 interface UserRow extends RowDataPacket {
   id: string
   name: string
@@ -75,6 +82,13 @@ export const getUserAccess = createServerFn({ method: "GET" })
   .validator(subjectSchema)
   .handler(async ({ data }) =>
     getUserAccessHandler(await requireEligibleResourceUser(), data.userId)
+  )
+
+// One person as their dialog on Kiln's Users page shows them.
+export const getUserProfile = createServerFn({ method: "GET" })
+  .validator(subjectSchema)
+  .handler(async ({ data }) =>
+    getUserProfileHandler(await requireEligibleResourceUser(), data.userId)
   )
 
 const userStatusSchema = subjectSchema.extend({
@@ -324,6 +338,26 @@ export const claimAccount = createServerFn({ method: "POST" })
   .handler(async ({ data }) => {
     const { redeemAccountClaim } = await import("@/lib/account-claims")
     return redeemAccountClaim(data)
+  })
+
+// An invitation link names one account, and setting it up from that link is
+// the invitation's own authority (see `redeemInvitedAccount`).
+export const claimInvitedAccount = createServerFn({ method: "POST" })
+  .validator(
+    z.object({
+      invitation: z.union([
+        z.object({ token: z.string().min(32).max(256) }),
+        z.object({ id: z.uuid(), key: z.string().min(32).max(128) }),
+      ]),
+      password: z.string().min(12).max(128),
+      displayName: z.string().trim().min(1).max(16),
+    })
+  )
+  .handler(async ({ data }) => {
+    const address = await requestClientAddress()
+    assertRequestRateLimit(`account.invitation:${address}`, 10, 10 * 60_000)
+    const { redeemInvitedAccount } = await import("@/lib/account-claims")
+    return redeemInvitedAccount(data)
   })
 
 async function publishUserChange(

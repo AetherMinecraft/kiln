@@ -54,6 +54,66 @@ import { webHostnameProxy } from "./0053_web_hostname_proxy"
 import { explicitBackupDestinations } from "./0054_explicit_backup_destinations"
 import { notificationMerging } from "./0055_notification_merging"
 import { appVolumeFileRoots } from "./0056_app_volume_file_roots"
+import { backupRestoreDestinations } from "./0057_backup_restore_destinations"
+import { instanceIds } from "./0058_instance_ids"
+import { instanceDeployments } from "./0059_instance_deployments"
+import { schedulesInUtc } from "./0060_schedules_in_utc"
+import { instanceFilePermissions } from "./0061_instance_file_permissions"
+import { instancePowerPermissions } from "./0062_instance_power_permissions"
+import { instanceDeployPermission } from "./0063_instance_deploy_permission"
+import { databaseDeployments } from "./0064_database_deployments"
+import { instanceLimitsPermission } from "./0065_instance_limits_permission"
+import { databaseBricks } from "./0066_database_bricks"
+import { instanceUpdates } from "./0067_instance_updates"
+import { instanceBrickUpdates } from "./0068_instance_brick_updates"
+import { instanceUpdateNotifications } from "./0069_instance_update_notifications"
+import { instanceBrickCheckTime } from "./0070_instance_brick_check_time"
+import { instanceGroups } from "./0071_instance_groups"
+import { brickRecords } from "./0072_brick_records"
+import { instanceRoutesPermission } from "./0073_instance_routes_permission"
+import { appBackupSchedules } from "./0074_app_backup_schedules"
+import { instanceAddresses } from "./0075_instance_addresses"
+import { instanceTerminalPermission } from "./0076_instance_terminal_permission"
+import { instanceLogsPermission } from "./0077_instance_logs_permission"
+import { primaryAddresses } from "./0078_primary_addresses"
+import { tunnels } from "./0079_tunnels"
+import { tunnelDeployments } from "./0080_tunnel_deployments"
+import { tunnelNames } from "./0081_tunnel_names"
+import { tunnelPrimaryNames } from "@/migrations/0082_tunnel_primary_names"
+import { tunnelBricks } from "@/migrations/0083_tunnel_bricks"
+import { tunnelGateways } from "@/migrations/0084_tunnel_gateways"
+import { domains } from "@/migrations/0085_domains"
+import { manualDomains } from "@/migrations/0086_manual_domains"
+import { tunnelDomains } from "@/migrations/0087_tunnel_domains"
+import { tunnelGatewayDns } from "@/migrations/0088_tunnel_gateway_dns"
+import { relayJoinFeatures } from "@/migrations/0089_relay_join_features"
+import { relayDatabasePermission } from "@/migrations/0090_relay_database_permission"
+import { scheduleVolumeTargets } from "@/migrations/0091_schedule_volume_targets"
+import { backupDestinationIds } from "@/migrations/0092_backup_destination_ids"
+import { resourceMigrations } from "@/migrations/0093_resource_migrations"
+import { resourceMigrationParts } from "@/migrations/0094_resource_migration_parts"
+import { bucketCopyChecks } from "@/migrations/0095_bucket_copy_checks"
+import { relayBackupTasksRead } from "@/migrations/0096_relay_backup_tasks_read"
+import { relayPhantomGameServers } from "@/migrations/0097_relay_phantom_game_servers"
+import { recoverableBackups } from "@/migrations/0098_recoverable_backups"
+import { existingKilnBackups } from "@/migrations/0099_existing_kiln_backups"
+import { backupPasswords } from "@/migrations/0100_backup_passwords"
+import { incrementalDefault } from "./0101_incremental_default"
+import { resourceMigrationDeploy } from "./0102_resource_migration_deploy"
+import { databaseAddresses } from "./0103_database_addresses"
+import { sourceTrustedAccounts } from "./0104_source_trusted_accounts"
+import { appKilnFile } from "./0105_app_kiln_file"
+import { instanceLocations } from "./0106_instance_locations"
+import { auditEventActivity } from "./0107_audit_event_activity"
+import { instanceGroupIcons } from "./0108_instance_group_icons"
+import { installationSettings } from "./0109_installation_settings"
+
+import { appDestinations } from "./0110_app_destinations"
+import { appDestinationResource } from "./0111_app_destination_resource"
+import { storagePrefixes } from "./0112_storage_prefixes"
+import { storageGrants } from "./0113_storage_grants"
+import { appStorage } from "./0114_app_storage"
+import { destinationScopes } from "./0115_destination_scopes"
 
 // Append new migrations with the next id. Never edit or reorder applied ones.
 export const migrations: ReadonlyArray<Migration> = [
@@ -111,4 +171,63 @@ export const migrations: ReadonlyArray<Migration> = [
   explicitBackupDestinations,
   notificationMerging,
   appVolumeFileRoots,
+  backupRestoreDestinations,
+  instanceIds,
+  instanceDeployments,
+  schedulesInUtc,
+  instanceFilePermissions,
+  instancePowerPermissions,
+  instanceDeployPermission,
+  databaseDeployments,
+  instanceLimitsPermission,
+  databaseBricks,
+  instanceUpdates,
+  instanceBrickUpdates,
+  instanceUpdateNotifications,
+  instanceBrickCheckTime,
+  instanceGroups,
+  brickRecords,
+  instanceRoutesPermission,
+  appBackupSchedules,
+  instanceAddresses,
+  instanceTerminalPermission,
+  instanceLogsPermission,
+  primaryAddresses,
+  tunnels,
+  tunnelDeployments,
+  tunnelNames,
+  tunnelPrimaryNames,
+  tunnelBricks,
+  tunnelGateways,
+  domains,
+  manualDomains,
+  tunnelDomains,
+  tunnelGatewayDns,
+  relayJoinFeatures,
+  relayDatabasePermission,
+  scheduleVolumeTargets,
+  backupDestinationIds,
+  resourceMigrations,
+  resourceMigrationParts,
+  bucketCopyChecks,
+  relayBackupTasksRead,
+  relayPhantomGameServers,
+  recoverableBackups,
+  existingKilnBackups,
+  backupPasswords,
+  incrementalDefault,
+  resourceMigrationDeploy,
+  databaseAddresses,
+  sourceTrustedAccounts,
+  appKilnFile,
+  instanceLocations,
+  auditEventActivity,
+  instanceGroupIcons,
+  installationSettings,
+  appDestinations,
+  appDestinationResource,
+  storagePrefixes,
+  storageGrants,
+  appStorage,
+  destinationScopes,
 ]

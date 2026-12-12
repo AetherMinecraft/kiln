@@ -7,10 +7,7 @@ import { afterAll, vi } from "vite-plus/test"
 import { disposeAppRuntime } from "@/effect/runtime"
 import type { AuthenticatedUser } from "@/lib/auth-session"
 import type { AccessPermission } from "@/lib/permissions"
-import {
-  createResourceBackupHandler,
-  restoreResourceBackupHandler,
-} from "@/server/backups.server"
+import { restoreResourceBackupHandler } from "@/server/backups.server"
 import { TestDatabase, describeMysql, resetDatabase } from "@/test/database"
 import {
   insertBackup,
@@ -37,6 +34,7 @@ vi.mock("@/lib/relay-connection", async (importOriginal) => ({
       protection: relay.protectionReady
         ? { ready: true, reason: null }
         : { ready: false, reason: "waiting for Hearth B to connect" },
+      missing: [],
       uncovered: [],
       volumes: [
         {
@@ -47,10 +45,10 @@ vi.mock("@/lib/relay-connection", async (importOriginal) => ({
           mountpoint: null,
           mounts: [],
           name: "media",
-          owner: null,
           sizeBytes: null,
           users: relay.volumeUsers.map((appId) => ({
             appId,
+            composeKey: null,
             configured: true,
             mounted: false,
           })),
@@ -66,8 +64,8 @@ vi.stubEnv("BETTER_AUTH_SECRETS", `1:${"x".repeat(32)}`)
 afterAll(() => disposeAppRuntime())
 
 const at = Date.UTC(2026, 0, 1)
-const relayId = "r".repeat(43)
-const appId = "a".repeat(40)
+const relayId = "1".repeat(12)
+const appId = "a".repeat(12)
 const kilnVolumeId = "c".repeat(40)
 
 const user: AuthenticatedUser = {
@@ -153,9 +151,6 @@ const rejection = (run: () => Promise<unknown>) =>
     Effect.map((error) => error.message)
   )
 
-const count = (table: string) =>
-  selectRows(table).pipe(Effect.map((rows) => rows.length))
-
 const addPermission = (access: string, permission: AccessPermission) =>
   insertRows("access_selection", {
     access_id: access,
@@ -170,44 +165,23 @@ const restoreTasks = selectRows<{ task_kind: string }>("backup_task").pipe(
 describeMysql("App and volume backup authorization", () => {
   layer(TestDatabase)((it) => {
     it.effect(
-      "an App's backup takes permission to read its files, not the Relay's backup permissions",
-      () =>
-        Effect.gen(function* () {
-          yield* seed
-          yield* grant(["backup.create", "backup.download", "backup.read"])
-
-          for (const target of [
-            { id: appId, kind: "app" as const },
-            { id: `${appId}/pgdata`, kind: "volume" as const },
-          ]) {
-            const message = yield* rejection(() =>
-              createResourceBackupHandler(user, {
-                name: "Before the upgrade",
-                relayId,
-                storageIds: [null],
-                target,
-              })
-            )
-            assert.include(message, "do not have permission to back up")
-          }
-          assert.strictEqual(yield* count("backup"), 0)
-        })
-    )
-
-    it.effect(
       "a volume isn't restored while the Relay can't tell which Apps use it",
       () =>
         Effect.gen(function* () {
           yield* seed
           const backupId = yield* seedVolumeBackup
-          yield* grant(["backup.restore", "app.files.write"])
+          yield* grant(["backup.restore", "instance.files.write"])
           relay.protectionReady = false
 
           const message = yield* rejection(() =>
-            restoreResourceBackupHandler(user, {
-              backupId,
-              safetyBackup: false,
-            })
+            restoreResourceBackupHandler(
+              user,
+              {
+                backupId,
+                safetyBackup: false,
+              },
+              user.id
+            )
           )
 
           assert.include(message, "doesn't know yet which Apps use this volume")
@@ -224,21 +198,29 @@ describeMysql("App and volume backup authorization", () => {
           const access = yield* grant(["backup.restore"])
 
           const message = yield* rejection(() =>
-            restoreResourceBackupHandler(user, {
-              backupId,
-              safetyBackup: false,
-            })
+            restoreResourceBackupHandler(
+              user,
+              {
+                backupId,
+                safetyBackup: false,
+              },
+              user.id
+            )
           )
           assert.include(message, "change each App's files")
           assert.deepStrictEqual(yield* restoreTasks, [])
 
           // With it, the restore is queued.
-          yield* addPermission(access, "app.files.write")
+          yield* addPermission(access, "instance.files.write")
           yield* Effect.promise(() =>
-            restoreResourceBackupHandler(user, {
-              backupId,
-              safetyBackup: false,
-            })
+            restoreResourceBackupHandler(
+              user,
+              {
+                backupId,
+                safetyBackup: false,
+              },
+              user.id
+            )
           )
           assert.strictEqual((yield* restoreTasks).length, 1)
         })

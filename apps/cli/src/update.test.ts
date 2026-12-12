@@ -27,6 +27,7 @@ function release(
     assets: [
       {
         name: asset,
+        state: "uploaded",
         size: bytes.length,
         digest: sha256(bytes),
         browser_download_url: `${repository}/releases/download/v${version}/${asset}`,
@@ -35,16 +36,44 @@ function release(
   }
 }
 
-// Fakes GitHub at the network boundary: release metadata, then the asset.
+const commit = "a".repeat(40)
+const buildUrl = `${repository}/actions/runs/1`
+
+// Fakes GitHub at the network boundary: release metadata, a release's
+// commit and its build, then the asset.
 function stubGitHub(
   metadata: unknown,
-  download: (init?: RequestInit) => Response | Promise<Response>
+  download: (init?: RequestInit) => Response | Promise<Response>,
+  build: { status: string; conclusion: string | null } = {
+    status: "completed",
+    conclusion: "success",
+  }
 ) {
-  vi.stubGlobal("fetch", async (url: string | URL, init?: RequestInit) =>
-    String(url).startsWith("https://api.github.com/")
-      ? Response.json(metadata)
-      : download(init)
-  )
+  vi.stubGlobal("fetch", async (url: string | URL, init?: RequestInit) => {
+    const path = String(url)
+    if (!path.startsWith("https://api.github.com/")) return download(init)
+    if (path.includes("/commits/")) return new Response(commit)
+    if (
+      path.includes(
+        `/actions/workflows/nightly-release.yml/runs?head_sha=${commit}`
+      )
+    )
+      return Response.json({
+        workflow_runs: [{ html_url: buildUrl, ...build }],
+      })
+    return Response.json(metadata)
+  })
+}
+
+const nightly = (stamp: string) => `0.1.0-nightly.${stamp}`
+// Released, but without a CLI binary for any platform.
+const withoutCli = (version: string) => ({ ...release(version), assets: [] })
+// Released, with its CLI binary's upload unfinished or failed.
+const uploadingCli = (version: string) => {
+  const metadata = release(version)
+  metadata.assets[0]!.state = "starter"
+  metadata.assets[0]!.size = 0
+  return metadata
 }
 
 async function fixture(
@@ -82,39 +111,84 @@ describe("CLI GitHub updates", () => {
     vi.unstubAllGlobals()
   })
 
-  it("leaves the installation untouched for missing, foreign, or corrupt downloads", async () => {
-    for (const kind of [
-      "missing",
-      "foreign",
-      "digest",
-      "truncated",
-      "version",
-      "http",
-    ]) {
+  it("leaves the installation untouched for foreign or corrupt downloads", async () => {
+    const codes = {
+      foreign: "cli_update_failed",
+      digest: "cli_update_download_failed",
+      version: "cli_update_failed",
+    }
+    for (const kind of ["foreign", "digest", "version"] as const) {
       await fixture(async (directory, target) => {
         const wrongVersion = binary("9.9.9")
         const metadata =
           kind === "version" ? release("1.1.0", wrongVersion) : release()
-        if (kind === "missing") metadata.assets = []
         if (kind === "foreign")
           metadata.assets[0]!.browser_download_url =
             "https://github.com/other/repo/asset"
         if (kind === "digest")
           metadata.assets[0]!.digest = `sha256:${"0".repeat(64)}`
-        stubGitHub(metadata, () => {
-          if (kind === "truncated") return new Response("bad")
-          if (kind === "http") return new Response("bad", { status: 503 })
-          if (kind === "version") return new Response(wrongVersion)
-          return new Response(binary("1.1.0"))
-        })
+        stubGitHub(metadata, () =>
+          kind === "version"
+            ? new Response(wrongVersion)
+            : new Response(binary("1.1.0"))
+        )
 
         const error = await Effect.runPromise(update(target).pipe(Effect.flip))
 
-        assert.equal(error.code, "cli_update_failed", kind)
+        assert.equal(error.code, codes[kind], kind)
         assert.equal(await readFile(target, "utf8"), "old binary", kind)
         assert.deepEqual(await readdir(directory), ["kiln"], kind)
       })
     }
+  })
+
+  it("installs the newest release with this platform's CLI, naming the one passed over", async () => {
+    await fixture(async (_directory, target) => {
+      const older = nightly("20260102.000000")
+      const newest = nightly("20260103.000000")
+      stubGitHub(
+        [uploadingCli(newest), release(older)],
+        () => new Response(binary(older)),
+        { status: "completed", conclusion: "failure" }
+      )
+
+      const result = await Effect.runPromise(
+        update(target, { currentVersion: nightly("20260101.000000") })
+      )
+
+      assert.deepEqual(result, {
+        updated: true,
+        version: older,
+        missing: {
+          version: newest,
+          platform: "linux-x64",
+          build: "failed",
+          url: buildUrl,
+        },
+      })
+      assert.equal(await readFile(target, "utf8"), binary(older).toString())
+    })
+  })
+
+  it("says a newer release's CLI is still building when none has one yet", async () => {
+    await fixture(async (directory, target) => {
+      const current = nightly("20260102.000000")
+      stubGitHub(
+        [withoutCli(nightly("20260103.000000")), release(current)],
+        () => new Response(binary(current)),
+        { status: "in_progress", conclusion: null }
+      )
+
+      const error = await Effect.runPromise(
+        update(target, { currentVersion: current }).pipe(Effect.flip)
+      )
+
+      assert.equal(error.code, "cli_update_unavailable")
+      assert.equal(error.retryable, true)
+      assert.include(error.hint, buildUrl)
+      assert.equal(await readFile(target, "utf8"), "old binary")
+      assert.deepEqual(await readdir(directory), ["kiln"])
+    })
   })
 
   it("cancels a partial download without replacing the executable", async () => {

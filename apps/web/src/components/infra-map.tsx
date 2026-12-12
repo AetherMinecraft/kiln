@@ -117,7 +117,7 @@ const OverviewMap = React.memo(function OverviewMap({
     () => overviewInstances(directory),
     [directory]
   )
-  const services = useServices(includeDomains, instances)
+  const services = useServices(includeDomains)
   const focus =
     scope.kind === "relay"
       ? relays.find((relay) => relay.id === scope.relayId)
@@ -417,8 +417,6 @@ function overviewInstances(directory: Directory): Array<OverviewInstance> {
       relayId: server.relayId,
       name: server.name,
       meta: server.connectAddress || server.game,
-      routeId: server.routeId,
-      tailscale: server.tailscale,
     })),
     ...directory.apps.map((app): OverviewInstance => ({
       key: instanceKey("app", app.relayId, app.id),
@@ -426,8 +424,7 @@ function overviewInstances(directory: Directory): Array<OverviewInstance> {
       id: app.id,
       relayId: app.relayId,
       name: app.name,
-      meta: app.shortId,
-      routeId: app.id,
+      meta: app.id,
     })),
     ...directory.databases.map((database): OverviewInstance => ({
       key: instanceKey("database", database.relayId, database.id),
@@ -435,8 +432,7 @@ function overviewInstances(directory: Directory): Array<OverviewInstance> {
       id: database.id,
       relayId: database.relayId,
       name: database.name,
-      meta: `${engineLabel(database.engine)} · ${database.shortId}`,
-      routeId: database.id,
+      meta: `${engineLabel(database.engine)} · ${database.id}`,
     })),
   ]
 }
@@ -473,15 +469,10 @@ interface ServiceIndex {
 const noServices: ServiceIndex = { relays: new Map(), instances: new Map() }
 
 /**
- * Which Relays and instances use Cloudflare (a managed domain) or Tailscale
- * (a game server on a tailnet). People without the Domains page see only
- * Tailscale. The map never waits for them: the logos appear once the domains
- * arrive.
+ * Which Relays and instances use Cloudflare (a managed domain). The map never
+ * waits for them: the logos appear once the domains arrive.
  */
-function useServices(
-  includeDomains: boolean,
-  instances: ReadonlyArray<OverviewInstance>
-): ServiceIndex {
+function useServices(includeDomains: boolean): ServiceIndex {
   const { data: domains } = useQuery({
     ...domainSettingsQueryOptions(),
     enabled: includeDomains,
@@ -508,13 +499,11 @@ function useServices(
         instanceKey("server", domain.relayId, domain.instanceId),
         "cloudflare"
       )
-    for (const instance of instances)
-      if (instance.tailscale) mark(instance.relayId, instance.key, "tailscale")
     return relays.size === 0 ? noServices : { relays, instances: marked }
-  }, [domains, instances])
+  }, [domains])
 }
 
-const noService: OverviewServices = { cloudflare: false, tailscale: false }
+const noService: OverviewServices = { cloudflare: false }
 
 function selectDomainAssignments(settings: {
   managedDomains: ReadonlyArray<{ relayId: string; instanceId: string }>

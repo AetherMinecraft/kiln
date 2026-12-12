@@ -12,13 +12,25 @@ import {
   DialogTitle,
 } from "@workspace/ui/components/dialog"
 import { showToast } from "@workspace/ui/components/sonner"
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@workspace/ui/components/select"
 import { Switch } from "@workspace/ui/components/switch"
 
 import {
   BackupConfigurationDialog,
   type BackupConfiguration,
 } from "@/components/backup-configuration-dialog"
-import type { Backup } from "@/components/backups/state"
+import { backupIsInBucket, type Backup } from "@/components/backups/state"
+import {
+  RestoreDestinationSelect,
+  useRestoreDestination,
+  type RestoreDestination,
+} from "@/components/backups/restore-destination"
 import { resetActiveBackupRunsToFirstPage } from "@/lib/backup-runs-cache"
 import {
   appDirectoryQueryOptions,
@@ -27,14 +39,13 @@ import {
   relayVolumesQueryOptions,
 } from "@/lib/query-options"
 import {
-  createAppBackups,
-  createResourceBackup,
+  createBackupRun,
   resolveUnfinishedRestore,
   restoreResourceBackup,
 } from "@/server/backups"
 
-/** What a backup of an App's folder or a volume names. */
-export type ResourceTarget = { id: string; kind: "app" | "volume" }
+/** What a backup of a volume names. */
+export type ResourceTarget = { id: string; kind: "volume" }
 
 // The destinations a configuration chose.
 function storageIds(configuration: BackupConfiguration) {
@@ -43,10 +54,7 @@ function storageIds(configuration: BackupConfiguration) {
   )
 }
 
-/**
- * Backs up an App, its folder and each volume it owns together, or one App
- * folder or volume, live or with what uses it stopped.
- */
+/** Backs up one volume, live or with what uses it stopped. */
 export function ResourceBackupDialog({
   description,
   onOpenChange,
@@ -61,8 +69,7 @@ export function ResourceBackupDialog({
   open: boolean
   relayId: string
   stoppedUnavailable: string | null
-  /** A whole App, or one of its folder or a volume. */
-  target: { appId: string; kind: "whole-app" } | ResourceTarget
+  target: { id: string; kind: "volume" }
   title: string
 }) {
   const queryClient = useQueryClient()
@@ -71,25 +78,15 @@ export function ResourceBackupDialog({
     mutationFn: (
       configuration: BackupConfiguration
     ): Promise<{ relayAccepted: boolean }> =>
-      target.kind === "whole-app"
-        ? createAppBackups({
-            data: {
-              appId: target.appId,
-              consistency: configuration.consistency,
-              name: configuration.name,
-              relayId,
-              storageIds: storageIds(configuration),
-            },
-          })
-        : createResourceBackup({
-            data: {
-              consistency: configuration.consistency,
-              name: configuration.name,
-              relayId,
-              target,
-              storageIds: storageIds(configuration),
-            },
-          }),
+      createBackupRun({
+        data: {
+          consistency: configuration.consistency,
+          mode: configuration.mode,
+          name: configuration.name,
+          storageIds: storageIds(configuration),
+          targets: [{ ...target, relayId }],
+        },
+      }),
     onSuccess: async (result, configuration) => {
       await Promise.all([
         resetActiveBackupRunsToFirstPage(queryClient),
@@ -106,20 +103,14 @@ export function ResourceBackupDialog({
   })
   return (
     <BackupConfigurationDialog
-      consistencyChoice={{
-        stoppedDescription:
-          target.kind === "whole-app"
-            ? "Stops it once for its folder and every volume"
-            : undefined,
-        stoppedUnavailable,
-      }}
+      consistencyChoiceFor={() => ({ stoppedUnavailable })}
       description={description}
       error={create.error?.message}
       onOpenChange={onOpenChange}
       onSubmit={(configuration) => create.mutate(configuration)}
       open={open}
       pending={create.isPending}
-      showTarget={false}
+      showTargets={false}
       storage={storage.data ?? []}
       submitLabel={create.isPending ? "Starting backup…" : "Back up"}
       targets={[]}
@@ -129,65 +120,92 @@ export function ResourceBackupDialog({
 }
 
 /**
- * Restores an App's folder or a volume, saying first what must be stopped:
- * the App, or every container that mounts the volume, which the Relay
- * checks too.
+ * Restores a volume, saying first what must be stopped: every container
+ * that mounts it, which the Relay checks too.
  */
 export function ResourceRestoreDialog({
   backup,
   onOpenChange,
   open,
+  relays,
   targetName,
 }: {
   backup: Backup
   onOpenChange: (open: boolean) => void
   open: boolean
+  relays: ReadonlyArray<{ relayId: string; relayName: string }>
   targetName: string
 }) {
   const queryClient = useQueryClient()
   const [safetyBackup, setSafetyBackup] = React.useState(true)
-  const volume = backup.targetKind === "volume"
+  const [chosenRelay, setChosenRelay] = React.useState<string | null>(null)
+  // Its own Relay, or for one kept in a bucket, any: another when its own is
+  // gone.
+  const inBucket = backupIsInBucket(backup)
+  const choosesRelay = inBucket && relays.length > 1
+  const ownRelay = relays.some((relay) => relay.relayId === backup.relayId)
+  const relayId =
+    chosenRelay ??
+    (inBucket && !ownRelay ? relays[0]?.relayId : undefined) ??
+    backup.relayId
   const volumes = useQuery({
-    ...relayVolumesQueryOptions(backup.relayId),
+    ...relayVolumesQueryOptions(relayId),
     enabled: open,
   })
   const apps = useQuery({ ...appDirectoryQueryOptions(), enabled: open })
   const appName = React.useCallback(
     (appId: string) =>
-      apps.data?.find((app) => app.id === appId)?.name ?? appId.slice(0, 8),
+      apps.data?.find((app) => app.id === appId)?.name ?? appId,
     [apps.data]
   )
+  // The volumes on that Relay it can go into: its own while
+  // it exists, or another, as when its own is gone.
+  const destinations = React.useMemo(
+    (): Array<RestoreDestination> =>
+      (volumes.data?.volumes ?? []).flatMap((candidate) =>
+        candidate.id === null
+          ? []
+          : [{ id: candidate.id, name: candidate.name, relayId }]
+      ),
+    [relayId, volumes.data]
+  )
+  const { destination, elsewhere, ownExists, setDestination } =
+    useRestoreDestination(backup.targetId, destinations)
+  const destinationId = destination?.id ?? backup.targetId
+  const shownName = destination?.name ?? targetName
   const running = React.useMemo(() => {
     if (!volumes.data) return null
-    if (volume) {
-      const found = volumes.data.volumes.find(
-        (candidate) => candidate.id === backup.targetId
-      )
-      return (found?.mounts ?? [])
-        .filter((mount) => mount.running)
-        .map((mount) =>
-          mount.kind === "app" && mount.resourceId
-            ? `${appName(mount.resourceId)} (${mount.container})`
-            : mount.container
-        )
-    }
-    return null
-  }, [appName, backup.targetId, volume, volumes.data])
-  const users = React.useMemo(() => {
-    if (!volume || !volumes.data) return []
     const found = volumes.data.volumes.find(
-      (candidate) => candidate.id === backup.targetId
+      (candidate) => candidate.id === destinationId
     )
-    return [
-      ...new Set([
-        ...(found?.owner ? [found.owner.appId] : []),
-        ...(found?.users.map((user) => user.appId) ?? []),
-      ]),
-    ].map(appName)
-  }, [appName, backup.targetId, volume, volumes.data])
+    return (found?.mounts ?? [])
+      .filter((mount) => mount.running)
+      .map((mount) =>
+        mount.kind === "app" && mount.resourceId
+          ? `${appName(mount.resourceId)} (${mount.container})`
+          : mount.container
+      )
+  }, [appName, destinationId, volumes.data])
+  const users = React.useMemo(() => {
+    if (!volumes.data) return []
+    const found = volumes.data.volumes.find(
+      (candidate) => candidate.id === destinationId
+    )
+    return [...new Set(found?.users.map((user) => user.appId) ?? [])].map(
+      appName
+    )
+  }, [appName, destinationId, volumes.data])
   const restore = useMutation({
     mutationFn: () =>
-      restoreResourceBackup({ data: { backupId: backup.id, safetyBackup } }),
+      restoreResourceBackup({
+        data: {
+          backupId: backup.id,
+          safetyBackup,
+          ...(elsewhere && destination
+            ? { relayId, targetId: destination.id }
+            : {}),
+        },
+      }),
     onSuccess: async (result) => {
       await Promise.all([
         resetActiveBackupRunsToFirstPage(queryClient),
@@ -195,7 +213,7 @@ export function ResourceRestoreDialog({
       ])
       showToast({
         message: result.relayAccepted
-          ? `Restore of ${targetName} queued`
+          ? `Restore of ${shownName} queued`
           : "Restore saved and will resume when the Relay reconnects",
         type: result.relayAccepted ? "success" : "warning",
       })
@@ -208,14 +226,46 @@ export function ResourceRestoreDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>Restore {targetName}</DialogTitle>
+          <DialogTitle>Restore {shownName}</DialogTitle>
           <DialogDescription>
-            {volume
-              ? `This replaces everything in the volume with “${backup.name}”. Every container that mounts it must be stopped, and the Apps that use it can’t start until the restore is done.`
-              : `This replaces the App’s folder with “${backup.name}”. Stop the App first; it can’t start until the restore is done.`}
+            {`This replaces everything in the volume with “${backup.name}”. Every container that mounts it must be stopped, and the Apps that use it can’t start until the restore is done.`}
           </DialogDescription>
         </DialogHeader>
-        {volume && users.length > 0 ? (
+        {choosesRelay ? (
+          <label className="grid gap-1.5">
+            <span className="text-xs font-semibold">Relay</span>
+            <Select
+              disabled={restore.isPending}
+              value={relayId}
+              onValueChange={setChosenRelay}
+            >
+              <SelectTrigger
+                aria-label="Relay"
+                className="h-8 w-full [&_[data-slot=select-value]]:min-w-0 [&_[data-slot=select-value]]:truncate [&_[data-slot=select-value]]:text-left"
+              >
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {relays.map((relay) => (
+                  <SelectItem key={relay.relayId} value={relay.relayId}>
+                    {relay.relayName}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </label>
+        ) : null}
+        {!ownExists || destinations.length > 1 ? (
+          <RestoreDestinationSelect
+            destinations={destinations}
+            disabled={restore.isPending}
+            kindLabel="volumes"
+            ownId={backup.targetId}
+            value={destination?.id ?? null}
+            onChange={setDestination}
+          />
+        ) : null}
+        {users.length > 0 ? (
           <p className="type-meta text-muted-foreground">
             Apps that use it: {users.join(", ")}. Restoring it takes permission
             to change each one’s files.
@@ -252,7 +302,7 @@ export function ResourceRestoreDialog({
             Cancel
           </Button>
           <Button
-            disabled={restore.isPending || blocked}
+            disabled={restore.isPending || blocked || !destination}
             type="button"
             onClick={() => restore.mutate()}
           >

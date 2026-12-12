@@ -3,13 +3,12 @@ import { Result } from "effect"
 import { z } from "zod"
 
 import { appServiceNameSchema } from "./app-keys.js"
+import { instanceIdSchema } from "./instance-id.js"
 import {
   backupConsistencySchema,
   backupLocalDestinationSchema,
   backupModeSchema,
-  backupObjectKeySchema,
   backupResticDestinationSchema,
-  backupS3CredentialSchema,
 } from "./backups.js"
 
 export const scheduleActionTypeSchema = z.enum([
@@ -68,11 +67,12 @@ export const scheduleBackupActionSchema = z
       z
         .object({
           kind: z.literal("storage"),
-          storageId: z.uuid(),
+          storageId: instanceIdSchema,
         })
         .strict(),
     ]),
     id: scheduleActionIdSchema,
+    /** Kiln's own backup is full in either. */
     mode: backupModeSchema.default("full"),
     name: z
       .string()
@@ -127,11 +127,14 @@ export const scheduleActionSchema = z.discriminatedUnion("type", [
 
 export type ScheduleAction = z.infer<typeof scheduleActionSchema>
 
+// A `relay` target is Kiln itself, backed up on that Relay. A `volume` is
+// a Kiln volume on its Relay, which only a backup step reaches.
 export const scheduleTargetKindSchema = z.enum([
   "instance",
   "database",
   "app",
   "relay",
+  "volume",
 ])
 
 export const scheduleTargetSchema = z
@@ -159,16 +162,9 @@ export function normalizeScheduleCron(value: string): string {
   return scheduleCronAliases[normalized as ScheduleCronAlias] ?? value.trim()
 }
 
-export function validateScheduleTimezone(value: string): boolean {
-  return Result.isSuccess(
-    Result.try(() =>
-      new Intl.DateTimeFormat("en-US", { timeZone: value }).format()
-    )
-  )
-}
-
-export function validateScheduleCron(value: string, timezone: string): boolean {
-  if (!validateScheduleTimezone(timezone)) return false
+// Schedules are stored and run in UTC, whatever the Relay's own time zone.
+// Hearth shows their times in each viewer's browser time zone.
+export function validateScheduleCron(value: string): boolean {
   return Result.isSuccess(
     Result.try(() => {
       const normalized = normalizeScheduleCron(value)
@@ -177,7 +173,7 @@ export function validateScheduleCron(value: string, timezone: string): boolean {
       }
       CronExpressionParser.parse(normalized, {
         currentDate: new Date(),
-        tz: timezone,
+        tz: "UTC",
       })
     })
   )
@@ -185,12 +181,11 @@ export function validateScheduleCron(value: string, timezone: string): boolean {
 
 export function nextScheduleOccurrence(
   expression: string,
-  timezone: string,
   after: Date | number | string = new Date()
 ): Date {
   return CronExpressionParser.parse(normalizeScheduleCron(expression), {
     currentDate: after,
-    tz: timezone,
+    tz: "UTC",
   })
     .next()
     .toDate()
@@ -198,19 +193,14 @@ export function nextScheduleOccurrence(
 
 export const scheduleInputSchema = z.object({
   actions: z.array(scheduleActionSchema).min(1).max(32),
-  // Keeps running a target's later actions after one fails. Hearth omits it
-  // from projections when off.
+  // Keeps running a target's later actions after one fails. Optional here
+  // because people may leave it out, and a Relay's saved schedules from
+  // before it have none.
   continueOnFailure: z.boolean().optional(),
   cron: z.string().trim().min(1).max(120),
   enabled: z.boolean().default(true),
   name: z.string().trim().min(1).max(120),
   targets: z.array(scheduleTargetSchema).min(1).max(2_000),
-  timezone: z
-    .string()
-    .trim()
-    .min(1)
-    .max(120)
-    .refine(validateScheduleTimezone, "Timezone is invalid"),
 })
 
 export const scheduleDefinitionSchema = scheduleInputSchema
@@ -220,7 +210,7 @@ export const scheduleDefinitionSchema = scheduleInputSchema
   })
   .strict()
   .superRefine((schedule, context) => {
-    if (!validateScheduleCron(schedule.cron, schedule.timezone)) {
+    if (!validateScheduleCron(schedule.cron)) {
       context.addIssue({
         code: "custom",
         message: "Cron expression is invalid",
@@ -299,11 +289,11 @@ export const scheduleDefinitionSchema = scheduleInputSchema
 
 export type ScheduleDefinition = z.infer<typeof scheduleDefinitionSchema>
 
-export const relayScheduleS3DestinationSchema = backupS3CredentialSchema
-  .safeExtend({
-    kind: z.literal("s3"),
-    objectKeyPrefix: backupObjectKeySchema,
-  })
+// A full backup to a bucket carries nothing of the bucket: its keys stay
+// with Hearth, which the Relay asks to take the backup when it is due
+// (`scheduledBucketBackupRequestSchema`).
+export const relayScheduleS3DestinationSchema = z
+  .object({ kind: z.literal("s3") })
   .strict()
 
 // One target's scheduled backup, as Hearth admitted it when it last sent
@@ -326,14 +316,60 @@ const relayScheduleBackupExecutionSchema = z
     /** An incremental backup's repository, which catalogs it. */
     repositoryId: z.uuid().nullable().optional(),
     /**
-     * The App target an App's backup is of. Its folder's and each owned
-     * volume's backups are executions of their own, run together.
+     * The App targets of the step whose backups take this volume: a volume
+     * several of them use is one execution, backed up once. A volume the
+     * step also names as a target of its own is that same execution.
      */
-    appId: z.string().min(1).max(120).optional(),
+    appIds: z.array(z.string().min(1).max(120)).min(1).max(2_000).optional(),
     targetId: z.string().min(1).max(120),
+    // `app` is no longer sent. A Relay reads back the schedules it stored,
+    // and one from when an App's folder was an execution still names it.
     targetKind: z.enum(["instance", "database", "relay", "app", "volume"]),
   })
   .strict()
+
+/**
+ * As many backups as one scheduled run of Apps takes together, and as many
+ * Apps as it takes them for: each backup names every one of them.
+ */
+export const SCHEDULED_APP_BACKUP_GROUP_MAX = 64
+
+/**
+ * What one App's scheduled backup runs with: each volume
+ * it uses, and the same of every App of the step that shares a volume with
+ * it, however far that reaches. They are backed up together, each once, so
+ * a shared volume is one backup whichever of its Apps asks first.
+ */
+export function scheduledAppBackupGroup<
+  Execution extends {
+    appIds?: ReadonlyArray<string> | undefined
+    targetId: string
+    targetKind: string
+  },
+>(
+  executions: ReadonlyArray<Execution>,
+  appId: string
+): { apps: Array<string>; executions: Array<Execution> } {
+  const apps = new Set([appId])
+  const taken = (execution: Execution) =>
+    execution.targetKind === "volume" &&
+    (execution.appIds?.some((id) => apps.has(id)) ?? false)
+  for (let grown = true; grown;) {
+    grown = false
+    for (const execution of executions) {
+      if (!taken(execution)) continue
+      for (const id of execution.appIds ?? []) {
+        if (apps.has(id)) continue
+        apps.add(id)
+        grown = true
+      }
+    }
+  }
+  return {
+    apps: [...apps].sort(),
+    executions: executions.filter(taken),
+  }
+}
 
 export const relayScheduleBackupActionSchema = scheduleBackupActionSchema
   .safeExtend({
@@ -504,6 +540,107 @@ export function scheduleDeterministicUuid(
   return `${value.slice(0, 8)}-${value.slice(8, 12)}-${value.slice(12, 16)}-${value.slice(16, 20)}-${value.slice(20)}`
 }
 
+/** The backup one run of a schedule's step takes of one thing. */
+export function scheduledBackupId(input: {
+  actionId: string
+  scheduledAt: number
+  scheduleId: string
+  targetId: string
+  targetKind: string
+}) {
+  return scheduleDeterministicUuid(
+    "schedule-backup",
+    input.scheduleId,
+    input.scheduledAt,
+    input.targetKind,
+    input.targetId,
+    input.actionId
+  )
+}
+
+/** The task that makes a scheduled backup. */
+export function scheduledBackupTaskId(backupId: string) {
+  return scheduleDeterministicUuid("task", backupId)
+}
+
+/** A scheduled backup's one copy. */
+export function scheduledBackupArtifactId(backupId: string) {
+  return scheduleDeterministicUuid("artifact", backupId)
+}
+
+/**
+ * A Relay asking Hearth to take the full backups one run of a step sends to
+ * a bucket: Hearth holds the bucket's keys, so it catalogs each and sends
+ * its task as it sends a manual backup's. The Relay says which step of
+ * which schedule is due and what of it; where they go, and whether they
+ * may, Hearth reads from its own schedule.
+ */
+export const scheduledBucketBackupRequestSchema = z
+  .object({
+    actionId: scheduleActionIdSchema,
+    members: z
+      .array(
+        z
+          .object({
+            targetId: z.string().min(1).max(120),
+            targetKind: z.enum(["instance", "database", "relay", "volume"]),
+          })
+          .strict()
+      )
+      .min(1)
+      .max(SCHEDULED_APP_BACKUP_GROUP_MAX),
+    /**
+     * The revision of the schedule the run was started with. A run is
+     * planned whole when it starts, so one whose schedule was saved since is
+     * refused rather than taken by settings it wasn't planned under.
+     */
+    revision: z.number().int().positive(),
+    // A time a `Date` holds, which names the backup.
+    scheduledAt: z.number().int().nonnegative().max(8_640_000_000_000_000),
+    scheduleId: z.uuid(),
+    /**
+     * Asked together, as one batch: volumes, and what stops with them.
+     * Hearth names the batch.
+     */
+    together: z.literal(true).optional(),
+  })
+  .strict()
+
+export type ScheduledBucketBackupRequest = z.infer<
+  typeof scheduledBucketBackupRequestSchema
+>
+
+/**
+ * Hearth's answer: it took them all, each by the IDs Hearth gave it, whose
+ * task the Relay then waits for; or none, and why.
+ */
+export const scheduledBucketBackupReplySchema = z.discriminatedUnion("taken", [
+  z
+    .object({
+      backups: z
+        .array(
+          z
+            .object({
+              backupId: z.uuid(),
+              targetId: z.string().min(1).max(120),
+              targetKind: z.enum(["instance", "database", "relay", "volume"]),
+              taskId: z.uuid(),
+            })
+            .strict()
+        )
+        .max(SCHEDULED_APP_BACKUP_GROUP_MAX),
+      taken: z.literal(true),
+    })
+    .strict(),
+  z
+    .object({ reason: z.string().min(1).max(300), taken: z.literal(false) })
+    .strict(),
+])
+
+export type ScheduledBucketBackupReply = z.infer<
+  typeof scheduledBucketBackupReplySchema
+>
+
 export function resolveScheduleBackupName(
   template: string,
   context: {
@@ -535,18 +672,17 @@ export function resolveScheduleBackupName(
 export function scheduleActionSupportsTarget(
   action: {
     action?: "kill" | "restart" | "start" | "stop"
-    mode?: "full" | "incremental"
     type: ScheduleActionType
   },
   target: Pick<ScheduleTarget, "kind">
 ): boolean {
   if (action.type === "wait") return true
   // A game server's goes to its console; a database's runs in its
-  // container's shell, and an App's in one of its services'.
-  if (action.type === "console_command") return target.kind !== "relay"
-  if (action.type === "power") return target.kind !== "relay"
-  // An App's folder and owned volumes are archives, never restic snapshots.
-  if (action.mode === "incremental") return target.kind === "instance"
+  // container's shell, and an App's in one of its services'. Kiln and a
+  // volume are only backed up.
+  if (action.type === "console_command" || action.type === "power") {
+    return target.kind !== "relay" && target.kind !== "volume"
+  }
   return true
 }
 
@@ -584,7 +720,6 @@ export function scheduleActionAppliesToTarget(
     authorizedTargets?: 2
     targetKeys?: ReadonlyArray<string>
     action?: "kill" | "restart" | "start" | "stop"
-    mode?: "full" | "incremental"
     type: ScheduleActionType
   },
   target: ScheduleTarget
