@@ -47,6 +47,8 @@ export type RequestDeploymentKind = Exclude<DeploymentKind, "app">
 export interface AppGitHubSource {
   appId: string
   autoDeploy: boolean
+  /** The commit left undeployed at creation, until the first deployment. */
+  baselineCommit?: string
   branch: string
   build: AppGitHubBuild
   /** Null once its source was removed from Kiln. */
@@ -131,6 +133,7 @@ interface SourceRow extends RowDataPacket {
   app_id: string
   relay_id: string
   auto_deploy: boolean | number
+  baseline_commit: string | null
   branch: string
   build: AppGitHubBuild
   connection_id: string | null
@@ -170,7 +173,7 @@ interface DeploymentRow extends RowDataPacket {
 
 // With the app's Relay, from its row.
 const sourceColumns = `source.app_id, source.connection_id,
-  source.repository_id, source.repository, source.branch, source.build,
+  source.repository_id, source.repository, source.branch, source.baseline_commit, source.build,
   source.path, source.auto_deploy, source.created_by, app.relay_id`
 
 function sourceTable() {
@@ -273,14 +276,15 @@ export const saveAppGitHubSourceEffect = Effect.fn("apps.github.source.save")(
     yield* database.execute(
       "apps.github.source.save",
       `INSERT INTO ${databaseTable("app_github_source")}
-         (app_id, connection_id, repository_id, repository, branch, build,
+         (app_id, connection_id, repository_id, repository, branch, baseline_commit, build,
           path, auto_deploy, created_by, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON DUPLICATE KEY UPDATE
          connection_id = VALUES(connection_id),
          repository_id = VALUES(repository_id),
          repository = VALUES(repository),
          branch = VALUES(branch),
+         baseline_commit = VALUES(baseline_commit),
          build = VALUES(build),
          path = VALUES(path),
          auto_deploy = VALUES(auto_deploy),
@@ -291,6 +295,7 @@ export const saveAppGitHubSourceEffect = Effect.fn("apps.github.source.save")(
         source.repositoryId,
         source.repository,
         source.branch,
+        source.baselineCommit ?? null,
         source.build,
         source.path,
         source.autoDeploy,
@@ -693,6 +698,26 @@ export const listDeploymentsEffect = Effect.fn("deployments.list")(
   }
 )
 
+const latestAppDeployment = Effect.fnUntraced(function* (
+  appId: string,
+  where: string
+) {
+  const database = yield* Database
+  const [row] = yield* database.queryRows<DeploymentRow>(
+    "apps.deployments.latest",
+    `SELECT ${deploymentColumns}
+       FROM ${deploymentTable()}
+      WHERE instance_kind = 'app' AND instance_id = ? ${where}
+      ORDER BY started_at DESC, id DESC
+      LIMIT 1`,
+    [appId]
+  )
+  return row ? toAppDeployment(row) : null
+})
+
+export const latestSuccessfulAppDeploymentEffect = (appId: string) =>
+  latestAppDeployment(appId, "AND status = 'succeeded'")
+
 /**
  * The app's latest deployment, its latest one that succeeded, and its
  * latest of a branch head rather than a commit deployed again, which is
@@ -700,29 +725,12 @@ export const listDeploymentsEffect = Effect.fn("deployments.list")(
  * as a head: nothing reached the Relay, so it isn't the latest deployment.
  */
 export const latestAppDeploymentsEffect = Effect.fn("apps.deployments.latest")(
-  function* (appId: string) {
-    const database = yield* Database
-    const select = (where: string) =>
-      database.queryRows<DeploymentRow>(
-        "apps.deployments.latest",
-        `SELECT ${deploymentColumns}
-           FROM ${deploymentTable()}
-          WHERE instance_kind = 'app' AND instance_id = ? ${where}
-          ORDER BY started_at DESC, id DESC
-          LIMIT 1`,
-        [appId]
-      )
-    const [[latest], [succeeded], [head]] = yield* Effect.all([
-      select("AND status <> 'skipped'"),
-      select("AND status = 'succeeded'"),
-      select("AND `trigger` <> 'redeploy'"),
-    ])
-    return {
-      head: head ? toAppDeployment(head) : null,
-      latest: latest ? toAppDeployment(latest) : null,
-      succeeded: succeeded ? toAppDeployment(succeeded) : null,
-    }
-  }
+  (appId: string) =>
+    Effect.all({
+      latest: latestAppDeployment(appId, "AND status <> 'skipped'"),
+      succeeded: latestSuccessfulAppDeploymentEffect(appId),
+      head: latestAppDeployment(appId, "AND `trigger` <> 'redeploy'"),
+    })
 )
 
 /**
@@ -749,13 +757,15 @@ export const latestDeploymentStartedAtEffect = Effect.fn(
 
 export const loadRunningAppDeploymentsEffect = Effect.fn(
   "apps.deployments.running"
-)(function* () {
+)(function* (appId?: string) {
   const database = yield* Database
   const rows = yield* database.queryRows<DeploymentRow>(
     "apps.deployments.running",
     `SELECT ${deploymentColumns}
        FROM ${deploymentTable()}
-      WHERE instance_kind = 'app' AND status = 'running'`
+      WHERE instance_kind = 'app' AND status = 'running'
+        ${appId === undefined ? "" : "AND instance_id = ?"}`,
+    appId === undefined ? [] : [appId]
   )
   return rows.map(toAppDeployment)
 })
@@ -764,6 +774,7 @@ function toSource(row: SourceRow): AppGitHubSource {
   return {
     appId: row.app_id,
     autoDeploy: Boolean(row.auto_deploy),
+    baselineCommit: row.baseline_commit ?? undefined,
     branch: row.branch,
     build: row.build,
     connectionId: row.connection_id,

@@ -50,6 +50,7 @@ import {
   CliDeleted,
   CliDeployRequest,
   CliDirectory,
+  CliCertificateCheck,
   CliDomain,
   CliDomainHostname,
   CliDomainPath,
@@ -57,6 +58,7 @@ import {
   CliDomainRequest,
   CliDomainUpdateRequest,
   CliDomains,
+  CliDomainsSynced,
   CliDownloadRequest,
   CliFile,
   CliFileMoved,
@@ -93,6 +95,11 @@ import {
   CliInstances,
   CliLimitsRequest,
   CliListKind,
+  CliLogCursor,
+  CliMigration,
+  CliMigrationId,
+  CliMoveRequest,
+  CliMoveStarted,
   CliLogEvent,
   cliLogEventMaxBytes,
   CliLogs,
@@ -242,6 +249,26 @@ export class CliInstancesApi extends HttpApiGroup.make("instances").add(
   })
 ) {}
 
+/**
+ * Moving a game server, an App or a database to another Relay, as the Move
+ * dialog does, and following that move until it ends.
+ */
+export class CliMigrationsApi extends HttpApiGroup.make("migrations").add(
+  HttpApiEndpoint.post("move", "/instances/:id/move", {
+    params: instance,
+    payload: CliMoveRequest,
+    success: CliMoveStarted,
+  }).middleware(CliChanges),
+  HttpApiEndpoint.post("cancel", "/migrations/:migrationId/cancel", {
+    params: { migrationId: CliMigrationId },
+    success: CliMigration,
+  }).middleware(CliChanges),
+  HttpApiEndpoint.get("status", "/migrations/:migrationId", {
+    params: { migrationId: CliMigrationId },
+    success: CliMigration,
+  })
+) {}
+
 /** A game server's own: creating one, its startup, console and SFTP. */
 export class CliServersApi extends HttpApiGroup.make("servers").add(
   HttpApiEndpoint.get("sftp", "/instances/:id/sftp", {
@@ -360,7 +387,11 @@ export class CliDatabasesApi extends HttpApiGroup.make("databases").add(
   }).middleware(CliChanges),
   HttpApiEndpoint.post("import", "/instances/:id/import", {
     params: instance,
-    payload: HttpApiSchema.StreamUint8Array(),
+    // The generated client sends the first type. A raw dump can also be
+    // posted directly. A server that only takes raw bytes refuses gzip.
+    payload: HttpApiSchema.StreamUint8Array({
+      contentType: ["application/gzip", "application/octet-stream"],
+    }),
     success: CliDatabaseImported,
   }).middleware(CliChanges),
   HttpApiEndpoint.post("query", "/instances/:id/query", {
@@ -379,8 +410,11 @@ export class CliLogsApi extends HttpApiGroup.make("logs").add(
   }),
   HttpApiEndpoint.get("stream", "/instances/:id/logs/stream", {
     params: instance,
-    // How many of each log's latest lines come first.
-    query: { limit: limit(2_000, 5_000), ...CliLogSelection.fields },
+    query: {
+      limit: limit(2_000, 5_000),
+      after: Schema.optionalKey(CliLogCursor),
+      ...CliLogSelection.fields,
+    },
     success: HttpApiSchema.StreamNdjson({
       schema: CliLogEvent,
       maxElementBytes: cliLogEventMaxBytes,
@@ -526,6 +560,21 @@ export class CliDomainsApi extends HttpApiGroup.make("domains").add(
     params: instance,
     success: CliDomains,
   }),
+  HttpApiEndpoint.post(
+    "certificate",
+    "/instances/:id/domains/:hostname/certificate",
+    {
+      params: { ...instance, hostname: CliDomainHostname },
+      payload: Schema.Struct({
+        action: Schema.Literals(["check", "retry", "force"]),
+      }),
+      success: CliCertificateCheck,
+    }
+  ).middleware(CliChanges),
+  HttpApiEndpoint.post("sync", "/instances/:id/domains/sync", {
+    params: instance,
+    success: CliDomainsSynced,
+  }).middleware(CliChanges),
   HttpApiEndpoint.post("add", "/instances/:id/domains", {
     params: instance,
     payload: CliDomainRequest,
@@ -681,6 +730,7 @@ export class CliApi extends HttpApi.make("kiln-cli")
   .add(CliAccountApi)
   .add(CliRelaysApi)
   .add(CliInstancesApi)
+  .add(CliMigrationsApi)
   .add(CliServersApi)
   .add(CliBricksApi)
   .add(CliSourcesApi)

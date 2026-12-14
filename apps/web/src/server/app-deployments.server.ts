@@ -481,20 +481,30 @@ async function listDeployments(
 /**
  * Each app the person can read that has a deploy waiting its turn, or one
  * Hearth is running, so its Deploy button says so from the moment it's
- * asked. A waiting one names its operation, to cancel it.
+ * asked. A waiting one names its operation, to cancel it. A CLI watch
+ * needs only the App it follows.
  */
-export async function getAppDeployStatesHandler(user: AuthenticatedUser) {
+export async function getAppDeployStatesHandler(
+  user: AuthenticatedUser,
+  only?: { readonly id: string; readonly relayId: string }
+) {
   const [active, running] = await Promise.all([
     runAppEffect("apps.deploy.active", activeOperations(deployAppKind)),
-    runAppEffect("apps.deployments.running", loadRunningAppDeploymentsEffect()),
+    runAppEffect(
+      "apps.deployments.running",
+      loadRunningAppDeploymentsEffect(only?.id)
+    ),
   ])
   if (active.length === 0 && running.length === 0) return {}
-  const grants = isPlatformAdmin(user) ? [] : await listUserGrants(user.id)
+  const grants = isPlatformAdmin(user)
+    ? []
+    : await listUserGrants(user.id, only?.relayId)
   const states: Record<
     string,
     { deploying: boolean; queuedId: string | null }
   > = {}
   const readable = (app: { appId: string; relayId: string }) =>
+    (!only || (only.id === app.appId && only.relayId === app.relayId)) &&
     hasAppPermission(user, grants, app, "app.read")
   for (const record of running) {
     if (!readable(record)) continue
@@ -681,6 +691,8 @@ export async function saveAppGitHubSourceHandler(
   data: {
     appId: string
     autoDeploy?: boolean
+    /** The head read when creating an App without deploying it. */
+    baselineCommit?: string
     /** Its repository's default branch when none is named. */
     branch?: string
     build?: AppGitHubBuild
@@ -758,6 +770,11 @@ export async function saveAppGitHubSourceHandler(
     saveAppGitHubSourceEffect({
       appId: data.appId,
       autoDeploy,
+      // Editing the same source mustn't turn its original head into a push.
+      baselineCommit:
+        saved?.repositoryId === repository.id && saved.branch === branch
+          ? saved.baselineCommit
+          : data.baselineCommit,
       branch,
       build,
       connectionId,

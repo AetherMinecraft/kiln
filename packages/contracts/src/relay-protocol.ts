@@ -76,7 +76,9 @@ export const relayControlOperations = [
   "relay.certificates.check",
   "relay.certificates.release",
   "relay.volumes.read",
+  "relay.docker.policy.read",
   "relay.docker.storage",
+  "relay.docker.policy.write",
   "relay.docker.cleanup",
   "relay.storage.sync",
   "relay.volumes.create",
@@ -211,6 +213,7 @@ const auditedRelayControlOperations = new Set<RelayControlOperation>([
   "relay.pairing.revoke",
   "relay.clients.update",
   "relay.clients.revoke",
+  "relay.docker.policy.write",
   "relay.docker.cleanup",
   "relay.storage.sync",
   "relay.volumes.create",
@@ -308,6 +311,7 @@ export function relayControlOperationChanges(
     case "relay.web.reach":
     case "relay.proxy.config.read":
     case "relay.volumes.read":
+    case "relay.docker.policy.read":
     case "relay.docker.storage":
     case "relay.pairing.list":
     case "relay.clients.list":
@@ -385,6 +389,7 @@ export function relayControlOperationChanges(
     case "relay.volumes.create":
     case "relay.volumes.rename":
     case "relay.volumes.delete":
+    case "relay.docker.policy.write":
     case "relay.docker.cleanup":
     case "relay.volumes.references.import":
     case "relay.volumes.references.hold":
@@ -514,6 +519,8 @@ export function relayControlDeadlineMs(
   // Proxy writes can pull and start edge containers.
   if (operation === "relay.proxy.write") return 240_000
   if (operation === "relay.proxy.trial") return 240_000
+  // Restarts Traefik for an account Let's Encrypt refused.
+  if (operation === "relay.certificates.check") return 90_000
   if (operation === "relay.host.files.mount") return 60_000
   // Docker counts every image's layers to answer.
   if (operation === "relay.docker.storage") return 90_000

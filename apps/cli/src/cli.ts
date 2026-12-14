@@ -21,6 +21,7 @@ import { group, groups } from "./commands/groups.js"
 import { info, list } from "./commands/instances.js"
 import { logs } from "./commands/logs.js"
 import { mounts } from "./commands/mounts.js"
+import { move, moves } from "./commands/move.js"
 import { ports } from "./commands/ports.js"
 import { relay, relays } from "./commands/relays.js"
 import { brick, consoleCommand, create, startup } from "./commands/servers.js"
@@ -57,6 +58,7 @@ const verbs = (kind: InstanceKind) => [
   deploy(kind),
   rename(kind),
   limits(kind),
+  move(kind),
   remove(kind),
   logs(kind),
   wait(kind),
@@ -114,6 +116,8 @@ export const kiln = Command.make("kiln").pipe(
         deploy(),
         rename(),
         limits(),
+        move(),
+        moves,
         remove(),
         logs(),
         consoleCommand(),
@@ -230,9 +234,27 @@ function exitWith(cause: Cause.Cause<unknown>, json: boolean) {
   return reportError(toCommandError(error), json)
 }
 
-/** `kiln help [command]`: the command's `--help`. */
+/** Only a `help` in the command position is shorthand for `--help`. */
 function withHelp(args: ReadonlyArray<string>): ReadonlyArray<string> {
-  return args[0] === "help" ? [...args.slice(1), "--help"] : args
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]
+    if (arg === "help") {
+      // Keep it ahead of any `--` that ends flag parsing.
+      return [...args.slice(0, i), "--help=true", ...args.slice(i + 1)]
+    }
+    // A profile, URL or token can itself be named "help".
+    if (arg === "--profile" || arg === "--url" || arg === "--token") {
+      i++
+    } else if (arg === "--json") {
+      if (/^(?:true|false|yes|no|on|off|1|0|y|n)$/u.test(args[i + 1] ?? "")) i++
+    } else if (
+      arg !== "--no-json" &&
+      !/^--(?:profile|url|token|json)=/u.test(arg ?? "")
+    ) {
+      break
+    }
+  }
+  return args
 }
 
 /**

@@ -18,7 +18,7 @@ import {
   wrongKind,
   type InstanceKind,
 } from "../kinds.js"
-import { answer, formatBytes, lines, tableOr } from "../output.js"
+import { answer, formatBytes, line, lines, tableOr } from "../output.js"
 import { instanceId } from "../params.js"
 
 // `kiln list` and `kiln info`, for every kind, and the kind nouns' `list`
@@ -45,8 +45,8 @@ const listing = (kind: CliListKind | undefined, relay: Option.Option<string>) =>
         }),
       },
     })
-    return answer(listed, ({ instances }) =>
-      tableOr(
+    return answer(listed, ({ instances }) => {
+      const table = tableOr(
         `No ${kind ? nounPlural(kind) : "instances"} found.`,
         [...(kind ? [] : ["KIND"]), "NAME", "STATE", "RELAY", "ID"],
         instances.map((row) => [
@@ -57,7 +57,15 @@ const listing = (kind: CliListKind | undefined, relay: Option.Option<string>) =>
           row.id,
         ])
       )
-    )
+      return instances.some(
+        (row) => row.kind !== "tunnel" && row.state === null
+      )
+        ? table +
+            line(
+              "Unknown means Hearth has no current state from the Relay. If it just restarted, check again after it reconnects."
+            )
+        : table
+    })
   })
 
 function rowState(row: CliInstanceRow): string {
@@ -187,6 +195,7 @@ function describe(info: CliInstanceInfo & { panelUrl: string }): string {
         `State: ${info.state ?? "unknown"}`,
         `Created: ${info.createdAt}`,
         ...deploymentLines(info),
+        ...deployedLines(info.deployed),
         ...(info.containers
           ? [
               `Containers: ${info.containers.running} of ${info.containers.total} running`,
@@ -264,22 +273,40 @@ type AppInfo = Extract<CliInstanceInfo, { kind: "app" }>
 
 // Includes one Hearth started or queued that its Relay doesn't report yet.
 function deploymentLines({
+  deployed,
   deployment,
   pendingDeployment,
 }: AppInfo): Array<string> {
-  const reported =
-    pendingDeployment?.started && deployment?.state !== "running"
-      ? "starting"
-      : deployment
-        ? `${deployment.state}, started ${deployment.startedAt}${
-            deployment.finishedAt ? `, finished ${deployment.finishedAt}` : ""
-          }`
-        : null
+  const starting = pendingDeployment?.started && deployment?.state !== "running"
+  const reported = starting
+    ? "starting"
+    : deployment
+      ? `${deployment.state}, started ${deployment.startedAt}${
+          deployment.finishedAt ? `, finished ${deployment.finishedAt}` : ""
+        }`
+      : null
+  const attempted = starting ? null : deployment?.commitSha
   return [
     ...(reported ? [`Deployment: ${reported}`] : []),
+    ...(attempted && attempted !== deployed?.commitSha
+      ? [`Latest attempt commit: ${attempted}`]
+      : []),
     ...(pendingDeployment?.queued
       ? [reported ? "Next deployment: queued" : "Deployment: queued"]
       : []),
+  ]
+}
+
+/** The revision and images confirmed on the Relay, shared with app config. */
+export function deployedLines(deployed: AppInfo["deployed"]): Array<string> {
+  if (!deployed) return ["Deployed revision and images: unknown"]
+  return [
+    ...(deployed.commitSha ? [`Deployed commit: ${deployed.commitSha}`] : []),
+    ...deployed.images.flatMap((container) => [
+      `Deployed image (${container.service}${container.running ? "" : ", stopped"}): ${container.image ?? "unknown"}`,
+      `  Image ID: ${container.imageId ?? "unknown"}`,
+      `  Registry digest: ${container.imageDigest ?? "unknown"}`,
+    ]),
   ]
 }
 
@@ -288,7 +315,7 @@ export function sourceLines(
   source: NonNullable<AppInfo["source"]>
 ): Array<string> {
   return [
-    `Source: ${source.repository}, branch ${source.branch}`,
+    `Configured source: ${source.repository}, branch ${source.branch}`,
     `Builds: ${source.build === "compose" ? "Compose file" : "Dockerfile"} at ${source.path}`,
     `Deploy on push: ${source.autoDeploy ? "on" : "off"}`,
   ]

@@ -8,8 +8,9 @@ person can read apps on, beside game servers' deployments (see
 Deployment card on its Info rail, it's that app's history. Its logs open
 on the app's Logs page (see [Deployment logs](#deployment-logs)): the one
 the Relay is on is followed live, and any other reads the log the Relay
-saved. The Relay keeps the images of each app's 5 newest successful deployments, and any build for a
-day; older ones are removed (see
+saved. By default, the Relay keeps the images of each App's two newest
+successful deployments, plus the latest failed build for a day. Change
+the number of successful deployments on Relay Info (see
 [Relay runtime](relay-runtime.md#docker-cleanup)). Deploying an older one
 again builds or pulls it again.
 
@@ -510,6 +511,12 @@ or a database's is named by Hearth, and the Relay rewrites it as each
 phase goes by. An App's is named by the Relay, which follows its output
 live in memory, as the App's console stream, and saves it once it ends;
 the latest is read back from disk after a restart.
+
+If Docker marks an App container unhealthy or the deployment times out
+waiting for it, the deployment log shows the last failed probe's exit code
+when Docker provides one. The Relay includes recognized causes such as
+HTTP 503 or a refused connection. It omits raw probe output because it can
+contain credentials.
 
 Hearth reads any of them with `instance.deployment.read`, naming the
 instance's kind beside its ID, and each instance's Logs page shows them

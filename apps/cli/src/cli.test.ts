@@ -12,6 +12,7 @@ import { createServer } from "node:http"
 import type { AddressInfo } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { gunzipSync } from "node:zlib"
 
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, describe, it } from "@effect/vitest"
@@ -237,6 +238,39 @@ describe("kiln", () => {
       })
   )
 
+  it.effect(
+    "keeps the Relay's advertised host and web DNS target separate from Hearth's connection",
+    () =>
+      Effect.gen(function* () {
+        const body = {
+          relay: {
+            id: ID,
+            name: "Edge",
+            status: "connected",
+            version: null,
+            platform: null,
+            arch: null,
+          },
+          address: { hostname: "2001:db8::7", port: 4100 },
+          advertisedHost: "203.0.113.10",
+          webDnsTarget: { host: "203.0.113.11", source: "relay" },
+          node: null,
+          capacity: null,
+        }
+        const args = ["relay", "info", ID, ...auth]
+        const shown = yield* kiln(args, { status: 200, body })
+        assert.strictEqual(shown.exitCode, 0, shown.stderr)
+        assert.include(shown.stdout, "[2001:db8::7]:4100")
+        assert.include(shown.stdout, body.advertisedHost)
+        assert.include(shown.stdout, body.webDnsTarget.host)
+        assert.strictEqual(shown.stderr, "")
+
+        const json = yield* kiln([...args, "--json"], { status: 200, body })
+        assert.strictEqual(json.exitCode, 0, json.stderr)
+        assert.deepStrictEqual(JSON.parse(json.stdout), body)
+      })
+  )
+
   for (const [tag, status, exitCode, code] of [
     ["CliUnauthenticated", 401, 3, "authentication_required"],
   ] as const) {
@@ -261,6 +295,38 @@ describe("kiln", () => {
         })
     )
   }
+
+  it.effect(
+    "finds nested help after global flags without treating their values as commands",
+    () =>
+      Effect.gen(function* () {
+        const expected = yield* kiln(["database", "query", "--help"], {
+          unreachable: true,
+        })
+        assert.strictEqual(expected.exitCode, 0)
+        for (const prefix of [
+          ["--profile", "work"],
+          ["--json", "--profile=work"],
+          ["--url", HEARTH, "--token", TOKEN, "--json", "false"],
+        ]) {
+          const help = yield* kiln([...prefix, "help", "database", "query"], {
+            unreachable: true,
+          })
+          assert.strictEqual(help.exitCode, 0)
+          assert.strictEqual(help.stdout, expected.stdout)
+          assert.strictEqual(help.stderr, "")
+        }
+        const account = yield* kiln(
+          ["--url", HEARTH, "--token", "help", "whoami", "--json"],
+          {
+            status: 200,
+            body: whoami,
+          }
+        )
+        assert.strictEqual(account.exitCode, 0)
+        assert.deepStrictEqual(JSON.parse(account.stdout), whoami)
+      })
+  )
 
   it.effect(
     "says to update when a newer Hearth answers what it can't read",
@@ -509,6 +575,40 @@ describe("kiln", () => {
       })
   )
 
+  it.effect("can defer the first App deployment independently of pushes", () =>
+    Effect.gen(function* () {
+      const create = (...args: Array<string>) =>
+        kiln(
+          ["apps", "create", ID, "--name", "Site", ...args, ...auth],
+          refusal("CliForbidden", 403)
+        ).pipe(Effect.map(({ requests }) => JSON.parse(bodyOf(requests[0]!))))
+      const repo = ["--repo", "octo/site"]
+      const deferred = yield* create("dockerfile", ...repo, "--no-deploy")
+      assert.isFalse(deferred.deploy)
+      assert.deepStrictEqual(deferred.source, { repository: "octo/site" })
+      const manual = yield* create(
+        ...repo,
+        "--kiln-file",
+        "follow",
+        "--no-deploy",
+        "--no-auto-deploy"
+      )
+      assert.deepInclude(manual, {
+        mode: "follow",
+        deploy: false,
+        autoDeploy: false,
+      })
+      const first = yield* create(
+        ...repo,
+        "--kiln-file",
+        "init",
+        "--no-auto-deploy"
+      )
+      assert.isFalse(first.autoDeploy)
+      assert.isNotFalse(first.deploy)
+    })
+  )
+
   it.effect("sends a final backup's destination with a deletion", () =>
     Effect.gen(function* () {
       const result = yield* kiln(
@@ -544,6 +644,7 @@ describe("kiln", () => {
         level: "info",
         text,
       })
+      const cursor = `${"a".repeat(32)}.${"b".repeat(32)}`
       const events = [
         {
           type: "history",
@@ -561,7 +662,9 @@ describe("kiln", () => {
       ]
       const result = yield* kiln(["logs", ID, "--follow", ...auth], {
         status: 200,
-        body: events.map((event) => `${JSON.stringify(event)}\n`).join(""),
+        body: events
+          .map((event) => `${JSON.stringify({ ...event, cursor })}\n`)
+          .join(""),
         raw: true,
         headers: { "content-type": "application/x-ndjson" },
       })
@@ -1321,7 +1424,7 @@ describe("kiln database import", () => {
       HttpClient.make((request) =>
         Effect.gen(function* () {
           received.push(request)
-          const body =
+          const wire =
             request.body._tag === "Stream"
               ? Buffer.concat(
                   yield* Stream.runCollect(request.body.stream).pipe(
@@ -1329,6 +1432,17 @@ describe("kiln database import", () => {
                   )
                 )
               : Buffer.alloc(0)
+          // A proxy with a body limit smaller than the SQL dump.
+          if (wire.byteLength > 100 * 1024) {
+            return HttpClientResponse.fromWeb(
+              request,
+              new Response("Request too large", { status: 413 })
+            )
+          }
+          const body =
+            request.headers["content-type"] === "application/gzip"
+              ? gunzipSync(wire)
+              : wire
           bodies.set(request, body)
           return HttpClientResponse.fromWeb(
             request,
@@ -1340,7 +1454,7 @@ describe("kiln database import", () => {
   const bodies = new WeakMap<HttpClientRequest.HttpClientRequest, Buffer>()
 
   it.effect(
-    "sends a dump whole, from a file or standard input, to the database's import",
+    "gets a dump through a smaller proxy limit intact from a file or standard input",
     () =>
       Effect.gen(function* () {
         // Larger than the start it checks, and than one read of the file.
@@ -1423,6 +1537,31 @@ describe("kiln database import", () => {
       }
       assert.strictEqual(requests.length, 0)
     })
+  )
+
+  it.effect(
+    "reports a proxy's 413 without leaking its page or inviting a second import",
+    () =>
+      Effect.gen(function* () {
+        const result = yield* kiln(
+          ["database", "import", ID, "-", "--json", ...auth],
+          {
+            status: 413,
+            body: "<html>private proxy details</html>",
+            raw: true,
+            headers: { "content-type": "text/html" },
+          },
+          "SELECT 1;\n"
+        )
+        assert.strictEqual(result.exitCode, 1)
+        assert.strictEqual(result.stdout, "")
+        const { error } = JSON.parse(result.stderr)
+        assert.strictEqual(error.code, "http_413")
+        assert.strictEqual(error.retryable, false)
+        assert.include(error.detail, ID)
+        assert.isString(error.hint)
+        assert.notInclude(result.stderr, "private proxy details")
+      })
   )
 
   it.effect(

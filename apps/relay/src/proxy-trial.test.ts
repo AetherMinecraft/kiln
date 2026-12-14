@@ -51,6 +51,24 @@ async function hearthRelay() {
   }
 }
 
+it("reports the host TCP ports that prevent a proxy from starting", async () => {
+  const relay = await hearthRelay()
+  const service = fakeDocker.addContainer({
+    image: "nginx",
+    name: "site",
+    running: true,
+  })
+  service.portBindings["80/tcp"] = [{ HostIp: "0.0.0.0", HostPort: "8080" }]
+  service.portBindings["80/udp"] = [{ HostIp: "0.0.0.0", HostPort: "80" }]
+  service.portBindings["8443/tcp"] = [{ HostIp: "0.0.0.0", HostPort: "443" }]
+
+  const { ports } = await relay.harness.lifecycle.proxyDiagnostics()
+  expect(ports).toEqual([
+    { port: 80, available: true, owner: null },
+    { port: 443, available: false, owner: "site" },
+  ])
+})
+
 it("stays in Hearth mode with nothing left behind when a trial ends", async () => {
   const relay = await hearthRelay()
   expect(await relay.start()).toBeNull()
@@ -125,4 +143,29 @@ it("can't be undone once committed, as by a late stop", async () => {
 
   expect(relay.traefik()?.state.running).toBe(true)
   expect(await relay.savedMode()).toBe("traefik")
+})
+
+// A new Traefik without an ACME email registers a new Let's Encrypt account,
+// which Let's Encrypt can briefly not know: saving a Relay's connection,
+// which saves its proxy settings as they were, used to replace Traefik, and
+// the next certificate failed until someone restarted it.
+it("keeps Traefik running when its settings are saved unchanged", async () => {
+  const relay = await hearthRelay()
+  await relay.start()
+  await relay.harness.lifecycle.requestProxyTrialCertificate(id)
+  await relay.harness.lifecycle.commitProxyTrial(id)
+  const settings = await relay.harness.lifecycle.proxySettings()
+  const running = relay.traefik()?.id
+
+  await relay.harness.lifecycle.configureProxy(settings, [])
+  expect(relay.traefik()?.id).toBe(running)
+  expect(relay.traefik()?.state.running).toBe(true)
+
+  // What Traefik starts with still starts a new one.
+  await relay.harness.lifecycle.configureProxy(
+    { ...settings, acmeEmail: "ops@example.test" },
+    []
+  )
+  expect(relay.traefik()?.id).not.toBe(running)
+  expect(relay.traefik()?.state.running).toBe(true)
 })

@@ -899,6 +899,34 @@ export const relayAppVolumesImportSchema = z.strictObject({
   apps: z.array(relayAppVolumesWriteSchema).max(10_000),
   unresolvedAppIds: z.array(volumeAppIdSchema).max(10_000),
 })
+export const relayDockerPolicySchema = z
+  .strictObject({
+    appRetention: z.record(instanceIdSchema, z.number().int().min(1).max(20)),
+    cacheHours: z.number().int().min(1).max(8760),
+    criticalPercent: z.number().int().min(3).max(100),
+    pruneCache: z.boolean(),
+    startPercent: z.number().int().min(2).max(99),
+    targetPercent: z.number().int().min(1).max(98),
+  })
+  .refine(
+    ({ targetPercent, startPercent, criticalPercent }) =>
+      targetPercent < startPercent && startPercent < criticalPercent,
+    "Target must be below start, and start below critical."
+  )
+export type RelayDockerPolicy = z.infer<typeof relayDockerPolicySchema>
+export const defaultDockerPolicy: RelayDockerPolicy = {
+  appRetention: {},
+  cacheHours: 24,
+  criticalPercent: 95,
+  pruneCache: false,
+  startPercent: 85,
+  targetPercent: 75,
+}
+export const relayDockerPolicyWriteSchema = z.strictObject({
+  previous: relayDockerPolicySchema,
+  policy: relayDockerPolicySchema,
+})
+
 // What a cleanup a person asks for removes beyond what the Relay's passes
 // do (docs/relay-runtime.md#docker-cleanup).
 export const relayDockerCleanupRequestSchema = z.strictObject({
@@ -1212,6 +1240,10 @@ export const relayAppContainerSchema = z.object({
   exposedPorts: z.array(z.number().int().min(1).max(65_535)).default([]),
   id: z.string().min(1),
   image: z.string(),
+  // Docker's local image ID and the reference used to create the container.
+  // The display image above can instead be the tag Kiln resolved at deploy.
+  imageId: z.string().nullable(),
+  imageReference: z.string(),
   labels: z.record(z.string(), z.string()),
   // The memory and CPU it runs with.
   limits: observedResourceLimitsSchema,
@@ -2027,6 +2059,7 @@ export const relayInstanceWebRoutesWriteSchema = z.discriminatedUnion("kind", [
   z
     .object({
       holdCertificates: holdCertificatesSchema,
+      deferCertificates: holdCertificatesSchema,
       id: instanceIdSchema,
       kind: z.literal("instance"),
       routes: relayWebRouteInputsSchemaFor("instance"),
@@ -2035,6 +2068,7 @@ export const relayInstanceWebRoutesWriteSchema = z.discriminatedUnion("kind", [
   z
     .object({
       holdCertificates: holdCertificatesSchema,
+      deferCertificates: holdCertificatesSchema,
       id: appIdSchema,
       kind: z.literal("app"),
       routes: relayWebRouteInputsSchemaFor("app"),
@@ -2132,6 +2166,19 @@ export type RelayProxyConfiguration = z.infer<
 
 /** A web route hostname the bundled Traefik has no certificate for yet. */
 export const relayPendingCertificateSchema = z.object({
+  /**
+   * Let's Encrypt refused Traefik's account, so checking it by hand restarts
+   * the Relay's Traefik, which registers a new one.
+   */
+  accountRefused: z.boolean(),
+  checkedAt: z.number().nullable(),
+  dns: z
+    .enum(["ready", "missing", "elsewhere", "propagating", "unknown"])
+    .nullable(),
+  deferred: z.boolean(),
+  retryAt: z.number().nullable(),
+  /** Why Traefik's last ask failed, as it logged it; null when it didn't say. */
+  error: z.string().max(500).nullable(),
   /** Its name didn't resolve, or Traefik asked over two minutes ago. */
   failed: z.boolean(),
   hostname: z.string().min(1).max(253),
@@ -2149,6 +2196,7 @@ export type RelayPendingCertificate = z.infer<
 >
 
 export const relayCertificateCheckInputSchema = z.object({
+  action: z.enum(["check", "retry", "force", "restart"]),
   hostname: z.string().min(1).max(253),
   /** The game server or App whose route it should be. */
   owner: relayPendingCertificateSchema.shape.owner,
@@ -2156,13 +2204,22 @@ export const relayCertificateCheckInputSchema = z.object({
 
 /** Names whose records now point at the Relay. */
 export const relayCertificateReleaseInputSchema = z
-  .object({ hostnames: z.array(z.string().min(1).max(253)).min(1).max(1_000) })
+  .object({
+    hostnames: z.array(z.string().min(1).max(253)).min(1).max(1_000),
+    // Omitted at the end of a move. A confirmed DNS write supplies
+    // the proxy origin or null for a DNS-only record.
+    proxiedTarget: z.string().min(1).max(253).nullable().optional(),
+  })
   .strict()
 
-/** What a hostname still waits for (null once it has one), and whether Traefik asked. */
+/**
+ * What a hostname still waits for (null once it has one), whether Traefik
+ * asked, and whether it was restarted to.
+ */
 export const relayCertificateCheckResultSchema = z.object({
   asked: z.boolean(),
   pending: relayPendingCertificateSchema.nullable(),
+  restarted: z.boolean(),
 })
 
 export const relayInstanceResourcesSchema = z.object({
@@ -3127,6 +3184,9 @@ export const relayRemoteFileUploadSchema = z
       ),
   })
   .strict()
+
+/** A file's limit on the Relay, measured after any transport compression. */
+export const relayFileTransferMaxBytes = 20 * 1024 * 1024 * 1024
 
 export const relayRemoteFileUploadResultSchema = z
   .object({

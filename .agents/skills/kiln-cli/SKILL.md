@@ -1,6 +1,6 @@
 ---
 name: kiln-cli
-description: Use the Kiln CLI to authenticate, add, switch and remove profiles (one signed-in account each), list and inspect game servers, Apps, databases, tunnels and Relays, rename a Relay or change the hostname and port Hearth reaches it at, confirm a joining Relay its installer waits on, mount a Relay's host files, wait for or watch an instance, power, deploy, rename, limit or delete any instance by its ID, create game servers, Apps and databases from Bricks, list Bricks and GitHub sources, change a game server's Brick and startup settings, change an App's environment variables (by name), image, start command, health check, Compose file or Dockerfile, GitHub source and Kiln file, list, add, change or remove a game server's or an App's ports, list, add, change, remove or star an instance's domains (Cloudflare proxy and web route options included), list, inspect, create, rename or delete a Relay's volumes or list an App's, list, add, change or remove what an App mounts, connect game servers, Apps and databases to a database, run SQL on a database, list, inspect, create, change, split, rename or delete groups of instances, send console commands and read their answers, read and filter logs and activity, list backups by instance, volume, kind, status or text, back up game servers, databases, Kiln, volumes or Apps, sync, restore, download, or delete backups, and manage instance files (delete, move, make folders, chmod) including Relay-side HTTPS downloads. Use when a user asks to run, test, or troubleshoot `kiln` commands or mentions Kiln CLI instance IDs, Bricks, ports, domains, volumes, mounts, groups, backups, startup settings, remote paths, or file transfers.
+description: Use the Kiln CLI to authenticate, add, switch and remove profiles (one signed-in account each), list and inspect game servers, Apps, databases, tunnels and Relays, rename a Relay or change the hostname and port Hearth reaches it at, confirm a joining Relay its installer waits on, mount a Relay's host files, wait for or watch an instance, power, deploy, rename, limit, move to another Relay or delete any instance by its ID, create game servers, Apps and databases from Bricks, list Bricks and GitHub sources, change a game server's Brick and startup settings, change an App's environment variables (by name), image, start command, health check, Compose file or Dockerfile, GitHub source and Kiln file, list, add, change or remove a game server's or an App's ports, list, add, change, remove or star an instance's domains (Cloudflare proxy and web route options included), list, inspect, create, rename or delete a Relay's volumes or list an App's, list, add, change or remove what an App mounts, connect game servers, Apps and databases to a database, run SQL on a database, list, inspect, create, change, split, rename or delete groups of instances, send console commands and read their answers, read and filter logs and activity, list backups by instance, volume, kind, status or text, back up game servers, databases, Kiln, volumes or Apps, sync, restore, download, or delete backups, and manage instance files (delete, move, make folders, chmod) including Relay-side HTTPS downloads. Use when a user asks to run, test, or troubleshoot `kiln` commands or mentions Kiln CLI instance IDs, Bricks, ports, domains, volumes, mounts, groups, backups, startup settings, remote paths, or file transfers.
 ---
 
 # Kiln CLI
@@ -19,9 +19,9 @@ the command meant: `kiln relays get` says ``Did you mean `kiln relay info
 
 ## Safety and credentials
 
-- Treat creating or deleting instances, renames, limits, deploys, Brick or
-  startup changes, adding, changing or removing ports, adding, removing or
-  changing or starring domains, connecting or disconnecting a database, power actions,
+- Treat creating or deleting instances, moves to another Relay, renames, limits, deploys, Brick or
+  startup changes, adding, changing or removing ports, syncing DNS, adding,
+  removing, changing or starring domains, connecting or disconnecting a database, power actions,
   console commands, SQL run with `kiln database query --write`, file writes,
   uploads, and backup restores or deletions
   as remote mutations. Verify an ambiguous
@@ -139,8 +139,11 @@ Use `--profile <name>` on any command to select a saved profile, or `--url` and
 `KILN_CONFIG` support isolated automation, but prefer the user's existing
 authenticated profile for interactive work.
 
-Other options any command takes: `help`, `--help` or `-h` (`kiln help
-<command>` too); `--version` or `-v`; `--completions <shell>` prints a shell
+Use `kiln help <command>`, `--help` or `-h` for usage. Global flags can
+come first. For example, `kiln --profile work help database query` shows
+the same help as `kiln database query --help`.
+
+`--version` or `-v` prints the version. `--completions <shell>` prints a shell
 completion script. `--limit` caps the rows: logs 1–5000 (default 2000, the
 most a Relay keeps of a console), activity 1–2000 (default 100, the most
 Hearth reads from each Relay), backups 1–1000 (default 50).
@@ -212,8 +215,8 @@ the marks' color.
 
 The CLI and Hearth are released together. When a release build of Hearth
 runs another Kiln version and a CLI API command fails with
-`invalid_response`, `invalid_request` or `not_found` (or HTTP 400, 404 or
-405), the error's hint names both versions and which to update: `kiln update`
+`invalid_response`, `invalid_request` or `not_found` (or HTTP 400, 404, 405 or
+415), the error's hint names both versions and which to update: `kiln update`
 when Hearth is newer on the CLI's channel (stable or nightly), the CLI of
 Hearth's version when the channels differ, or Hearth when the CLI is newer.
 Signing in (`kiln login`) is outside the CLI API and gives no such hint.
@@ -271,8 +274,13 @@ Instance IDs are unique across every Relay, so Hearth finds the Relay that
 runs the instance itself. Don't pass a Relay ID with it, part of an ID, or the
 display name; anything but a full ID is refused before any request.
 
+In `kiln list`, `unknown` (`state: null` in JSON) means Hearth has no
+current report for that instance. This can happen while its Relay
+reconnects after a restart. Check again with `kiln list --relay <relay-id>`
+before deciding whether to take a power action.
+
 Generic verbs take any instance's ID: `kiln info`, `power`, `deploy`,
-`rename`, `limits`, `delete`, `logs`, `console`, `files` and `ports`. The
+`rename`, `limits`, `move`, `delete`, `logs`, `console`, `files` and `ports`. The
 kind nouns are the same verbs with the kind checked: `kiln server info <id>`,
 `kiln app deploy <id>`, `kiln database limits <id> ...`, `kiln app ports
 list <id>`. An ID of another kind is refused (`not_found`), saying what it
@@ -303,8 +311,24 @@ kiln relay info <relay-id> --instances
 ```
 
 The account must have Relay-level read access. An instance-only grant does not
-grant access to node metadata. `Address` is the hostname and port Hearth
-reaches the Relay at.
+grant access to node metadata. Compare these values after a change of public IP.
+
+- **Hearth connection** (`address`) is the hostname and port Hearth dials.
+- **Advertised host** (`advertisedHost`) is the host the Relay advertises for
+  SFTP, or null in JSON while it hasn't reported one.
+- **Managed web DNS target** (`webDnsTarget`) is where Kiln intends to point
+  managed web records. Its `host` comes from the Relay's public host
+  (`source: "relay"`), then a game server's public host (`"instance"`), then
+  Hearth's connection hostname (`"connection"`). A paused Relay has a null
+  target. This command doesn't look up records at the DNS provider.
+
+The addresses may differ, for example when Hearth connects over a private
+network. `relay update --hostname` only changes where Hearth connects. If
+the DNS target is stale, check `KILN_RELAY_GAME_HOST` on the Relay. By
+default a standalone Relay uses its advertised host (`KILN_RELAY_HOST` or
+the host inferred at startup). A Relay hosting Kiln defaults to the host
+in Hearth's URL. After correcting the settings, check `relay info` again
+once the Relay reconnects, then use **Sync DNS records** on Hearth's Domains page.
 
 Besides live usage, it shows the node's capacity for limits:
 
@@ -460,7 +484,10 @@ kiln activity list --limit 200
 
 Activity is scoped server-side. Missing entries may belong to resources the
 current account cannot access. Its `TARGET` column names the instance of
-any kind an entry is about.
+any kind an entry is about. `SOURCE` shows CLI, Web or Kiln system. In
+`--json`, system events have `actor.id` set to `system`. For a person,
+`source` is `cli` or `web`. A database dump upload and a completed import
+are separate events. An upload alone does not confirm that the import ran.
 
 ## Inspect an instance
 
@@ -478,6 +505,18 @@ sizes, and for one that deploys from a repository, the repository, its
 branch, the file it builds and whether each push deploys), a database (its
 engine, limits and its data volume's size once its Relay has measured it),
 a tunnel (its domains and gateways), or a gateway.
+
+For an App, use `kiln info <id> --json` or `kiln app config <id> --json`
+to check what deployed. Read `deployed.commitSha` for the full Git revision
+and `deployed.images[]` for each container's service, image reference
+(`image`), Docker image ID (`imageId`), registry digest (`imageDigest`) and
+`running` flag. A local Dockerfile build can have an image ID and no
+registry digest. A missing value is null. If `deployed` is null, Kiln
+couldn't confirm a deployment against the Relay's containers.
+
+The `deployment` in `info` describes the Relay's latest attempt. Its
+`commitSha` can differ from the deployed commit after a failure or during a
+rollout. The saved branch and image can also change before a deploy.
 
 Every kind shows its page in Hearth as `Panel: <url>`, and `--json` answers
 it as `panelUrl`: the profile's Hearth URL with `/server/<id>`, `/app/<id>`,
@@ -541,6 +580,9 @@ state, beside what it was asked to be where that differs, such as
 pulls a game server's or a database's image anew and replaces its container,
 leaving it running or stopped as it was asked to be; an App's deployment is
 queued and follows on its own, and `--no-cache` rebuilds every layer.
+Hearth keeps one waiting deployment per App. If a deployment
+is still queued, a manual `kiln deploy` updates that request. If a deploy
+is already running, it continues and the latest request runs next.
 
 `limits` changes only the limits it names; at least one of `--memory`,
 `--cpu` (cores, such as `1.5`) or `--disk` is required, and `none` removes
@@ -588,6 +630,74 @@ the CLI says so and exits 0, and the instance's page in Hearth shows how it
 ends. One that stops, such as when the final backup fails, deletes nothing
 and shows on that page, to try again or keep it.
 
+## Move to another Relay
+
+```sh
+kiln move <id> <relay-id>                # waits until it ends
+kiln move <id> <relay-id> --name "web 2" # the copy's name there
+kiln database move <id> <relay-id> --writers-stopped
+kiln move <id> <relay-id> --no-wait      # starts it and returns
+kiln app move <id> <relay-id> --timeout 2h
+kiln moves info <migration-id>
+kiln moves cancel <migration-id>
+```
+
+A database is copied while it runs, so **stop what writes to it before
+moving it** (stop the App that uses it, say): what's written to the old one
+after its copy starts isn't carried.
+
+`move` moves a game server, an App or a database to another Relay, as
+Hearth's Move dialog does with nothing in it changed: the Relay by its
+12-character ID (`kiln relays list`), the copy under the same name unless
+`--name` gives another. A move makes a copy with a **new ID**: it stops the
+old one, copies its data and hands the copy the old one's domains, access,
+linked backups, schedules and activity, each where the caller may. An App's
+copy is deployed there first when the old one runs and uses no database;
+otherwise it isn't, and a `Note:` says to deploy it (`kiln deploy <new-id>`)
+once its settings are checked, such as which database it connects to.
+The old one stays where it was, stopped, with its ID; delete it with
+`kiln delete` once the copy works. A move never deletes it.
+
+Use the migration ID shown at the start or in the JSON response to check
+progress or request cancellation. A cancellation request can arrive too
+late. Each `kiln moves info <migration-id>` checks once. Repeat until the
+move is completed, cancelled or failed. Inspect both instances before
+restarting either one.
+
+For databases, stop all writers first and pass `--writers-stopped` to
+confirm. Kiln cannot freeze writes. Keep writers stopped through cutover.
+Redis and Valkey also require `--allow-empty` because the new database
+will have no data. Obtain explicit agreement before accepting an empty copy.
+
+Hearth checks everything before anything stops: an unknown Relay
+(`not_found`), the Relay it is on already, a Relay the caller can't create
+it on (`not_found`, as an unknown or paused Relay is), a name taken there, a Relay without room for its limits
+or data, or one the data can't be sent to are refused (exit 1, or 4), and
+nothing changes. A tunnel or a Relay's ID is refused: neither moves.
+
+It waits by default, drawing each step on a terminal (creating the copy,
+stopping the old one, copying its data with its progress, starting it,
+handing over), then prints `Moved web to new. Its new ID is
+c5e7a19d03f2.` and where the old one stays. Any `Note:` the dialog would
+show is printed on stderr as the move starts, before it is waited for (a
+database's copy holds only what was in it when the copy started, so stop
+what writes to it first; a database's copy has its own password and hostname, what
+connects to it stays on the old Relay, domains whose DNS you keep yourself,
+schedules that stay, and domains that stay with the old one when the caller
+may not change its network). A database whose engine Kiln can't dump
+(Redis, Valkey) is copied **empty**: the old one, stopped, still holds its
+only data, so the CLI says so and offers `kiln power <old-id> start`
+instead of `kiln delete`, and `--json` has `emptyCopy: true`. A move that fails or is cancelled exits 1
+(`move_failed` or `move_cancelled`) with Hearth's reason on stderr, and the
+hint identifies both sides. Check both before restarting or deleting
+either. The destination may already own App storage even if deployment
+failed. `--timeout` stops only the waiting, exiting 6; the move goes on
+in the background, and so it does when the CLI is interrupted. `--no-wait`
+returns once it starts, with the new ID it will have. `--json` prints the
+move as it ended (`state`, `step`, `source`, `destination`, `error`,
+`emptyCopy`, `notes`). Moving takes what moving takes in Hearth: copying the instance,
+creating its kind on the new Relay, and stopping it.
+
 ## Wait for or watch an instance
 
 ```sh
@@ -597,10 +707,19 @@ kiln server wait <id>
 kiln watch <id>                         # one line per change, until interrupted
 ```
 
+For an App, `--json` shows `pendingDeployment` while Hearth has a deployment
+queued (`queued`) or in progress (`started`). Both can be true. While the
+Relay still reports a previous result, `deployment` is null and the App
+shows `starting`, even if its old containers are running.
+
 `wait` blocks until the instance reaches `--state` (`running`, the
 default, or `stopped`) and prints `Survival is running.` (or its status
-with `--json`). An App is `running` once any of its containers runs; check
-`kiln info` when every service must be up. A game server is `running` once
+with `--json`). You can run `kiln app wait <id>` immediately after
+`kiln deploy <id>`. While Hearth has a deployment queued or in progress,
+the previous run cannot end the wait. An App can still be `running` after a
+failed deployment if the old containers stayed up. Check `deployment.state`
+in `kiln info <id> --json` to confirm success, and check each service if
+they must all be running. A game server is `running` once
 its Brick's ready line (such as Paper's `Done (`) appeared or its health
 check passed, or after two minutes without either. `--timeout` defaults to 10m. It exits 1
 (`instance_failed`) when the instance fails instead and 6 (`timeout`) with
@@ -714,24 +833,43 @@ it doesn't declare or a required one left out. A Brick that builds a file (`dock
 - `--file <path>` sends a local Compose file or Dockerfile, at most 400,000
   characters, or standard input with `-`, saved as the App's own.
 
+With several usable GitHub sources, choose the ID from `kiln sources list`
+and check the repository with `kiln sources repos <source-id>`. With just
+one usable source of your own, you can omit `--source`.
+
 `--repo` and `--file` exclude each other, as `--database` and
 `--new-database` do, and `--source`, `--branch`, `--path` and
 `--no-auto-deploy` need `--repo`; each is refused (exit 2) before anything
 is read or sent. `--new-database <brick>` makes a database for it, named
 after it, from one of Kiln's database Bricks; `--database` connects it to
-one on its Relay. The App's first deployment is asked for once it's made;
-`kiln info <id>` follows how it went.
+one on its Relay. By default, Hearth asks for the App's first deployment
+once it has a source. `kiln info <id>` follows how it went.
 
 A repository with a Kiln file (`kiln.yaml`, `kiln.yml` or `kiln.json` at
 its top) needs no Brick: the file says what the App builds and every
 setting it sets.
 
 ```sh
-kiln apps create <relay-id> --name site --repo owner/site --kiln-file follow
+kiln apps create <relay-id> --name site --repo owner/site --source <source-id> --kiln-file follow
 kiln apps create <relay-id> --name site --repo owner/site --kiln-file init \
   --branch main --no-auto-deploy
 kiln apps create <relay-id> --name site --repo owner/site --kiln-file follow \
   --kiln-database main=<database-id> --no-group
+```
+
+With a Brick or a Kiln file, `--no-deploy` skips the first deployment.
+Hearth still saves the source and provisions the App and its databases.
+To keep pushes from deploying during setup too, add `--no-auto-deploy`
+with `--repo`. On its own, `--no-auto-deploy` still deploys at creation.
+
+```sh
+kiln apps create <relay-id> --name site --repo owner/site --kiln-file follow \
+  --no-deploy --no-auto-deploy
+kiln app env set <app-id> --file .env
+kiln wait <database-id>
+kiln database import <database-id> seed.sql
+kiln deploy <app-id>
+kiln app auto-deploy <app-id> on
 ```
 
 `--kiln-file follow` reads the file again at every commit the App deploys,
@@ -818,9 +956,11 @@ kiln app env unset <app-id> LOG_LEVEL OLD_FLAG
   else is refused (exit 4, `forbidden`).
 - `set` takes `KEY=VALUE`, the value being everything after the first `=`
   exactly as the shell passed it (so it may hold `=`, `#` and quotes).
-  `--file` reads `KEY=VALUE` lines as an env file: comments and blank lines
-  are skipped, quotes around a value come off, a later line wins, and the
-  command line wins over the file. A value on the command line lands in
+  With `--file`, blank lines and lines starting with `#` after whitespace
+  are skipped. Kiln trims the value, then removes one matching pair of
+  single or double quotes. In a value, `#`, `$` and backslashes are literal.
+  For example, `KEY="a#b$c\d"` sets `a#b$c\d`. A later line wins, and
+  the command line wins over the file. A value on the command line lands in
   shell history; for secrets pass `--file -` and give the lines on standard
   input.
 - Only the lines of the variables that change are touched. A variable set
@@ -859,13 +999,14 @@ kiln app config <app-id> --command "node server.js" --health-check "wget -qO- lo
 kiln app config <app-id> --no-command --no-health-check
 ```
 
-With no flags it shows what the App runs (an image, a Compose file, a
-Dockerfile or a repository, with the repository's branch, the file it builds
-and whether each push deploys; `--json` answers that as `source`), its
-image, start command, health check and
-published ports, how many characters its saved Compose file and Dockerfile
-hold (never their text), and the Brick or Kiln file it follows. Never its
-environment or the files it mounts.
+With no flags it shows the deployed revision and images (see Inspect an
+instance) alongside the saved configuration. This includes what the App
+will deploy (an image, a Compose file, a Dockerfile or a repository). For
+a repository, `source` in `--json` gives its branch, the file it builds
+and whether each push deploys. The command also shows the saved image,
+start command, health check and published ports, the lengths of saved
+Compose files and Dockerfiles, and the Brick or Kiln file it follows.
+It omits file contents, environment variables and mounts.
 
 - `--image`, `--compose <file|->` and `--dockerfile <file|->` each make
   the App run that, keeping the others saved; one at a time. A file is at
@@ -1330,6 +1471,15 @@ again, the CLI prints a `--- New log: ... ---` marker and the new log's
 latest lines; `--json` passes that on as a `reset` event, and prints the
 first batch as a `history` event.
 
+If the connection breaks, `--follow` resumes after the last event. It backs
+off for up to about a minute across repeated failures, including HTTP 502,
+503 and 504 while reconnecting. A quiet connection that stays up for at
+least 10 seconds renews the retry budget. If Hearth can't find the position, the
+CLI warns that lines may be missing and shows the latest lines. In `--json`
+this is another `history` event with `truncated: true`. A persistent read
+failure exits 5 (`network_error`). An unreadable event ends the command
+immediately with `invalid_response`.
+
 An App has two logs:
 
 - `--service <name>`: a service's container output.
@@ -1391,6 +1541,10 @@ its own.
 
 ```sh
 kiln domains list <id>
+kiln domains sync <id>
+kiln domains add <app-id> staged.example.com --port 3000 --defer-certificate
+kiln domains check <id> staged.example.com
+kiln domains retry <id> staged.example.com
 kiln domains add <server-id>
 kiln domains add <server-id> play.example.com
 kiln domains add <server-id> map.example.com --port 8100
@@ -1411,15 +1565,42 @@ kiln domains remove <app-id> shop.example.com --path /api
 kiln domains primary <id> <hostname>
 ```
 
+After a Relay changes its public address, `kiln domains sync <id>`
+updates the managed DNS records for **one instance**. Verify its Relay's
+public address first. The command needs a connected Relay for managed
+records, full CLI access and the instance's network write permission
+(`database.network.public-port.write` for a database). It skips external
+records and names being renamed or removed. It never takes over a record.
+`--json` returns `{ synced }`, counting managed hostnames including ones
+already up to date. On partial failure, check `kiln domains list <id>`
+before retrying. Verify HTTPS separately.
+
 `list` shows each domain's hostname, its use (`join`, `web`, `database`,
 or `unrouted` for an App's own generated address no route answers on yet),
 a `*` on the primary address, its port (a web route's target port or a
 database's public port), an App route's service and a web route's path,
 whether its name goes through Cloudflare's proxy (`proxied`, `dns-only`, or
 `-` where Kiln keeps no DNS record of its own for it), its options, its DNS
-status, and its last error. A name with no status is one Hearth has no DNS
-record for, as for a name under no domain connected to Kiln; a line under
-the table names those. OPTIONS shows a redirect's URL (`→ https://…`) and,
+status, its certificate, and its last error. A name with no status is one
+Hearth has no DNS record for, as for a name under no domain connected to
+Kiln; a line under the table names those. CERTIFICATE is where a web
+route's or a public name's HTTPS certificate stands with the Relay's
+bundled Traefik. The status shows DNS readiness, a deferral, a retry
+deadline, verification or failure. A dash means no pending certificate.
+ERROR shows the DNS error or Traefik’s most recent issuance failure.
+
+Use `--defer-certificate` to stage a new web hostname on a bundled
+Traefik Relay. DNS management still runs. Check each hostname, including
+any www alias, with `kiln domains check <id> <hostname>`. This refreshes
+DNS without ordering. Use `kiln domains retry <id> <hostname>` once ready.
+For a proxy hiding the origin, independently verify that HTTP challenges
+reach this Relay before using `retry --force`. It bypasses DNS only and can
+consume a failed validation attempt. Never force through an unexplained
+mismatch. Neither command restarts the proxy. For an account refusal a
+Relay administrator can confirm a restart from Hearth. All the proxy's
+routes may briefly lose service.
+
+OPTIONS shows a redirect's URL (`→ https://…`) and,
 written as the flags that set them, only the options that differ from a
 new route's: `label="…"`, `www=…`, `no-https-redirect`, `no-strip-prefix`
 (on a route with a path), `temporary`, `no-keep-path`. A redirect shows no
@@ -1430,8 +1611,9 @@ port and no service.
 for a redirect), `service`, `path`, `name` (its label), `www`,
 `httpsRedirect`, `stripPrefix`, `redirect` (`to`, `permanent`,
 `preservePath`), `proxied` and `primary`. A database's public port is
-`port`. Fields that don't apply are null; drop them, and `use`, `status`
-and `error`, when writing a Kiln file. It isn't an exact export: `proxied`
+`port`. Fields that don't apply are null; drop them, and `use`, `status`,
+`certificate` (including `dns`, `checkedAt`, `deferred`, `retryAt`, `accountRefused`, `waitingFor`, `failed`, `error`) and `error`, when writing a
+Kiln file. It isn't an exact export: `proxied`
 is the route's hostname's, while a file's applies to its `www` name too.
 For example:
 
@@ -1632,8 +1814,15 @@ connection string, and dump export, are Hearth's pages' alone.
 ## Importing a dump
 
 `kiln database import` runs a SQL dump into a database, as the database's
-Settings page imports one: with the database's own login, against its data
-as it is, without clearing it first.
+Settings page imports one, using the database's own login without first
+clearing its data. Back up a populated target first. The dump itself can
+drop tables.
+
+For MySQL and MariaDB, export just the source database without
+`--databases` or `--all-databases`. Check an existing dump for
+`CREATE DATABASE` and `USE` statements naming the old database. They can
+fail under the destination login or select the wrong schema. Prefer
+exporting again over deleting matching lines from arbitrary SQL.
 
 ```sh
 kiln database import <database-id> dump.sql
@@ -1648,12 +1837,23 @@ so pipe it through `gunzip -c`. The start of the dump is checked before any
 of it is sent: an empty input, or a binary file that isn't a custom-format
 dump, is refused (`invalid_input`, exit 2), and so is a terminal on
 standard input. The Relay refuses a custom-format dump for any database
-but PostgreSQL. The dump streams through Hearth to the database's Relay,
-up to the Relay's 20 GiB transfer limit, and the command waits for the
-import to finish, up to two hours with the upload. A person sees what it
+but PostgreSQL. The CLI streams one gzip request to Hearth, which checks
+the complete dump against the Relay's size and SHA-256 before importing
+it once. The Relay's 20 GiB limit applies to the original dump. The command
+waits up to two hours for the upload and import. A person sees what it
 is uploading and when the import starts on stderr; `--json` prints only
 the answer: the database's `id`, the `bytes` its Relay received and their
 `sha256`.
+
+On `http_413`, check the request body limit at each proxy or CDN in front
+of Hearth. Even the compressed upload must fit in one request. Raise the
+limit for `POST /api/cli/v2/instances/<id>/import` or use a trusted direct
+HTTPS address for the same Hearth, signing in separately for that origin.
+Verify the target with `kiln whoami` and check the data before importing
+again. Never split the SQL or retry a possibly applied import automatically.
+When Hearth itself reports a 413 from the Relay upload (`invalid_request`),
+check the limit between Hearth and the Relay. That transfer carries the
+uncompressed dump and the import has not started.
 
 It needs a full-access credential and the database's
 `database.dump.import`, checked before anything is sent; an ID of another

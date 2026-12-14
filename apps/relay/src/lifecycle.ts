@@ -1145,6 +1145,8 @@ export class LifecycleDriver {
         "Switching proxy TLS termination on or off changes Relay's private listener protocol. Set KILN_RELAY_PROXY, remove /data/proxy.json once, and restart Relay."
       )
     }
+    // A trial's Traefik answers on the Relay's own network too.
+    const trial = this.#proxyTrial !== null
     this.#proxyTrial = null
     await this.#writeProxySettings(settings)
     this.hydrateProxySettings(settings)
@@ -1152,7 +1154,11 @@ export class LifecycleDriver {
     if (settings.mode === "traefik") {
       const diagnostics = await this.proxyDiagnostics(settings)
       if (diagnostics.status !== "blocked") {
-        await this.#ensureTraefik(settings, routes, true)
+        // Saving settings that change nothing Traefik starts with leaves it
+        // running: a new Traefik without an ACME email registers a new
+        // account, which Let's Encrypt can briefly not know, and then fails
+        // every certificate until it starts again.
+        await this.#ensureTraefik(settings, routes, trial)
       }
     } else if (this.#config.platformEdge) {
       await this.#ensurePlatformTraefik(settings, routes)
@@ -1427,25 +1433,26 @@ export class LifecycleDriver {
     configuredSettings?: RelayProxySettings
   ): Promise<RelayProxyDiagnostics> {
     const settings = configuredSettings ?? (await this.proxySettings())
-    const ports = await Promise.all(
-      ([80, 443] as const).map(async (port) => {
-        const owners = (
-          await runLifecycle(
-            this.#engine.listContainers({
-              filters: { publish: [String(port)] },
-            })
+    // The host port is what a bundled proxy needs to bind. Docker's
+    // publish filter matches the container side and some engines reject it.
+    const containers = await runLifecycle(this.#engine.listContainers())
+    const ports = ([80, 443] as const).map((port) => {
+      const owners = containers
+        .filter((container) =>
+          container.Ports?.some(
+            (binding) => binding.Type === "tcp" && binding.PublicPort === port
           )
-        ).map(containerName)
-        const conflictingOwner = owners.find(
-          (owner) => owner !== this.#resources.traefikContainer
         )
-        return {
-          available: !conflictingOwner,
-          owner: conflictingOwner ?? owners[0] ?? null,
-          port,
-        }
-      })
-    )
+        .map(containerName)
+      const conflictingOwner = owners.find(
+        (owner) => owner !== this.#resources.traefikContainer
+      )
+      return {
+        available: !conflictingOwner,
+        owner: conflictingOwner ?? owners[0] ?? null,
+        port,
+      }
+    })
     const bundledContainerRunning = await this.#containerRunning(
       this.#resources.traefikContainer
     )
@@ -1539,10 +1546,8 @@ export class LifecycleDriver {
     const settings = configuredSettings ?? (await this.proxySettings())
     this.#webRoutes = routes
     const served = traefikServesWebRoutes(this.#config)
-    await this.certificates.track(
-      served ? routes : [],
-      served ? this.#databaseNames : []
-    )
+    if (served) await this.certificates.track(routes, this.#databaseNames)
+    else this.certificates.suspend()
     await this.#writeTraefikRoutes(routes, settings)
     if (settings.mode === "none" || settings.mode === "coolify") {
       await this.#serializeEdgeMutation(() =>
@@ -1583,6 +1588,20 @@ export class LifecycleDriver {
   /** Whether this Relay runs its own Traefik, which public databases need. */
   get runsTraefik(): boolean {
     return traefikServesWebRoutes(this.#config)
+  }
+
+  /**
+   * Starts the bundled Traefik again, so it asks Let's Encrypt with an
+   * account it can use. Failed names stay excluded. The caller
+   * holds the routes lock.
+   */
+  async restartTraefik(): Promise<void> {
+    if (!traefikServesWebRoutes(this.#config)) return
+    await runLifecycle(
+      this.#engine.restartContainer(this.#resources.traefikContainer, {
+        timeout: 60_000,
+      })
+    )
   }
 
   /** Rewrites the bundled Traefik's routes. The caller holds the routes lock. */

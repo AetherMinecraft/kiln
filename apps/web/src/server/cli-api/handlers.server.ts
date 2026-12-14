@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 
 import {
   CliApi,
@@ -16,6 +16,7 @@ import {
   databaseFileRootId,
   databaseQueryInputSchema,
   databaseQueryResultSchema,
+  relayFileTransferMaxBytes,
   relayFileRootId,
   relaySubject,
   aNoun,
@@ -36,7 +37,7 @@ import {
   type RelayConsoleResource,
   type RelayConsoleStreamEvent,
 } from "@workspace/contracts"
-import { Effect, Layer, Option, Schema, Stream } from "effect"
+import { Channel, Effect, Layer, Option, Schema, Stream } from "effect"
 import { HttpApiBuilder, HttpApiSchema } from "effect/http-api"
 import { z } from "zod"
 
@@ -71,6 +72,12 @@ import {
   type Asker,
   type Operation,
 } from "@/operations/operation"
+import { listPersistedRelays } from "@/lib/relay-registry"
+import {
+  cancelMigration,
+  findResourceMigrationEffect,
+  type ResourceMigrationView,
+} from "@/lib/resource-migrations.server"
 import { revokeCliCredentialOperation } from "@/server/account-access.server"
 import { createAppFor } from "@/server/app-create.server"
 import {
@@ -90,6 +97,7 @@ import { containerPath } from "@/server/app-mounts.server"
 import {
   downloadFileForCli,
   uploadFileForCli,
+  type CliFileUpload,
 } from "@/server/cli-file-transfer.server"
 import { readAppStorage } from "@/server/app-storage.server"
 import { appMountChangesSchema } from "@/lib/app-mount-changes"
@@ -170,7 +178,9 @@ import {
   type InstanceGroupView,
 } from "@/server/instance-group-change.server"
 import {
+  cliAppImage,
   databaseConnections,
+  deployedApp,
   locateReadableInstance,
   observeApp,
   readDatabaseConnections,
@@ -194,8 +204,10 @@ import {
   instanceDomains,
   primaryInstanceDomainFor,
   removeInstanceDomainFor,
+  syncInstanceDomains,
   updateInstanceDomainFor,
 } from "@/server/instance-domains.server"
+import { checkCertificate } from "@/server/web-hostname-access.server"
 import { requireBackupTargetPermission } from "@/server/backup-target-access.server"
 import { openHearthRelayConsoleStream } from "@/server/relay-console-proxy"
 import { isWatched, watchInstanceStatus } from "@/server/instance-watch.server"
@@ -231,8 +243,10 @@ import {
   readRelayDirectoryPage,
   readRelayFile,
   readRelayOverviews,
+  relayAddressDetails,
 } from "@/server/relay-snapshots.server"
 import { relayCapacityFor } from "@/server/relay-capacity.server"
+import { requestMove } from "@/server/resource-migrations.server"
 
 import { cliRefusal, refusals } from "./errors.server"
 import { cliPrincipal } from "./middleware.server"
@@ -458,6 +472,7 @@ const relays = HttpApiBuilder.group(CliApi, "relays", (handlers) =>
         const user = yield* person
         const overview = yield* visibleRelay(params.relayId)
         const { node } = overview
+        const addresses = relayAddressDetails(overview.relay)
         const capacity =
           overview.status === "connected"
             ? yield* promiseEffect(() =>
@@ -475,6 +490,7 @@ const relays = HttpApiBuilder.group(CliApi, "relays", (handlers) =>
         return {
           relay: relaySummary(overview),
           address: addressOf(overview.relay),
+          ...addresses,
           capacity,
           node: node
             ? {
@@ -810,6 +826,107 @@ const instances = HttpApiBuilder.group(CliApi, "instances", (handlers) =>
     )
 )
 
+// A move as the CLI follows it, its Relays named as they are now.
+const migrationAnswer = (move: ResourceMigrationView) =>
+  Effect.gen(function* () {
+    if (move.kind === "volume" || move.mode !== "migrate") {
+      return yield* new CliNotFound({
+        message: "Move not found.",
+        retryable: false,
+      })
+    }
+    const names = new Map(
+      (yield* promiseEffect(listPersistedRelays)).map((relay) => [
+        relay.id,
+        relay.name,
+      ])
+    )
+    const side = (of: ResourceMigrationView["source"]) => ({
+      id: of.id,
+      name: of.name,
+      relay: { id: of.relayId, name: names.get(of.relayId) ?? of.relayId },
+    })
+    return {
+      id: move.id,
+      kind: instanceKind(move.kind),
+      state: move.state,
+      step: move.step,
+      part: move.part,
+      parts: move.parts,
+      receivedBytes: move.receivedBytes,
+      totalBytes: move.totalBytes,
+      source: side(move.source),
+      destination: side(move.destination),
+      error: move.error,
+    }
+  })
+
+// One of the caller's moves, by its ID: another's is not found.
+const migrationOf = (id: string) =>
+  Effect.gen(function* () {
+    const user = yield* person
+    const move = yield* findResourceMigrationEffect(user.id, id)
+    if (!move) {
+      return yield* new CliNotFound({
+        message: "Move not found.",
+        retryable: false,
+      })
+    }
+    return yield* migrationAnswer(move)
+  })
+
+// Starts the move the Move dialog starts, through the same durable
+// operation, and answers it as it stands once started.
+const migrations = HttpApiBuilder.group(CliApi, "migrations", (handlers) =>
+  handlers
+    .handle("move", ({ params, payload }) =>
+      Effect.gen(function* () {
+        const target = yield* located(params.id)
+        const { kind, relayId } = target
+        if (
+          (kind !== "server" && kind !== "app" && kind !== "database") ||
+          relayId === null
+        ) {
+          return yield* lacks(
+            target,
+            (subject) => `${subject} can't be moved to another Relay`
+          )
+        }
+        yield* refuseFailedCreation(target)
+        const started = yield* operationFor(requestMove, {
+          writersStopped: payload.writersStopped,
+          allowEmpty: payload.allowEmpty,
+          id: target.id,
+          kind: scopeType(kind),
+          relayId,
+          destinationRelayId: payload.relayId,
+          name: payload.name,
+        })
+        return {
+          ...(yield* migrationOf(started.id)),
+          emptyCopy: started.emptyCopy,
+          notes: started.notes,
+        }
+      }).pipe(refusals)
+    )
+    .handle("cancel", ({ params }) =>
+      Effect.gen(function* () {
+        const move = yield* migrationOf(params.migrationId)
+        yield* operationFor(cancelMigration, { id: move.id }).pipe(
+          Effect.catchTag("ResourceMigrationError", (error) =>
+            Effect.fail(
+              new CliConflict({ message: error.message, retryable: false })
+            )
+          )
+        )
+        return yield* migrationOf(move.id)
+      }).pipe(refusals)
+    )
+    .handle("status", ({ params }) =>
+      migrationOf(params.migrationId).pipe(refusals)
+    )
+)
+
 // A Brick as a create takes it: the source of one of its kind the caller
 // may create from, named by that or by its ID in their catalogs. An
 // address none of theirs has is saved as their own custom Brick first, as
@@ -1058,38 +1175,60 @@ type AppConfigRead = Awaited<ReturnType<typeof getAppConfigHandler>>
 
 // And its repository, and whether it runs a Compose file, its own or its
 // repository's, which says its services' commands, checks and ports itself.
-const appConfigShown = (app: { appId: string; relayId: string }) =>
-  Effect.flatMap(person, (user) =>
-    promiseEffect(async () => {
-      const read = await getAppConfigHandler(user, app)
-      const source =
-        read.config.sourceType === "github"
-          ? await readAppGitHubSource(user, app)
-          : null
-      return {
-        ...read,
-        source,
-        runsCompose:
-          read.config.sourceType === "compose" || source?.build === "compose",
-      }
-    })
+const appConfigShown = Effect.fnUntraced(function* (app: {
+  appId: string
+  relayId: string
+}) {
+  const user = yield* person
+  const [{ read, source }, deployed] = yield* Effect.all(
+    [
+      promiseEffect(async () => {
+        const read = await getAppConfigHandler(user, app)
+        const source =
+          read.config.sourceType === "github"
+            ? await readAppGitHubSource(user, app)
+            : null
+        return { read, source }
+      }),
+      // The saved configuration stays readable when the Relay can't answer.
+      observeApp(user, { id: app.appId, relayId: app.relayId }).pipe(
+        Effect.flatMap(({ relayApp }) => deployedApp(relayApp, app.relayId)),
+        Effect.timeout("5 seconds"),
+        Effect.tapError((cause) =>
+          Effect.logWarning("An App's deployment couldn't be read", cause)
+        ),
+        Effect.orElseSucceed(() => null)
+      ),
+    ],
+    { concurrency: 2 }
   )
+  return {
+    ...read,
+    deployed,
+    source,
+    runsCompose:
+      read.config.sourceType === "compose" || source?.build === "compose",
+  }
+})
 
 // What it runs, without its environment or the files it mounts, and of its
 // Compose file and Dockerfile only how long each is.
 const appConfigAnswer = ({
   brick,
   config,
+  deployed,
   kilnFile,
   runsCompose,
   source,
 }: AppConfigRead & {
+  deployed: CliAppConfig["deployed"]
   runsCompose: boolean
   source: CliAppConfig["source"]
 }): CliAppConfig => ({
+  deployed,
   sourceType: config.sourceType,
   source,
-  image: config.image,
+  image: cliAppImage(config.image)?.image ?? "",
   command: config.command,
   healthCheck: config.healthcheck?.command ?? null,
   ports: config.ports.map(({ containerPort, hostPort, protocol }) => ({
@@ -1184,6 +1323,7 @@ const apps = HttpApiBuilder.group(CliApi, "apps", (handlers) =>
         const input = yield* validated(createAppInputSchema, {
           brick,
           ...(database ? { database } : {}),
+          deploy: payload.deploy,
           idempotencyKey: payload.idempotencyKey,
           name: payload.name,
           relayId,
@@ -1239,6 +1379,7 @@ const apps = HttpApiBuilder.group(CliApi, "apps", (handlers) =>
           ...(payload.databases === undefined
             ? {}
             : { databases: payload.databases }),
+          deploy: payload.deploy,
           ...(payload.group === undefined ? {} : { group: payload.group }),
           idempotencyKey: payload.idempotencyKey,
           mode: payload.mode,
@@ -1501,6 +1642,99 @@ const connection = (
     return yield* databaseConnections(database, changed)
   }).pipe(refusals)
 
+// The checksum covers the dump the database will read. Only a clean end
+// (including gzip's trailer) and a matching Relay receipt allow an import.
+function dumpUpload(
+  payload: Stream.Stream<Uint8Array, unknown>,
+  gzip: boolean
+) {
+  const hash = createHash("sha256")
+  let size = 0
+  let sha256: string | undefined
+  let invalid: CliInvalid | undefined
+  const bytes = gzip
+    ? payload.pipe(
+        // The web transform needs an ArrayBuffer-backed view. Reuse
+        // ordinary request chunks and copy only a shared buffer.
+        Stream.map((chunk) =>
+          chunk.buffer instanceof ArrayBuffer
+            ? new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+            : new Uint8Array(chunk)
+        ),
+        Stream.pipeThroughChannelOrFail(
+          Channel.fromTransformStream({
+            evaluate: () => new DecompressionStream("gzip"),
+            onError: () =>
+              new CliInvalid({
+                message: "The compressed dump is incomplete or corrupt.",
+                retryable: false,
+              }),
+          })
+        )
+      )
+    : payload
+  // A transform starts its writer when opened. Defer opening it until
+  // the pass-through pulls the body, after it has checked the capability.
+  const stream = Stream.unwrap(Effect.succeed(bytes)).pipe(
+    Stream.tap((chunk) => {
+      size += chunk.byteLength
+      if (size > relayFileTransferMaxBytes) {
+        return Effect.fail(
+          new CliInvalid({
+            message: "The dump exceeds the Relay's 20 GiB transfer limit.",
+            retryable: false,
+          })
+        )
+      }
+      hash.update(chunk)
+      return Effect.void
+    }),
+    Stream.onEnd(
+      Effect.sync(() => {
+        sha256 = hash.digest("hex")
+      })
+    ),
+    // The pass-through sees a broken body as a lost connection. Keep the
+    // actual refusal so it isn't reported as a busy or unreachable Relay.
+    Stream.tapError((cause) =>
+      Effect.sync(() => {
+        if (cause instanceof CliInvalid) invalid = cause
+      })
+    )
+  )
+  const verify = (answer: CliFileUpload, path: string) => {
+    if (invalid) return Effect.fail(invalid)
+    if (!answer.ok && answer.status === 413) {
+      return Effect.fail(
+        new CliInvalid({
+          message:
+            "HTTP 413 while uploading the uncompressed dump to the Relay. Check the upload limit between Hearth and the Relay. Nothing was imported.",
+          retryable: false,
+        })
+      )
+    }
+    if (!answer.ok) return transferRefused(answer)
+    if (
+      size === 0 ||
+      answer.path !== path ||
+      answer.size !== size ||
+      answer.sha256 !== sha256
+    ) {
+      return Effect.fail(
+        new CliInvalid({
+          message:
+            size === 0
+              ? "The dump is empty. Nothing was imported."
+              : "The Relay did not receive the complete dump. Nothing was imported.",
+          retryable: false,
+        })
+      )
+    }
+    return Effect.succeed(answer)
+  }
+  return { stream, verify }
+}
+
 const databases = HttpApiBuilder.group(CliApi, "databases", (handlers) =>
   handlers
     .handle("connections", ({ params }) =>
@@ -1514,7 +1748,7 @@ const databases = HttpApiBuilder.group(CliApi, "databases", (handlers) =>
     // Uploaded as the page's import dialog uploads it, to the database's
     // dump folder under a name of its own, then run from there by the same
     // operation. The Relay removes it once it has run.
-    .handle("import", ({ params, payload }) =>
+    .handle("import", ({ params, payload, request }) =>
       Effect.gen(function* () {
         const database = yield* databaseOf(
           params.id,
@@ -1533,8 +1767,16 @@ const databases = HttpApiBuilder.group(CliApi, "databases", (handlers) =>
           (controller) => Effect.sync(() => controller.abort())
         )
         // A refusal before the Relay reads it lets the request go.
+        const dump = dumpUpload(
+          payload,
+          /^application\/gzip\s*(?:;|$)/iu.test(
+            request.headers["content-type"]?.trim() ?? ""
+          )
+        )
         const body = yield* Effect.acquireRelease(
-          Stream.toReadableStreamEffect(payload),
+          Stream.toReadableStreamEffect(dump.stream, {
+            strategy: { highWaterMark: 0 },
+          }),
           (readable) =>
             readable.locked
               ? Effect.void
@@ -1555,8 +1797,7 @@ const databases = HttpApiBuilder.group(CliApi, "databases", (handlers) =>
               user: principal.user,
             })
           )
-          if (!answer.ok) return yield* transferRefused(answer)
-          return answer
+          return yield* dump.verify(answer, input.fileName)
         }).pipe(
           // Not ready for the transfer, such as while it reconnects.
           Effect.catchIf(
@@ -1732,11 +1973,12 @@ const relayLogEvents = Effect.fnUntraced(function* (
   const rest: AsyncIterable<RelayConsoleStreamEvent> = {
     [Symbol.asyncIterator]: () => iterator,
   }
-  return Stream.fromIterable(first.done ? [] : [first.value]).pipe(
+  const events = Stream.fromIterable(first.done ? [] : [first.value]).pipe(
     Stream.concat(Stream.fromAsyncIterable(rest, (cause) => cause)),
     // Its readiness says nothing the CLI shows.
     Stream.filter((event): event is RelayLogEvent => event.type !== "ready")
   )
+  return { events, stream }
 })
 
 const logs = HttpApiBuilder.group(CliApi, "logs", (handlers) =>
@@ -1766,7 +2008,7 @@ const logs = HttpApiBuilder.group(CliApi, "logs", (handlers) =>
         }
         // Any other log's latest lines are those it starts with when followed.
         const first = yield* Effect.scoped(
-          Effect.flatMap(relayLogEvents(target, query), (events) =>
+          Effect.flatMap(relayLogEvents(target, query), ({ events }) =>
             Stream.runHead(followedLog(events, query.limit, filter))
           )
         )
@@ -1782,8 +2024,11 @@ const logs = HttpApiBuilder.group(CliApi, "logs", (handlers) =>
     .handle("stream", ({ params, query }) =>
       Effect.gen(function* () {
         const target = yield* located(params.id)
-        const events = yield* relayLogEvents(target, query)
-        return followedLog(events, query.limit, logFilter(query))
+        const { events, stream } = yield* relayLogEvents(target, query)
+        return followedLog(events, query.limit, logFilter(query), {
+          stream,
+          after: query.after,
+        })
       }).pipe(refusals)
     )
 )
@@ -2631,6 +2876,24 @@ const domains = HttpApiBuilder.group(CliApi, "domains", (handlers) =>
         return { domains: listed.map(cliDomain) }
       }).pipe(refusals)
     )
+    .handle("certificate", ({ params, payload }) =>
+      Effect.gen(function* () {
+        const target = yield* withDomains(params.id)
+        return yield* operationFor(checkCertificate, {
+          resourceType: scopeType(target.kind),
+          resourceId: target.id,
+          relayId: target.relayId,
+          hostname: params.hostname.toLowerCase(),
+          action: payload.action,
+        })
+      }).pipe(refusals)
+    )
+    .handle("sync", ({ params }) =>
+      Effect.gen(function* () {
+        const target = yield* withDomains(params.id)
+        return yield* operationFor(syncInstanceDomains, target)
+      }).pipe(refusals)
+    )
     .handle("add", ({ params, payload }) =>
       Effect.gen(function* () {
         const target = yield* withDomains(params.id)
@@ -3416,6 +3679,7 @@ export const CliApiHandlersLive = Layer.mergeAll(
   account,
   relays,
   instances,
+  migrations,
   servers,
   bricks,
   sources,

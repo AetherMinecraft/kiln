@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto"
 
-import type { RelayInstance } from "@workspace/contracts"
+import type { RelayInstance, RelaySnapshot } from "@workspace/contracts"
 import {
   relayInstanceSchema,
   relaySnapshotSchema,
   instanceKind,
 } from "@workspace/contracts"
+import { logException } from "@workspace/telemetry"
 import { Clock, Effect, Result } from "effect"
 import { z } from "zod"
 
@@ -508,17 +509,24 @@ export const loadManagedDomainAddressesEffect = Effect.fn(
 // added to the token since.
 const zoneRefreshIntervalMs = 60_000
 
+/** What the Relay reports for web DNS, before the connection fallback. */
+export function reportedWebDnsTarget(snapshot: RelaySnapshot | null) {
+  const host = snapshot?.relay?.publicHost
+  if (host) return { host, source: "relay" as const }
+  const gameHost = snapshot?.instances.find(
+    (instance) => instance.publicHost
+  )?.publicHost
+  return gameHost ? { host: gameHost, source: "instance" as const } : null
+}
+
 /**
  * The public address a Relay's web routes are served at, as it reports it,
  * or its game servers' address, or the address Hearth reaches it at.
  */
 export const relayPublicHostEffect = Effect.fn("addresses.relayHost")(
   function* (relayId: string) {
-    const snapshot = relayConnectionSnapshot(relayId)
-    const reported =
-      snapshot?.relay?.publicHost ??
-      snapshot?.instances.find((instance) => instance.publicHost)?.publicHost
-    if (reported) return reported
+    const reported = reportedWebDnsTarget(relayConnectionSnapshot(relayId))
+    if (reported) return reported.host
     const relay = yield* promiseEffect(() => activeRelay(relayId)).pipe(
       Effect.mapError(() =>
         DomainConfigurationError.make({
@@ -927,14 +935,38 @@ const syncRecordsEffect = Effect.fnUntraced(function* (
   // It resolved all along, to where it was before, so the Relay it points at
   // now held its certificate back, or was refused it. Told before the address
   // is in step, so one that couldn't be is told on the next try.
-  if (!row.game && row.target !== null && row.target !== desired.target) {
-    yield* releaseWebCertificatesEffect(row.relayId, [row.hostname]).pipe(
-      Effect.mapError(() =>
-        domainFailure(
-          `Points at ${desired.target}, whose Relay couldn't be told to ask for its certificate`
+  const moved = row.target !== null && row.target !== desired.target
+  if (
+    !row.game &&
+    (moved ||
+      (desired.proxied &&
+        (made || row.target === null || row.status === "pending")))
+  ) {
+    const release = releaseWebCertificatesEffect(
+      row.relayId,
+      [row.hostname],
+      desired.proxied ? desired.target : null
+    )
+    if (moved) {
+      yield* release.pipe(
+        Effect.mapError(() =>
+          domainFailure(
+            `Points at ${desired.target}, whose Relay couldn't be told to ask for its certificate`
+          )
         )
       )
-    )
+    } else {
+      // A new or adopted record has no move hold to release. An offline
+      // Relay can miss the proxy hint without invalidating the DNS change.
+      yield* release.pipe(
+        Effect.catch((cause) =>
+          logException(cause, {
+            attributes: { "relay.id": row.relayId },
+            operation: "addresses.confirmProxyTarget",
+          })
+        )
+      )
+    }
   }
   yield* activateAddressEffect({
     id: row.id,
@@ -1206,6 +1238,55 @@ export const reconcileResourceAddressesEffect = Effect.fn(
     return changed
   },
   (effect, resource) => withDnsChange("dns.address.reconcile", resource, effect)
+)
+
+/**
+ * An explicit sync holds this instance's DNS lane. Only check its managed
+ * names. Leave renames, removals and new vanity addresses to their owners.
+ */
+export const syncManagedAddressesEffect = Effect.fn("addresses.syncManaged")(
+  function* (resource: WebHostnameResource) {
+    const rows = (yield* listResourceAddressesEffect(resource)).filter(
+      (row) =>
+        row.connectionId !== null &&
+        row.status !== "external" &&
+        row.status !== "removing" &&
+        !row.next &&
+        (row.game || row.generated || row.routed)
+    )
+    if (rows.length === 0) return { synced: 0 }
+
+    // After a change of IP, never repoint records at Hearth's control
+    // address or the last saved game port while the Relay is reconnecting.
+    const host = relayConnectionSnapshot(resource.relayId)?.relay?.publicHost
+    const context = contextFor(resource, { verify: true })
+    const game = rows.some((row) => row.game)
+    if (!host || (game && !context.endpoint)) {
+      return yield* StateConflictError.make({
+        message:
+          "Wait for the Relay to report its public address and any game port before syncing DNS.",
+      })
+    }
+    const { failure } = yield* reconcileEachEffect(rows, {
+      ...context,
+      relayHost: Effect.succeed(host),
+    })
+    if (game) yield* invalidateManagedDomainAddressesEffect
+
+    // A web route stays at its old address when its Relay can't serve it.
+    // That's recorded on the row even when Cloudflare itself didn't fail.
+    const active = new Set(
+      (yield* listResourceAddressesEffect(resource))
+        .filter((row) => row.status === "active" && !row.lastError)
+        .map((row) => row.id)
+    )
+    if (failure || rows.some((row) => !active.has(row.id))) {
+      return yield* StateConflictError.make({
+        message: `Some DNS records may have changed. Check \`kiln domains list ${resource.resourceId}\` for errors before retrying.`,
+      })
+    }
+    return { synced: rows.length }
+  }
 )
 
 /**

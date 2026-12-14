@@ -1,10 +1,14 @@
 import {
   formatRelayInstanceStateReason,
+  gitCommitShaSchema,
   httpsBrickSource,
+  imageDigestSchema,
   instanceKind,
   instancePagePath,
+  securityImageIdSchema,
   type InstanceInventoryRequest,
   type InstanceInventoryResult,
+  type RelayApp,
   type RelayManagedDatabase,
   type ResourceKind,
 } from "@workspace/contracts"
@@ -12,6 +16,7 @@ import { logException } from "@workspace/telemetry"
 import { Effect } from "effect"
 import type { RowDataPacket } from "mysql2/promise"
 
+import { latestSuccessfulAppDeploymentEffect } from "@/effect/app-deployments"
 import { Database } from "@/effect/database"
 import {
   PermissionDeniedError,
@@ -27,13 +32,14 @@ import {
 import { instanceGroupOfEffect } from "@/effect/instance-groups"
 import { promiseEffect } from "@/effect/promise"
 import type { Asker } from "@/operations/operation"
-import { activeOperations } from "@/operations/records"
 import { requireRelayPermissionEffect } from "@/lib/access-control"
-import { deployAppKind } from "@/lib/app-deployments.server"
 import type { AuthenticatedUser } from "@/lib/auth-session"
 import { databaseTable } from "@/lib/database-config"
 import { getAppDirectoryHandler } from "@/server/app-access"
-import { readAppSourceAndLimits } from "@/server/app-deployments.server"
+import {
+  getAppDeployStatesHandler,
+  readAppSourceAndLimits,
+} from "@/server/app-deployments.server"
 import { readInfraServerDirectory } from "@/server/infra-directory.server"
 import { cliDomain, instanceDomains } from "@/server/instance-domains.server"
 import {
@@ -91,12 +97,66 @@ export const observeApp = (
     Effect.map((results) => {
       const detail = results.get(`app:${app.id}`)
       const relayApp =
-        detail && "value" in detail && detail.value.kind === "app"
+        detail &&
+        "value" in detail &&
+        detail.value.kind === "app" &&
+        detail.value.view === "detail" &&
+        detail.value.data?.id === app.id
           ? detail.value.data
           : null
       return { detail, relayApp }
     })
   )
+
+// Neither URL credentials nor arbitrary text belong in a CLI image reference.
+// Only a digest can follow @, and only an explicit pin identifies a manifest.
+export function cliAppImage(reference: string) {
+  const [name, pin, extra] = reference.split("@")
+  if (
+    !name ||
+    !/^[a-zA-Z0-9][\w.:-]*(?:\/[\w.:-]+)*$/u.test(name) ||
+    extra !== undefined
+  )
+    return null
+  if (pin === undefined) return { image: reference, imageDigest: null }
+  const digest = imageDigestSchema.safeParse(pin)
+  return digest.success ? { image: reference, imageDigest: digest.data } : null
+}
+
+// The newest containers can still be undergoing health checks. Match the
+// successful deployment by its ID on this Relay, including after a rollback.
+export const deployedApp = Effect.fnUntraced(function* (
+  relayApp: RelayApp | null,
+  relayId: string
+) {
+  if (!relayApp?.containers.length) return null
+  const latest = relayApp.deployment
+  let id: string
+  let commitSha: string | null
+  if (latest?.state === "succeeded") {
+    id = latest.id
+    commitSha = latest.commit
+  } else {
+    const succeeded = yield* latestSuccessfulAppDeploymentEffect(relayApp.id)
+    if (
+      succeeded?.relayId !== relayId ||
+      !succeeded.relayDeploymentId ||
+      succeeded.relayDeploymentId === latest?.id
+    )
+      return null
+    id = succeeded.relayDeploymentId
+    commitSha = gitCommitShaSchema.safeParse(succeeded.commitSha).data ?? null
+  }
+  const images = relayApp.containers
+    .filter(({ labels }) => labels["kiln.app.deployment"] === id)
+    .map(({ service, running, imageReference, imageId }) => ({
+      service,
+      running,
+      imageId: securityImageIdSchema.safeParse(imageId).data ?? null,
+      ...(cliAppImage(imageReference) ?? { image: null, imageDigest: null }),
+    }))
+  return images.length ? { commitSha, images } : null
+})
 
 // What it is doing, or null when its Relay is away or didn't say.
 const stateOf = (result: InstanceInventoryResult | undefined) =>
@@ -290,20 +350,37 @@ const domainsOf = (
       )
     : Effect.succeed(null)
 
-// Deployments Hearth started or queued that its Relay may not report yet.
-const pendingDeploymentOf = (app: {
-  readonly id: string
-  readonly relayId: string
-}) =>
-  Effect.map(activeOperations(deployAppKind), (active) => {
-    const mine = active.filter(({ input }) => {
-      const asked = input as { appId?: unknown; relayId?: unknown }
-      return asked.appId === app.id && asked.relayId === app.relayId
-    })
-    const started = mine.some(({ state }) => state === "running")
-    const queued = mine.some(({ state }) => state !== "running")
-    return started || queued ? { started, queued } : null
-  })
+/** The same App state for info and the watch that wait follows. */
+export const readAppStatus = Effect.fnUntraced(function* (
+  user: AuthenticatedUser,
+  app: { readonly id: string; readonly relayId: string }
+) {
+  // Read Hearth first. If a deploy ends during the read, we mustn't pair
+  // the Relay's previous result with a queue that has since emptied.
+  const states = yield* promiseEffect(() =>
+    getAppDeployStatesHandler(user, app)
+  )
+  const pending = states[app.id]
+  const { detail, relayApp } = yield* observeApp(user, app)
+  const reported = relayApp && "containers" in relayApp ? relayApp : null
+  const runtime = stateOf(detail)
+  const awaitingRelay = pending && reported?.deployment?.state !== "running"
+  const starting =
+    awaitingRelay && runtime !== null && runtime !== "provisioning"
+  return {
+    state: starting ? "starting" : runtime,
+    reason: starting
+      ? pending.deploying
+        ? "Deploying"
+        : "Deployment queued"
+      : reported?.status,
+    relayApp:
+      awaitingRelay && reported ? { ...reported, deployment: null } : reported,
+    pendingDeployment: pending
+      ? { started: pending.deploying, queued: pending.queuedId !== null }
+      : null,
+  }
+})
 
 /**
  * One instance a person may read, by its ID alone, as its kind shows it.
@@ -382,16 +459,14 @@ export const readInstanceInfo = Effect.fn("Instances.info")(function* (
       if (!app) return yield* notFound
       const where = { appId: id, relayId: app.relayId }
       const [
-        { detail, relayApp },
+        { state, relayApp, pendingDeployment },
         { source, serviceLimits },
-        pendingDeployment,
         domains,
         volumes,
       ] = yield* Effect.all(
         [
-          observeApp(user, { id, relayId: app.relayId }),
+          readAppStatus(user, target),
           promiseEffect(() => readAppSourceAndLimits(user, where)),
-          pendingDeploymentOf({ id, relayId: app.relayId }),
           domainsOf(asker, "app", target, options.details),
           // What it is is known without them: a Relay that can't say
           // soon, or doesn't know yet which volumes its Apps name, leaves
@@ -427,25 +502,27 @@ export const readInstanceInfo = Effect.fn("Instances.info")(function* (
         id,
         name: app.name,
         relay: { id: app.relayId, name: app.relayName },
-        state: stateOf(detail),
+        state,
         createdAt: app.createdAt,
         group,
-        deployment:
-          relayApp && "deployment" in relayApp && relayApp.deployment
-            ? {
-                state: relayApp.deployment.state,
-                startedAt: relayApp.deployment.startedAt,
-                finishedAt: relayApp.deployment.finishedAt,
-              }
-            : null,
-        containers:
-          relayApp && "containers" in relayApp
-            ? {
-                total: relayApp.containers.length,
-                running: relayApp.containers.filter(({ running }) => running)
-                  .length,
-              }
-            : null,
+        deployed: options.details
+          ? yield* deployedApp(relayApp, app.relayId)
+          : null,
+        deployment: relayApp?.deployment
+          ? {
+              commitSha: relayApp.deployment.commit,
+              state: relayApp.deployment.state,
+              startedAt: relayApp.deployment.startedAt,
+              finishedAt: relayApp.deployment.finishedAt,
+            }
+          : null,
+        containers: relayApp
+          ? {
+              total: relayApp.containers.length,
+              running: relayApp.containers.filter(({ running }) => running)
+                .length,
+            }
+          : null,
         source,
         volumes,
         serviceLimits,

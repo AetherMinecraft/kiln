@@ -114,6 +114,15 @@ const CliRelayAddress = Schema.Struct({
 export const CliRelayInfo = Schema.Struct({
   relay: CliRelay,
   address: CliRelayAddress,
+  // The Relay's own advertised host, when it has reported one.
+  advertisedHost: Schema.NullOr(Schema.String),
+  // Where managed web records should point, not a lookup of existing records.
+  webDnsTarget: Schema.NullOr(
+    Schema.Struct({
+      host: Schema.String,
+      source: Schema.Literals(["relay", "instance", "connection"]),
+    })
+  ),
   // Null while Hearth has no live connection to it.
   node: Schema.NullOr(
     Schema.Struct({
@@ -313,6 +322,24 @@ export const CliDomainRedirect = Schema.Struct({
 
 // A web route's fields are named as a Kiln file's `routes` name them, so
 // one listed copies into the file under the same names.
+const CliCertificate = Schema.Struct({
+  accountRefused: Schema.Boolean,
+  checkedAt: Schema.NullOr(Schema.Number),
+  deferred: Schema.Boolean,
+  dns: Schema.NullOr(
+    Schema.Literals(["ready", "missing", "elsewhere", "propagating", "unknown"])
+  ),
+  retryAt: Schema.NullOr(Schema.Number),
+  waitingFor: Schema.Literals(["certificate", "dns"]),
+  failed: Schema.Boolean,
+  error: Schema.NullOr(Schema.String),
+})
+export const CliCertificateCheck = Schema.Struct({
+  asked: Schema.Boolean,
+  certificate: Schema.NullOr(CliCertificate),
+  restarted: Schema.Boolean,
+})
+
 export const CliDomain = Schema.Struct({
   hostname: Schema.String,
   // A game server's join address, a web route, a database's public name,
@@ -333,6 +360,9 @@ export const CliDomain = Schema.Struct({
   path: Schema.NullOr(Schema.String),
   // Why its DNS last failed.
   error: Schema.NullOr(Schema.String),
+  // What a web route's or a public name's certificate still waits for, as
+  // its Relay's Traefik gets it; null once it has one, and for anything else.
+  certificate: Schema.NullOr(CliCertificate),
   // Whether its record goes through Cloudflare's proxy (false: DNS only);
   // null where Kiln keeps no record of its own for it.
   proxied: Schema.NullOr(Schema.Boolean),
@@ -361,6 +391,23 @@ const BrickFields = {
 
 // The group it is in, or null for none.
 const GroupRef = Schema.NullOr(Schema.Struct({ id: InstanceId, name: Name }))
+
+// The successful deployment still present on the Relay, even while its
+// replacement is being built. A local Docker image ID isn't a registry digest.
+const DeployedApp = Schema.NullOr(
+  Schema.Struct({
+    commitSha: Schema.NullOr(Schema.String),
+    images: Schema.Array(
+      Schema.Struct({
+        service: Schema.String,
+        running: Schema.Boolean,
+        image: Schema.NullOr(Schema.String),
+        imageId: Schema.NullOr(Schema.String),
+        imageDigest: Schema.NullOr(Schema.String),
+      })
+    ),
+  })
+)
 
 /** One instance, by its kind. */
 export const CliInstanceInfo = Schema.Union([
@@ -400,8 +447,10 @@ export const CliInstanceInfo = Schema.Union([
     state: State,
     group: GroupRef,
     createdAt: Timestamp,
+    deployed: DeployedApp,
     deployment: Schema.NullOr(
       Schema.Struct({
+        commitSha: Schema.NullOr(Schema.String),
         state: Schema.String,
         startedAt: Timestamp,
         finishedAt: Schema.NullOr(Timestamp),
@@ -482,19 +531,31 @@ export const CliLogs = Schema.Struct({
   truncated: Schema.Boolean,
 })
 
+// The log session and the last line read (empty for an empty log).
+// Only these digests travel back in the URL, never log content or Relay IDs.
+export const CliLogCursor = Schema.String.check(
+  Schema.isPattern(/^[a-f0-9]{32}\.(?:[a-f0-9]{32})?$/u)
+)
+
 /**
  * What a followed log sends: its latest lines when following starts
  * (`history`), then each new line. A `reset` is a new log that replaced it,
  * such as a new deployment's or a container's that started again, with its
- * latest lines; lines already sent are never sent again.
+ * latest lines. On resume, a second `history` is empty at the same
+ * cursor or truncated when the position is no longer available.
  */
 export const CliLogEvent = Schema.Union([
   Schema.Struct({
     type: Schema.Literals(["history", "reset"]),
+    cursor: CliLogCursor,
     lines: Schema.Array(CliLogLine),
     truncated: Schema.Boolean,
   }),
-  Schema.Struct({ type: Schema.Literal("line"), line: CliLogLine }),
+  Schema.Struct({
+    type: Schema.Literal("line"),
+    cursor: CliLogCursor,
+    line: CliLogLine,
+  }),
 ])
 export type CliLogEvent = typeof CliLogEvent.Type
 
@@ -1016,6 +1077,75 @@ export const CliInstanceChange = Schema.Struct({
 })
 export type CliInstanceChange = typeof CliInstanceChange.Type
 
+/** Moving an instance to another Relay, by that Relay's ID. */
+export const CliMoveRequest = Schema.Struct({
+  writersStopped: Schema.Boolean,
+  allowEmpty: Schema.Boolean,
+  relayId: InstanceId,
+  // The copy's name there; the instance's own when left out.
+  name: Schema.optionalKey(
+    Schema.String.check(
+      Schema.isMinLength(1),
+      Schema.isMaxLength(MAXIMUM_INSTANCE_NAME_LENGTH)
+    )
+  ),
+})
+
+export const CliMigrationId = Schema.String.check(Schema.isUUID())
+
+// One side of a move: the instance as it was, or its copy, which has an ID
+// of its own.
+const CliMigrationSide = Schema.Struct({
+  id: InstanceId,
+  name: Name,
+  relay: RelayRef,
+})
+
+/**
+ * A move as Hearth's progress toast follows it: where it is (`step`), how
+ * its data's copy goes, and how it ended. Storage handoff can precede deployment,
+ * so the step alone cannot establish which side owns the data.
+ */
+export const CliMigration = Schema.Struct({
+  id: CliMigrationId,
+  kind: ResourceKind,
+  state: Schema.Literals([
+    "running",
+    "cancelling",
+    "completed",
+    "failed",
+    "cancelled",
+  ]),
+  step: Schema.Literals([
+    "create",
+    "provision",
+    "backup",
+    "stop",
+    "copy",
+    "deploy",
+    "finish",
+  ]),
+  // Which of its data's parts is copying, from 1, and how many there are.
+  part: Schema.Number,
+  parts: Schema.Number,
+  receivedBytes: Schema.Number,
+  totalBytes: Bytes,
+  source: CliMigrationSide,
+  destination: CliMigrationSide,
+  error: Schema.NullOr(Schema.String),
+})
+export type CliMigration = typeof CliMigration.Type
+
+/** A move just started, with what to know of it, as the Move dialog says. */
+export const CliMoveStarted = Schema.Struct({
+  ...CliMigration.fields,
+  // Its copy starts empty, its data left on the old one alone: a database
+  // whose engine Kiln can't dump.
+  emptyCopy: Schema.Boolean,
+  notes: Schema.Array(Schema.String),
+})
+export type CliMoveStarted = typeof CliMoveStarted.Type
+
 export const CliRenamed = Schema.Struct({
   kind: Schema.Literals(["server", "app", "database"]),
   id: InstanceId,
@@ -1214,6 +1344,7 @@ export const CliAppPort = Schema.Struct({
  * is. A setting its Brick or its Kiln file holds is changed there.
  */
 export const CliAppConfig = Schema.Struct({
+  deployed: DeployedApp,
   sourceType: Schema.Literals(["image", "dockerfile", "compose", "github"]),
   // The repository it deploys from; null unless it runs one.
   source: Schema.NullOr(CliAppSource),
@@ -1348,6 +1479,8 @@ export const CliCreateAppRequest = Schema.Struct({
   relayId: InstanceId,
   brick: CliBrick,
   name: CliInstanceName,
+  // Deploy at creation unless false, independently of pushes.
+  deploy: Schema.optionalKey(Schema.Boolean),
   variables: Schema.optionalKey(CliVariables),
   idempotencyKey: CliIdempotencyKey,
   database: Schema.optionalKey(
@@ -1399,6 +1532,8 @@ export const CliCreateKilnFileAppRequest = Schema.Struct({
   name: CliInstanceName,
   repository: CliGitHubRepository,
   mode: Schema.Literals(["follow", "init"]),
+  // Deploy at creation unless false, independently of pushes.
+  deploy: Schema.optionalKey(Schema.Boolean),
   // Left out, the caller's one usable source.
   source: Schema.optionalKey(CliSourceId),
   // Left out, the repository's default branch.
@@ -1838,6 +1973,9 @@ export const CliDomainRedirectTo = Schema.String.check(
 
 export const CliDomains = Schema.Struct({ domains: Schema.Array(CliDomain) })
 
+/** Managed hostnames brought in line, including ones already current. */
+export const CliDomainsSynced = Schema.Struct({ synced: Schema.Int })
+
 /**
  * A domain's hostname. Bounded here; Hearth checks and normalizes it as a
  * web route's hostname is saved, refusing one that isn't a hostname.
@@ -1885,6 +2023,7 @@ const routeOptions = {
  * name's proxy stays as it is.
  */
 export const CliDomainRequest = Schema.Struct({
+  deferCertificate: Schema.optionalKey(Schema.Boolean),
   hostname: Schema.optionalKey(CliDomainHostname),
   port: Schema.optionalKey(CliDomainPort),
   service: Schema.optionalKey(CliDomainService),

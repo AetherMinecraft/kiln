@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process"
+import { createReadStream } from "node:fs"
 import {
   lstat,
   mkdir,
@@ -9,6 +10,7 @@ import {
   writeFile,
 } from "node:fs/promises"
 import { dirname, join } from "node:path"
+import { text as readText } from "node:stream/consumers"
 
 import type {
   AppConfig,
@@ -70,6 +72,7 @@ import {
   type DockerConsoleSession,
 } from "./docker.js"
 import type { DockerCleanup } from "./docker-cleanup.js"
+import { dockerfileProgress } from "./dockerfile-progress.js"
 import {
   createContainer,
   ramInBytes,
@@ -118,6 +121,7 @@ import {
   type ResourceAllocations,
   widestResourceLimits,
 } from "./resource-limits.js"
+import { appBuildTags } from "./docker-image-retention.js"
 import {
   APP_SERVICE,
   relayOwnerLabel,
@@ -207,6 +211,37 @@ function appHealthcheck(
     : {}
 }
 
+interface ContainerHealth {
+  Status: string
+  Log?: Array<{ ExitCode: number; Output?: string }> | null
+}
+
+// A probe may print credentials, its command or an entire response. Only
+// report recognized failures, never copy its output into a deployment log.
+function probeDiagnostic(raw: string | undefined): string | null {
+  if (typeof raw !== "string") return null
+  const output = raw.slice(0, 4_096)
+  const status =
+    /\b(?:HTTP(?:\/\d(?:\.\d)?)?|The requested URL returned error:)\s+([345]\d{2})\b/iu.exec(
+      output
+    )
+  if (status) return `HTTP ${status[1]}`
+  if (/connection refused|ECONNREFUSED/iu.test(output))
+    return "connection refused"
+  if (/timed out|exceeded timeout|ETIMEDOUT/iu.test(output)) return "timed out"
+  if (/failed to connect|couldn't connect/iu.test(output))
+    return "connection failed"
+  if (/could not resolve host|bad address|ENOTFOUND/iu.test(output))
+    return "host lookup failed"
+  if (
+    /command not found|executable file not found|(?:curl|wget): not found/iu.test(
+      output
+    )
+  )
+    return "command not found"
+  return null
+}
+
 interface ContainerInspect {
   Config: {
     /** The ports it says it listens on, as `80/tcp`. */
@@ -236,7 +271,7 @@ interface ContainerInspect {
   }
   State: {
     ExitCode: number
-    Health?: { Status: string }
+    Health?: ContainerHealth
     OOMKilled?: boolean
     Restarting?: boolean
     Running: boolean
@@ -251,7 +286,6 @@ interface AppContainer extends RelayAppContainer {
   health: string | null
   // The digest an image app deployed, from its label.
   imageDigest: string | null
-  imageId: string | null
   networkMode: string | null
   oomKilled: boolean
   // Exited since it started, and Docker restarted it or is about to.
@@ -593,6 +627,21 @@ export class AppDriver {
               ],
             },
             promiseEffect(() => this.#runDeployment(input, deployment))
+          )
+          // Try to make room before taking the App lifecycle lane.
+          .pipe((run) =>
+            input.config.sourceType === "image"
+              ? run
+              : Effect.andThen(
+                  this.#cleanup.beforeBuild((used) =>
+                    this.#log(
+                      input.appId,
+                      deployment,
+                      `Disk is ${used}% full. Cleaning up before the build.`
+                    )
+                  ),
+                  run
+                )
           )
           // The whole deployment, from its wait for the app's lifecycle lock
           // through each step.
@@ -983,9 +1032,16 @@ export class AppDriver {
             Effect.forEach(
               images,
               (image) =>
-                engine
-                  .removeImage(image.Id, { force: false })
-                  .pipe(Effect.ignore),
+                Effect.forEach(
+                  relayOwnsLabels(this.#config, image.Labels ?? null)
+                    ? appBuildTags(image, input.appId)
+                    : [],
+                  (tag) =>
+                    engine
+                      .removeImage(tag, { force: false })
+                      .pipe(Effect.ignore),
+                  { discard: true }
+                ),
               { discard: true }
             )
           ),
@@ -1174,6 +1230,7 @@ export class AppDriver {
       this.#log(input.appId, deployment, text, level)
     // The volumes its Compose file declares that Kiln keeps, by their keys.
     let declared: ReadonlyArray<string> = []
+    let builtImageId: string | null = null
     const outcome = await Effect.runPromise(
       Effect.result(
         promiseEffect(async () => {
@@ -1223,7 +1280,10 @@ export class AppDriver {
                     : await traceRelayPromise(
                         "relay.apps.deployment.build",
                         () => this.#buildImage(input, deployment, checkout)
-                      ).then((reference) => ({ labels: {}, reference }))
+                      ).then(({ reference, imageId }) => {
+                        builtImageId = imageId
+                        return { labels: {}, reference }
+                      })
                 // Its one service's limits count once the image is ready.
                 await this.#reserving(
                   input.appId,
@@ -1285,11 +1345,21 @@ export class AppDriver {
           appId: input.appId,
           deploymentId: deployment.id,
           imageIds,
+          failed: false,
+        })
+      )
+    } else if (builtImageId) {
+      await Effect.runPromise(
+        this.#cleanup.recordDeployment({
+          appId: input.appId,
+          deploymentId: deployment.id,
+          imageIds: [builtImageId],
+          failed: true,
         })
       )
     }
     await this.#finishDeployment(input.appId, deployment, message)
-    if (message === null) {
+    if (message === null || builtImageId) {
       Effect.runFork(this.#cleanup.pruneAppImages(input.appId))
     }
   }
@@ -1670,6 +1740,7 @@ export class AppDriver {
   ) {
     const tag = `kiln-app-${physicalKey(input.appId)}:${deployment.id}`
     let dockerfile = this.#dockerfilePath(input.appId)
+    let source = input.config.dockerfile
     let context = this.#appDirectory(input.appId)
     if (checkout && input.github) {
       const found = await checkoutFile(checkout, input.github.path)
@@ -1678,6 +1749,9 @@ export class AppDriver {
       }
       dockerfile = found
       context = checkout
+      // Bound the text used for stage names even if the selected file
+      // is huge. Buildx still reads the whole file itself.
+      source = await readText(createReadStream(found, { end: 256 * 1024 - 1 }))
     } else {
       await mkdir(join(this.#config.dataDirectory, "app-builds"), {
         recursive: true,
@@ -1690,9 +1764,8 @@ export class AppDriver {
       deployment,
       `Building ${tag}${input.noCache ? " without the cache" : ""}`
     )
-    await this.#stream(
-      input.appId,
-      deployment,
+    const progress = dockerfileProgress(source)
+    await commandLines(
       BUILDX,
       [
         "build",
@@ -1706,23 +1779,21 @@ export class AppDriver {
         dockerfile,
         context,
       ],
+      (line) => this.#logOutput(input.appId, deployment, progress(line)),
       // Docker's own builder, which loads the image into Docker.
       {
         env: { ...process.env, BUILDX_BUILDER: "default" },
+        signal: deployment.abort.signal,
         timeout: BUILD_TIMEOUT_MS,
       }
     )
-    // The build is the App's from now, whatever becomes of the deployment,
-    // so a failed one's stays its day (docker-cleanup.ts).
-    await Effect.runPromise(
+    const imageId = await Effect.runPromise(
       this.#engine.inspectImage(tag).pipe(
-        Effect.flatMap((image) =>
-          this.#cleanup.noteBuild(input.appId, image.Id)
-        ),
-        Effect.ignore
+        Effect.map((image) => image.Id),
+        Effect.orElseSucceed(() => null)
       )
     )
-    return tag
+    return { reference: tag, imageId }
   }
 
   // Holds the host ports a deployment publishes while it makes the
@@ -1782,7 +1853,7 @@ export class AppDriver {
       log(`Stopping the running container first, since ${blocker}`)
     }
     this.#noteReplacement(input.appId)
-    await docker(
+    const { Id: id } = await docker(
       createContainer(this.#engine, {
         command: shellWords(config.command),
         env: environment,
@@ -1835,32 +1906,30 @@ export class AppDriver {
       ...databases,
       ...(routes.network ? [routes.network] : []),
     ]) {
-      await docker(this.#engine.connectNetwork(network, name, { aliases }))
+      await docker(this.#engine.connectNetwork(network, id, { aliases }))
     }
     // Tailscale members keep their address, which the new container takes
     // once the previous one stops.
     for (const membership of tailscale) {
       await docker(
-        this.#engine.connectNetwork(membership.network, name, {
+        this.#engine.connectNetwork(membership.network, id, {
           aliases,
           ipv4Address: membership.address,
         })
       )
     }
-    const start = () => this.#startContainer(input.appId, deployment, name)
+    const start = async () => {
+      await docker(this.#engine.startContainer(id, { timeout: 120_000 }))
+      log(`Started ${name}`)
+      await this.#awaitHealthy(input.appId, deployment, [id], false)
+    }
     if (!rolling) {
-      await this.#replacing(input.appId, deployment, previous, [name], start)
+      await this.#replacing(input.appId, deployment, previous, [id], start)
       return
     }
     await this.#rollingOver(input.appId, deployment, previous, start, () =>
-      this.#takeAlias(this.#networkName(input.appId), name, aliases)
+      this.#takeAlias(this.#networkName(input.appId), id, aliases)
     )
-  }
-
-  async #startContainer(appId: string, deployment: Deployment, name: string) {
-    await docker(this.#engine.startContainer(name, { timeout: 120_000 }))
-    this.#log(appId, deployment, `Started ${name}`)
-    await this.#awaitHealthy(appId, deployment, [name], false)
   }
 
   /**
@@ -1927,22 +1996,47 @@ export class AppDriver {
   async #awaitHealthy(
     appId: string,
     deployment: Deployment,
-    names: ReadonlyArray<string>,
+    ids: ReadonlyArray<string>,
     exitedCleanly: boolean
   ) {
     await sleep(SETTLE_MS, deployment.abort.signal)
     const deadline = Date.now() + HEALTH_TIMEOUT_MS
     const waiting = new Set<string>()
+    const logProbe = (name: string, health: ContainerHealth) => {
+      const probe = Array.isArray(health.Log) ? health.Log.at(-1) : undefined
+      if (
+        !probe ||
+        !Number.isSafeInteger(probe.ExitCode) ||
+        probe.ExitCode === 0
+      ) {
+        return
+      }
+      const reason = probeDiagnostic(probe.Output)
+      this.#log(
+        appId,
+        deployment,
+        `Last health check for ${name} reported exit code ${probe.ExitCode}${reason ? ` (${reason})` : ""}`,
+        "error"
+      )
+    }
     // Every container is checked each round, so one that passed and then
     // failed while another started can't hand over a broken project.
     for (;;) {
-      const starting: Array<string> = []
-      for (const name of names) {
-        const [container] = this.#appContainer(
-          await docker(this.#engine.inspectContainer<ContainerInspect>(name))
+      let starting: { name: string; health: ContainerHealth } | undefined
+      for (const id of ids) {
+        const inspected = await docker(
+          this.#engine.inspectContainer<ContainerInspect>(id)
         )
+        const [container] = this.#appContainer(inspected)
+        if (
+          container?.appId !== appId ||
+          container.deploymentId !== deployment.id
+        ) {
+          throw new Error("The container doesn't belong to this deployment")
+        }
+        const { name } = container
+        const health = inspected.State.Health
         const exited =
-          !container ||
           container.restarted ||
           (!container.running && !(exitedCleanly && container.exitCode === 0))
         if (exited) {
@@ -1952,19 +2046,14 @@ export class AppDriver {
             `${name} exited right after starting:`,
             "error"
           )
-          await this.#tailLogs(
-            appId,
-            deployment,
-            container?.id ?? name,
-            container?.tty ?? false
-          )
+          await this.#tailLogs(appId, deployment, container.id, container.tty)
           throw new Error(
-            container?.restarted
+            container.restarted
               ? `${name} keeps exiting, and Docker keeps restarting it`
-              : `${name} exited with code ${container?.exitCode ?? "unknown"}`
+              : `${name} exited with code ${container.exitCode ?? "unknown"}`
           )
         }
-        if (container.health === "unhealthy") {
+        if (health?.Status === "unhealthy") {
           this.#log(
             appId,
             deployment,
@@ -1972,9 +2061,10 @@ export class AppDriver {
             "error"
           )
           await this.#tailLogs(appId, deployment, container.id, container.tty)
+          logProbe(name, health)
           throw new Error(`${name} failed its health check`)
         }
-        if (container.running && container.health === "starting") {
+        if (container.running && health?.Status === "starting") {
           if (!waiting.has(name)) {
             waiting.add(name)
             this.#log(
@@ -1983,13 +2073,14 @@ export class AppDriver {
               `Waiting for ${name} to pass its health check`
             )
           }
-          starting.push(name)
+          starting ??= { name, health }
         }
       }
-      if (starting.length === 0) break
+      if (!starting) break
       if (Date.now() >= deadline) {
+        logProbe(starting.name, starting.health)
         throw new Error(
-          `${starting[0]} didn't pass its health check within 10 minutes`
+          `${starting.name} didn't pass its health check within 10 minutes`
         )
       }
       await sleep(HEALTH_POLL_MS, deployment.abort.signal)
@@ -2443,7 +2534,7 @@ export class AppDriver {
       deployment,
       (await this.#appContainers(input.appId))
         .filter((container) => container.deploymentId === deployment.id)
-        .map((container) => container.name),
+        .map((container) => container.id),
       true
     )
   }
@@ -2520,7 +2611,7 @@ export class AppDriver {
               await this.#awaitHealthy(
                 input.appId,
                 deployment,
-                (await created()).map((container) => container.name),
+                (await created()).map((container) => container.id),
                 true
               )
             },
@@ -3027,6 +3118,8 @@ export class AppDriver {
           exposedPorts: container.exposedPorts,
           id: container.id,
           image: container.image,
+          imageId: container.imageId,
+          imageReference: container.imageReference,
           labels: container.labels,
           limits: container.limits,
           mounts: container.mounts,
@@ -3125,6 +3218,7 @@ export class AppDriver {
         image: labels[IMAGE_LABEL] ?? container.Config.Image,
         imageDigest: labels[IMAGE_DIGEST_LABEL] ?? null,
         imageId: container.Image ?? null,
+        imageReference: container.Config.Image,
         labels: Object.fromEntries(
           Object.entries(labels).flatMap(([key, value]) =>
             value === undefined ? [] : [[key, value]]

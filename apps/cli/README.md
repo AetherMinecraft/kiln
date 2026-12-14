@@ -223,6 +223,7 @@ grants. Supplying a token does not grant administrative access.
 ```sh
 kiln relays list
 kiln relay info <relay-id>
+kiln relay update <relay-id> --hostname relay.example.com
 kiln activity list --limit 200
 kiln list
 kiln list --kind app
@@ -247,7 +248,7 @@ kiln sources repos [<source-id>]
 kiln apps create <relay-id> docker-image --name web --variable image=nginx:alpine --variable port=80
 kiln apps create <relay-id> compose --name stack --file ./compose.yml
 kiln apps create <relay-id> dockerfile --name api --repo owner/api --new-database postgres
-kiln apps create <relay-id> --name site --repo owner/site --kiln-file follow
+kiln apps create <relay-id> --name site --repo owner/site --source <source-id> --kiln-file follow
 kiln app auto-deploy <app-id> off
 kiln app env list <app-id>
 kiln app env set <app-id> --file - < secrets.env
@@ -269,6 +270,7 @@ kiln group split <group-id> <app-id> --name "Staging"
 kiln group rename <group-id> "New name"
 kiln group delete <group-id> --confirm "<group name>" --delete <app-id>
 kiln domains list <id>
+kiln domains sync <id>
 kiln domains add <server-id> play.example.com
 kiln domains add <app-id> shop.example.com --port 3000 --primary
 kiln domains add <database-id> --port 5432
@@ -320,14 +322,28 @@ Hearth with its reason. Files are a game server's and an App's; a database
 has none to browse. Ports are a game server's and an App's. A game server's
 Brick and startup and its console are a game server's alone.
 
+`kiln relay info` shows where Hearth connects, the host the Relay advertises
+for SFTP and the target Kiln uses for managed web DNS. These can differ on
+purpose. After an IP change, `kiln relay update --hostname` changes where
+Hearth connects. If the DNS target is stale, check `KILN_RELAY_GAME_HOST`
+and `KILN_RELAY_HOST` on the Relay. Once it reports the right target, use
+**Sync DNS records** on Hearth's Domains page.
+
 `kiln servers create`, `kiln apps create` and `kiln databases create` make
 an instance on a Relay from a Brick; `kiln bricks list` shows the Bricks you
 can create from and the variables each takes, which `--variable` sets. An
 App whose Brick builds a file takes it from a GitHub repository with
 `--repo` (one a source of yours includes, `kiln sources repos`) or from a
-local file with `--file` (`-` for standard input), not both. `--new-database
-<brick>` makes a database for it, and `--database <id>` connects one. A
-repository with a [Kiln file](../../docs/kiln-file.md) takes no Brick:
+local file with `--file` (`-` for standard input). Use only one of these flags.
+
+If several of your GitHub sources can read repositories, run
+`kiln sources list` and pick the account that has access to the repository.
+Check with `kiln sources repos <source-id>`, then pass that ID with
+`--source <source-id>` to `kiln apps create`. With one usable GitHub
+source of your own, you can leave out `--source`.
+
+`--new-database <brick>` makes a database for the App, and `--database <id>`
+connects one. A repository with a [Kiln file](../../docs/kiln-file.md) takes no Brick:
 `--repo` with `--kiln-file follow` or `--kiln-file init` makes the App the
 file describes, with the databases it names: `--kiln-database
 key=<database-id>` uses one already on the Relay for one of them, and
@@ -337,6 +353,21 @@ for, whose Kiln file's routes couldn't be saved, or that couldn't be put in
 a group is still made: the command exits 0 and warns on stderr, and
 `--json` answers `sourceError`, `deployError`, `routeError` and
 `groupError`.
+
+Use `kiln apps create --no-deploy` to set secrets or seed a database before
+the first deployment. This works with a Brick or a Kiln file. With
+`--repo`, later pushes can still deploy the App. Add `--no-auto-deploy` to
+prevent that during setup, then turn it back on when ready.
+
+```sh
+kiln apps create <relay-id> --name site --repo owner/site --kiln-file follow \
+  --no-deploy --no-auto-deploy
+kiln app env set <app-id> --file .env
+kiln wait <database-id>
+kiln database import <database-id> seed.sql
+kiln deploy <app-id>
+kiln app auto-deploy <app-id> on
+```
 
 A variable's value is written as it is, `port=80` or `debug=true`: Hearth
 reads it as the Brick's input holds it. `kiln app auto-deploy <id> on|off`
@@ -366,9 +397,23 @@ command says.
 `kiln database import <id> <dump>` runs a SQL dump into a database as its
 Settings page does, from a file or from standard input with `-`: a text
 dump from mysqldump, mariadb-dump or pg_dump, or a PostgreSQL custom-format
-dump (`pg_dump -Fc`). It streams the dump through Hearth to the database's
-Relay and waits for the import to finish; it takes the database's import
-permission.
+dump (`pg_dump -Fc`). It needs the database's import permission. Pass the
+original dump, decompressing a `.gz` file first. The CLI compresses the
+upload as it reads it. Hearth checks that the Relay received the complete
+dump before running one import. The 20 GiB limit applies to the original
+bytes.
+
+HTTP 413 (`http_413`) means a request body limit was exceeded. The upload
+is still one request, and some dumps compress very little. Check each proxy
+and CDN in front of Hearth. Raise the body limit for
+`POST /api/cli/v2/instances/<id>/import` or use a trusted direct HTTPS
+address for the same Hearth. Sign in separately for a different address
+and confirm the target with `kiln whoami`. Check the database before trying
+again. The CLI never retries the import automatically.
+
+If Hearth reports 413 while sending the dump to the Relay, check the limit
+between Hearth and the Relay instead. That upload carries the full
+uncompressed dump and the import has not started.
 
 `kiln groups list` and `kiln group info <group-id>` show groups of game
 servers, Apps and databases, with the members you may see. `kiln group
@@ -390,6 +435,19 @@ name's DNS record; `update` also moves a web route's port or service, or a
 database's public port. Removing asks nothing; a database's last public
 name closes it to the internet. Where several web routes share a hostname,
 `--path` names one (`none` for the route with no path).
+
+After a Relay changes its public address, verify the address it advertises.
+Run `kiln domains sync <id>` to update one instance's managed DNS records.
+External records stay with their owner. The count includes hostnames that
+were already current. On partial failure, check `kiln domains list <id>`
+before retrying. Check HTTPS separately after the DNS change.
+
+To stage a new hostname with bundled Traefik, pass `--defer-certificate`
+to `kiln domains add`. Use `kiln domains check <id> <hostname>` to refresh
+DNS and `kiln domains retry <id> <hostname>` to request its certificate.
+Only use `retry --force` after verifying the challenge reaches this
+Relay. It bypasses DNS checks and still respects rate limits.
+See [Certificates](../../docs/domains.md#certificates).
 
 `kiln ports` lists, adds, changes and removes a game server's or an App's
 ports, one at a time (`kiln server ports` and `kiln app ports` with the kind
@@ -479,6 +537,53 @@ staging data remain preserved. Managed deletion requires the separate
 Without `--atomic`, sync retains the Phase 1 direct-upload behavior and never
 deletes files.
 
+## Moving an existing App
+
+### Prepare the database
+
+Test the App's database client with the target engine version before
+cutover. For example, an older PHP client can fail to sign in or read the
+default collation of a newer MySQL or MariaDB release. Test an actual
+connection and a query with the same client the App will use.
+
+For MySQL or MariaDB, make a single-database dump. For example, run
+`mysqldump --single-transaction shop > shop.sql` on the source and
+`kiln database import <database-id> shop.sql` for the destination.
+
+- The import runs as the destination database's own user. Look for
+  `CREATE DATABASE` or `USE` statements in existing exports, especially
+  multi-database dumps. They can require extra privileges or select a
+  different database. Re-export just the intended database if possible.
+- Kiln leaves existing data in place. The dump can still drop or overwrite
+  tables. Back up a populated database before importing. If the import
+  fails, check what ran before trying again.
+
+### Pass secrets through a file
+
+Use `kiln app env set <app-id> --file - < secrets.env`. The file can use
+Windows or Unix line endings. Kiln ignores blank lines and whole-line
+comments, trims surrounding whitespace and removes matching outer quotes.
+It keeps `#`, `$` and backslashes inside values literally.
+
+```dotenv
+# Both variables get the same value.
+FIRST=a#b$c\d
+SECOND="a#b$c\d"
+```
+
+Kiln does no shell expansion when reading the file. Keep comments on
+their own lines. For a name set more than once, the last assignment wins.
+Command-line assignments override the file and can appear in shell history.
+
+### Check deployment progress
+
+Use `kiln info <app-id>` to check the deployment after creation. If a
+deployment is queued, `kiln deploy <app-id>` updates that request. Both
+requests can produce a single build. If a deployment is already running,
+it finishes before the latest waiting request runs.
+
+---
+
 Run `kiln help` for the complete command reference.
 
-Fork maintainers: see [distribution publishing](../../docs/forking.md).
+Fork maintainers can find [distribution publishing instructions](../../docs/forking.md).

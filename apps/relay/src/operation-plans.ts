@@ -498,6 +498,7 @@ export function controlRequestLocks(
     case "relay.resources.read":
     case "relay.capacity.read":
     case "relay.volumes.read":
+    case "relay.docker.policy.read":
     case "relay.docker.storage":
     case "relay.rename":
     case "relay.audit.list":
@@ -601,6 +602,9 @@ export function controlRequestLocks(
     case "relay.host.files.mount":
       return null
 
+    case "relay.docker.policy.write":
+      return [exclusive(laneKeys.settings)]
+
     // Each part of a cleanup admits itself (docker-cleanup.ts).
     case "relay.docker.cleanup":
       return null
@@ -664,10 +668,8 @@ export function controlRequestLocks(
     case "relay.proxy.trial":
     // May write the bundled Traefik's routes again.
     case "relay.certificates.check":
-      return [exclusive(laneKeys.routes)]
-    // Only says what to ask for next; the loop that asks takes the routes.
     case "relay.certificates.release":
-      return []
+      return [exclusive(laneKeys.routes)]
     case "relay.storage.sync":
       return [exclusive(laneKeys.storage)]
     case "relay.volumes.create":

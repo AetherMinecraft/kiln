@@ -9,18 +9,26 @@ import {
   relaySnapshotSchema,
   tunnelSchema,
 } from "@workspace/contracts"
-import { Effect } from "effect"
+import { Effect, Option, Stream } from "effect"
 import { afterAll, afterEach, vi } from "vite-plus/test"
 
+import { insertAppDeploymentEffect } from "@/effect/app-deployments"
 import { InstanceDirectory } from "@/effect/instance-ids"
 import { createAppRecordEffect } from "@/effect/managed-apps"
 import { RelayUnavailableError } from "@/effect/errors"
 import { createManagedDatabaseRecordEffect } from "@/effect/managed-databases"
 import { disposeAppRuntime } from "@/effect/runtime"
+import { deployAppKind } from "@/lib/app-deployments.server"
 import type { AuthenticatedUser } from "@/lib/auth-session"
 import type { AccessPermission } from "@/lib/permissions"
+import {
+  finishOperation,
+  recordOperation,
+  startWaitingOperation,
+} from "@/operations/records"
 import { handleCliApiRequest } from "@/server/cli-api/serve.server"
 import { instancePageEffect } from "@/server/instance-reads.server"
+import { watchInstanceStatus } from "@/server/instance-watch.server"
 import { askCliApi, insertCliCredential } from "@/test/cli-api"
 import { TestDatabase, describeMysql, resetDatabase } from "@/test/database"
 import {
@@ -73,6 +81,7 @@ const server = relayInstanceSchema.parse({
   javaVersion: "21",
   name: "Survival",
   observedState: "running",
+  publicHost: "play.example.test",
   service: "survival",
   status: "running",
   variables: { rcon_password: "rcon-password-never-shown" },
@@ -80,6 +89,18 @@ const server = relayInstanceSchema.parse({
 })
 const snapshot = relaySnapshotSchema.parse({
   instances: [server],
+  relay: {
+    id: relayId,
+    name: "Relay",
+    publicHost: "203.0.113.11",
+    sftp: {
+      developmentAuthentication: false,
+      host: "203.0.113.10",
+      hostKeyFingerprint: "SHA256:host-key",
+      port: 2022,
+    },
+    tls: null,
+  },
   node: {
     arch: "arm64",
     connectedAt: "2026-01-01T00:00:00.000Z",
@@ -101,6 +122,8 @@ const app = relayAppSchema.parse({
       exitCode: null,
       id: "app-container-9c1d",
       image: "site:latest",
+      imageId: null,
+      imageReference: "site:latest",
       labels: {},
       limits: {},
       mounts: [],
@@ -123,6 +146,7 @@ const app = relayAppSchema.parse({
   savedDatabaseIds: [],
   status: "running",
 })
+let listedApp = app
 const database = relayManagedDatabaseSchema.parse({
   containerId: "db-container-4e2b",
   createdAt: "2026-01-01T00:00:00.000Z",
@@ -304,8 +328,22 @@ const fileRefusals: Record<string, RelayUnavailableError> = {
 
 const verified = { emailVerifiedAt: new Date(Date.UTC(2026, 0, 1)) }
 
+const as = (id: string, role: "admin" | "user" = "user") =>
+  ({
+    email: `${id}@example.test`,
+    emailVerified: true,
+    emailVerifiedAt: "2026-01-01T00:00:00.000Z",
+    id,
+    isDevelopmentBypass: false,
+    name: id,
+    role,
+    status: "enabled",
+    twoFactorEnabled: false,
+  }) satisfies AuthenticatedUser
+
 const seed = Effect.gen(function* () {
   yield* resetDatabase
+  listedApp = app
   for (const id of Object.keys(listedGateways)) delete listedGateways[id]
   databaseMembers.length = 0
   yield* insertRelay(relayId, { enabled: 1, name: "Relay" })
@@ -327,6 +365,7 @@ const seed = Effect.gen(function* () {
   yield* createAppRecordEffect({
     appId,
     createdBy: "owner",
+    deploys: { sourceType: "image", image: "site:next" },
     name: "Site",
     relayId,
   })
@@ -377,6 +416,15 @@ const seed = Effect.gen(function* () {
       }
     ) => {
       if (operation === "relay.snapshot") return snapshot
+      if (operation === "relay.capacity.read") {
+        const pool = { poolBytes: 1, allocatedBytes: 0, assignableBytes: 1 }
+        return {
+          memory: pool,
+          disk: pool,
+          cpu: { cores: 4, limitMillis: 4000, allocatedMillis: 0 },
+          instances: [],
+        }
+      }
       if (operation === "instance.network.routes.read") return serverRoutes
       if (operation === "tunnel.list") {
         return (listedGateways[_relay.id] ?? []).map(gateway)
@@ -385,9 +433,12 @@ const seed = Effect.gen(function* () {
         return (payload.requests ?? []).map(({ id, view }) => ({
           id,
           view,
-          observedState: "running",
+          observedState:
+            operation === "app.list"
+              ? listedApp.observedState
+              : database.observedState,
           ...(operation === "app.list"
-            ? { app }
+            ? { app: listedApp }
             : { database: { ...database, members: databaseMembers } }),
         }))
       }
@@ -418,6 +469,55 @@ describeMysql("what the CLI API lets a caller read", () => {
   afterEach(() => relay.rpc.mockReset())
 
   layer(TestDatabase)((it) => {
+    it.effect(
+      "keeps the advertised host and web DNS target visible after changing Hearth's connection",
+      () =>
+        Effect.gen(function* () {
+          const tokens = yield* seed
+          const { token } = yield* insertCliCredential("admin")
+          const moved = yield* askCliApi(`/relays/${relayId}`, {
+            method: "PATCH",
+            body: { hostname: "203.0.113.12" },
+            token,
+          })
+          assert.strictEqual(moved.status, 200, moved.text)
+
+          const info = (id: string) =>
+            askCliApi(`/relays/${id}`, { token: tokens.admin })
+          const shown = yield* info(relayId)
+          assert.strictEqual(shown.status, 200, shown.text)
+          assert.containsSubset(shown.body, {
+            address: { hostname: "203.0.113.12" },
+            advertisedHost: "203.0.113.10",
+            webDnsTarget: { host: "203.0.113.11", source: "relay" },
+          })
+          assert.notInclude(shown.text, "SHA256:host-key")
+
+          const report = snapshot.relay
+          delete snapshot.relay
+          const fallback = yield* info(relayId).pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                snapshot.relay = report
+              })
+            )
+          )
+          assert.strictEqual(fallback.body?.advertisedHost, null)
+          assert.deepStrictEqual(fallback.body?.webDnsTarget, {
+            host: "play.example.test",
+            source: "instance",
+          })
+
+          const other = yield* info(otherRelayId)
+          assert.strictEqual(other.status, 200, other.text)
+          assert.strictEqual(other.body?.advertisedHost, null)
+          assert.deepStrictEqual(other.body?.webDnsTarget, {
+            host: `${otherRelayId}.relay.test`,
+            source: "connection",
+          })
+        })
+    )
+
     it.effect(
       "lists and shows each caller only the instances they may read",
       () =>
@@ -466,18 +566,6 @@ describeMysql("what the CLI API lets a caller read", () => {
       () =>
         Effect.gen(function* () {
           yield* seed
-          const as = (id: string, role: "admin" | "user" = "user") =>
-            ({
-              email: `${id}@example.test`,
-              emailVerified: true,
-              emailVerifiedAt: "2026-01-01T00:00:00.000Z",
-              id,
-              isDevelopmentBypass: false,
-              name: id,
-              role,
-              status: "enabled",
-              twoFactorEnabled: false,
-            }) satisfies AuthenticatedUser
           const page = instancePageEffect
 
           const admin = as("admin", "admin")
@@ -509,6 +597,109 @@ describeMysql("what the CLI API lets a caller read", () => {
     )
 
     it.effect(
+      "follows a replacement instead of ending a wait on the last failed deployment",
+      () =>
+        Effect.gen(function* () {
+          const tokens = yield* seed
+          yield* grant("relay-reader", { id: relayId, type: "relay" }, [
+            "app.read",
+          ])
+          listedApp = relayAppSchema.parse({
+            ...app,
+            containers: [],
+            observedState: "failed",
+            status: "Deployment failed",
+            deployment: {
+              id: randomUUID(),
+              state: "failed",
+              sourceType: "image",
+              startedAt: "2026-01-01T00:00:00.000Z",
+              finishedAt: "2026-01-01T00:01:00.000Z",
+              error: "Build failed",
+            },
+          })
+          const watch = watchInstanceStatus(as("relay-reader"), {
+            kind: "app",
+            id: appId,
+            relayId,
+          }).pipe(Effect.flatMap(Stream.runHead), Effect.map(Option.getOrThrow))
+          const info = askCliApi(`/instances/${appId}?details=skip`, {
+            token: tokens["relay-reader"],
+          })
+          // Another App deploying doesn't hide a genuine failure.
+          const deploy = (id: string) =>
+            recordOperation({
+              kind: deployAppKind,
+              version: 1,
+              input: {
+                appId: id,
+                relayId,
+                requestedBy: "admin",
+                trigger: "manual",
+              },
+              state: "waiting",
+            })
+          yield* deploy("e".repeat(12))
+          const previous = yield* watch
+          assert.strictEqual(previous.state, "failed")
+          assert.strictEqual(previous.deployment?.state, "failed")
+
+          const replacement = yield* deploy(appId)
+          const queued = yield* watch
+          assert.strictEqual(queued.state, "starting")
+          assert.isNull(queued.deployment)
+          assert.deepStrictEqual((yield* info).body?.pendingDeployment, {
+            queued: true,
+            started: false,
+          })
+
+          yield* startWaitingOperation(replacement.id)
+          assert.strictEqual((yield* watch).state, "starting")
+          assert.strictEqual((yield* info).body?.state, "starting")
+
+          // Even running containers can't end the wait before handover.
+          listedApp = app
+          assert.strictEqual((yield* watch).state, "starting")
+          yield* finishOperation(replacement.id, "succeeded")
+          assert.strictEqual((yield* watch).state, "running")
+          assert.isNull((yield* info).body?.pendingDeployment)
+        })
+    )
+
+    it.effect(
+      "shows the first deployment Hearth is running before its Relay reports one",
+      () =>
+        Effect.gen(function* () {
+          const tokens = yield* seed
+          listedApp = {
+            ...app,
+            containers: [],
+            observedState: "stopped",
+            status: "Not deployed",
+          }
+          yield* insertRows("deployment", {
+            id: randomUUID(),
+            instance_kind: "app",
+            instance_id: appId,
+            relay_id: relayId,
+            source_type: "image",
+            trigger: "manual",
+            status: "running",
+            started_at: Date.UTC(2026, 0, 1),
+          })
+          const info = yield* askCliApi(`/instances/${appId}?details=skip`, {
+            token: tokens.admin,
+          })
+          assert.strictEqual(info.status, 200, info.text)
+          assert.strictEqual(info.body?.state, "starting")
+          assert.deepStrictEqual(info.body?.pendingDeployment, {
+            queued: false,
+            started: true,
+          })
+        })
+    )
+
+    it.effect(
       "shows an instance's domains only to whoever may read its network",
       () =>
         Effect.gen(function* () {
@@ -531,6 +722,179 @@ describeMysql("what the CLI API lets a caller read", () => {
           assert.strictEqual(reader.status, 200, reader.text)
           assert.strictEqual(reader.body?.domains, null)
           assert.notInclude(reader.text, "map.example.test")
+        })
+    )
+
+    it.effect(
+      "keeps the deployed build distinct from a failed replacement and the next configuration",
+      () =>
+        Effect.gen(function* () {
+          const tokens = yield* seed
+          yield* grant("relay-reader", { id: relayId, type: "relay" }, [
+            "app.read",
+          ])
+          const token = tokens["relay-reader"]
+          const commitSha = "a".repeat(40)
+          const attempted = "b".repeat(40)
+          const imageId = `sha256:${"c".repeat(64)}`
+          const relayDeploymentId = "20261212093000"
+          const image = `kiln-app-${appId}:${relayDeploymentId}`
+          const startedAt = "2026-12-12T09:30:00.000Z"
+          yield* insertAppDeploymentEffect({
+            appId,
+            relayId,
+            relayDeploymentId,
+            startedAt,
+            commitSha,
+            id: randomUUID(),
+            status: "succeeded",
+            trigger: "manual",
+            triggeredBy: null,
+            branch: "main",
+            repository: "owner/site",
+            sourceType: "github",
+            commitAuthor: null,
+            commitMessage: "token-never-shown",
+            error: null,
+            finishedAt: "2026-12-12T09:31:00.000Z",
+            imageDigest: null,
+            rolling: false,
+          })
+          const container = {
+            ...app.containers[0]!,
+            service: "app",
+            imageReference: image,
+            imageId,
+            labels: {
+              "kiln.app.deployment": relayDeploymentId,
+              "kiln.app.commit": commitSha,
+              other: "hunter2",
+            },
+          }
+          listedApp = {
+            ...app,
+            containers: [container],
+            deployment: {
+              id: "20261212094000",
+              commit: attempted,
+              state: "failed",
+              sourceType: "github",
+              error: "token-never-shown",
+              rolling: true,
+              startedAt: "2026-12-12T09:40:00.000Z",
+              finishedAt: "2026-12-12T09:41:00.000Z",
+            },
+          }
+          const path = `/instances/${appId}`
+          const info = yield* askCliApi(path, { token })
+          const config = yield* askCliApi(`${path}/config`, { token })
+          for (const answer of [info, config]) {
+            assert.strictEqual(answer.status, 200, answer.text)
+            assert.deepStrictEqual(answer.body?.deployed, {
+              commitSha,
+              images: [
+                {
+                  service: "app",
+                  running: true,
+                  image,
+                  imageId,
+                  imageDigest: null,
+                },
+              ],
+            })
+            for (const secret of secrets) assert.notInclude(answer.text, secret)
+          }
+          assert.include(info.body?.deployment, {
+            state: "failed",
+            commitSha: attempted,
+          })
+          assert.strictEqual(config.body?.image, "site:next")
+
+          // A failed deployment can leave a container behind for its logs.
+          const replacement = {
+            ...container,
+            imageReference: "site:replacement",
+            labels: { "kiln.app.deployment": "20261212094000" },
+          }
+          listedApp.containers = [replacement]
+          assert.isNull((yield* askCliApi(path, { token })).body?.deployed)
+
+          // Both containers can run while the new one is being checked.
+          listedApp.containers = [replacement, container]
+          listedApp.deployment = {
+            ...listedApp.deployment!,
+            state: "running",
+            finishedAt: null,
+            error: null,
+          }
+          const rolling = yield* askCliApi(path, { token })
+          assert.deepStrictEqual(rolling.body?.deployed, info.body?.deployed)
+          assert.strictEqual(
+            (yield* askCliApi(`${path}/config`, { token: tokens.outsider }))
+              .status,
+            404
+          )
+        })
+    )
+
+    it.effect(
+      "only reports pinned manifest digests and safe image references",
+      () =>
+        Effect.gen(function* () {
+          const tokens = yield* seed
+          const imageDigest = `sha256:${"d".repeat(64)}`
+          const image = `registry.test:5000/site@${imageDigest}`
+          const id = "20261212094000"
+          const container = {
+            ...app.containers[0]!,
+            labels: { "kiln.app.deployment": id },
+          }
+          listedApp = {
+            ...app,
+            deployment: {
+              id,
+              commit: null,
+              state: "succeeded",
+              sourceType: "compose",
+              error: null,
+              rolling: false,
+              startedAt: "2026-12-12T09:40:00.000Z",
+              finishedAt: "2026-12-12T09:41:00.000Z",
+            },
+            containers: [
+              { ...container, imageReference: image },
+              {
+                ...container,
+                service: "worker",
+                imageReference: "user:hunter2@registry.test/site",
+                imageId: "token-never-shown",
+              },
+            ],
+          }
+          const answer = yield* askCliApi(`/instances/${appId}/config`, {
+            token: tokens.admin,
+          })
+          assert.strictEqual(answer.status, 200, answer.text)
+          assert.deepStrictEqual(answer.body?.deployed, {
+            commitSha: null,
+            images: [
+              {
+                service: "web",
+                running: true,
+                image,
+                imageId: null,
+                imageDigest,
+              },
+              {
+                service: "worker",
+                running: true,
+                image: null,
+                imageId: null,
+                imageDigest: null,
+              },
+            ],
+          })
+          for (const secret of secrets) assert.notInclude(answer.text, secret)
         })
     )
 

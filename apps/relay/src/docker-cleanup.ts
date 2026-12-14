@@ -8,7 +8,7 @@
  * process, can't hand to Relay's state.
  *
  * Images: each App keeps the images of its newest successful deployments,
- * and a build stays a day whatever became of its deployment; Hearth and the
+ * and the latest failed build stays a day; Hearth and the
  * Relay keep the image they ran before their latest update, for a
  * downgrade. Any other image goes once none of Kiln's containers has used
  * it for a day; an image Kiln's containers never ran is never Kiln's to
@@ -16,12 +16,21 @@
  * docs/relay-runtime.md.
  */
 import { statfs } from "node:fs/promises"
+import { join } from "node:path"
+import { isDeepStrictEqual } from "node:util"
+import {
+  defaultDockerPolicy,
+  relayDockerPolicySchema,
+  type RelayDockerPolicy,
+} from "@workspace/contracts"
 
 import { Clock, Effect, Metric } from "effect"
 
 import type { RelayConfig } from "./config.js"
 import {
   imageOwnBytes,
+  appBuildTags,
+  distinctImages,
   keptDeployments,
   removableImages,
   type ImageRemoval,
@@ -64,6 +73,7 @@ import {
 } from "./kiln-containers.js"
 import type { ImageFacts } from "./docker-image-retention.js"
 import type { UpdateCleanupState } from "./system-updates.js"
+import { relayOwnsLabels } from "./relay-resources.js"
 import { KILN_INSTALLATION_LABEL, kilnComponent } from "./update-container.js"
 
 const UPDATE_HELPER_LABEL = "io.kiln.update-helper"
@@ -87,7 +97,7 @@ const IMAGES_PER_PASS = 50
 const IMAGES_PER_CLEANUP = 500
 const PASS_INTERVAL_MS = 60 * 60_000
 // While the disk is this full, passes run this often instead.
-const DISK_PRESSURE = 0.9
+const POLICY_KEY = "docker.cleanup.policy"
 const PRESSURE_PASS_INTERVAL_MS = 10 * 60_000
 
 const removed = Metric.counter("relay.docker.cleanup.removed", {
@@ -168,9 +178,9 @@ export interface DockerStorage {
 }
 
 interface CollectInput {
-  readonly limit: number
+  readonly onPressure?: (percent: number) => void
+  readonly mode: "scheduled" | "beforeBuild" | "manual" | "app"
   readonly request: DockerCleanupRequest
-  readonly rules: Omit<RetentionRules, "kilnImages" | "unknownImages">
   /** Only an App's builds, after its deployment. */
   readonly appId: string | null
 }
@@ -186,6 +196,8 @@ const NOTHING: DockerCleanupResult = {
 type CleanupConfig = Pick<
   RelayConfig,
   | "dataDirectory"
+  | "hostAccess"
+  | "hostRootDirectory"
   | "desktopImage"
   | "installationId"
   | "mode"
@@ -209,6 +221,8 @@ export class DockerCleanup {
   readonly #lanes: OperationLanes
   readonly #state: RelayStateStore["Service"]
   readonly #updates: DockerCleanupOptions["updates"]
+  #diskDirectory: string | undefined
+  #lastPressurePass = Number.NEGATIVE_INFINITY
   #lastCleanup: DockerStorage["lastCleanup"] = null
   // A cleanup someone asked for, while it runs in the background.
   #requested: { readonly startedAt: number } | null = null
@@ -222,6 +236,76 @@ export class DockerCleanup {
     this.#engine = options.engine
     this.#lanes = options.lanes
     this.#state = options.state
+  }
+
+  policy() {
+    return this.#state
+      .getMetadata(POLICY_KEY)
+      .pipe(
+        Effect.flatMap((saved) =>
+          Effect.try(() =>
+            saved === null
+              ? defaultDockerPolicy
+              : relayDockerPolicySchema.parse(JSON.parse(saved))
+          )
+        )
+      )
+  }
+
+  // Serialized in the settings lane. An old tab must not silently opt the
+  // host back into cache removal after another operator disabled it.
+  savePolicy({
+    policy,
+    previous,
+  }: {
+    policy: RelayDockerPolicy
+    previous: RelayDockerPolicy
+  }) {
+    return Effect.gen({ self: this }, function* () {
+      if (!isDeepStrictEqual(previous, yield* this.policy())) {
+        return yield* Effect.fail(
+          new Error(
+            "Cleanup settings changed. Reopen the dialog and try again."
+          )
+        )
+      }
+      if (policy.pruneCache && !previous.pruneCache)
+        yield* this.#checkCacheSupport()
+      yield* this.#state.setMetadata(POLICY_KEY, JSON.stringify(policy))
+      return policy
+    })
+  }
+
+  // Another cleanup takes precedence. Independent builds can keep running.
+  beforeBuild(onPressure: (percent: number) => void): Effect.Effect<void> {
+    return Effect.gen({ self: this }, function* () {
+      if (!(yield* this.#underPressure())) return
+      const result = yield* runOperation(
+        this.#lanes,
+        { ...this.#collect, onlyIfFree: true },
+        {
+          appId: null,
+          mode: "beforeBuild" as const,
+          onPressure,
+          request: { buildCache: false, unknownImages: false },
+        },
+        { kind: "worker" }
+      )
+      if (!result.images && !result.buildCacheBytes && !result.error) return
+      this.#lastCleanup = {
+        ...result,
+        finishedAt: yield* Clock.currentTimeMillis,
+        requested: false,
+      }
+    }).pipe(
+      Effect.catchIf(
+        (cause) => cause instanceof LaneRejectedError,
+        () => Effect.void
+      ),
+      Effect.catch((cause) =>
+        Effect.logWarning("Relay couldn't make room before a build", cause)
+      )
+    )
   }
 
   /**
@@ -268,19 +352,23 @@ export class DockerCleanup {
   }
 
   /**
-   * Records the images a successful deployment runs: they're kept while it's
-   * among the App's newest few, and in use from now for the day after.
+   * Records the images a deployment ran or built before failing.
    */
   recordDeployment(input: {
     readonly appId: string
     readonly deploymentId: string
     readonly imageIds: ReadonlyArray<string>
+    readonly failed: boolean
   }): Effect.Effect<void> {
     const state = this.#state
     return Clock.currentTimeMillis.pipe(
       Effect.flatMap((finishedAt) =>
         Effect.all([
-          state.recordAppDeploymentImages({ ...input, finishedAt }),
+          state.recordAppDeploymentImages({
+            ...input,
+            failed: Number(input.failed),
+            finishedAt,
+          }),
           state.noteDockerImagesUsed(
             input.imageIds.map((imageId) => ({
               imageId,
@@ -297,36 +385,15 @@ export class DockerCleanup {
     )
   }
 
-  /**
-   * Notes a build as it finishes, whatever becomes of its deployment: it's
-   * the App's, and kept a day from now.
-   */
-  noteBuild(appId: string, imageId: string): Effect.Effect<void> {
-    const state = this.#state
-    return Clock.currentTimeMillis.pipe(
-      Effect.flatMap((now) =>
-        state.noteDockerImagesUsed([{ imageId, owner: `app:${appId}` }], now)
-      ),
-      Effect.catch((cause) =>
-        Effect.logWarning("Relay couldn't record an App's build", cause)
-      )
-    )
-  }
-
-  /**
-   * Removes the App's builds that none of its newest successful
-   * deployments runs, once they're a day old. Waits behind other cleanup,
-   * but not for the App's next deployment.
-   */
+  /** A handover is complete, so superseded builds may go now. */
   pruneAppImages(appId: string): Effect.Effect<void> {
     return runOperation(
       this.#lanes,
       this.#collect,
       {
         appId,
-        limit: IMAGES_PER_CLEANUP,
+        mode: "app",
         request: { buildCache: false, unknownImages: false },
-        rules: { unusedGraceMs: UNUSED_IMAGE_GRACE_MS },
       },
       { kind: "worker" }
     ).pipe(
@@ -346,9 +413,8 @@ export class DockerCleanup {
     return this.#cleanup(
       {
         appId: null,
-        limit: IMAGES_PER_PASS,
+        mode: "scheduled",
         request: { buildCache: false, unknownImages: false },
-        rules: { unusedGraceMs: UNUSED_IMAGE_GRACE_MS },
       },
       caller,
       true
@@ -364,9 +430,8 @@ export class DockerCleanup {
     return this.#cleanup(
       {
         appId: null,
-        limit: IMAGES_PER_CLEANUP,
+        mode: "manual",
         request,
-        rules: { unusedGraceMs: 0 },
       },
       { kind: "worker" },
       false
@@ -425,13 +490,16 @@ export class DockerCleanup {
         ],
         { concurrency: 3 }
       )
-      const images = usage.Images ?? []
+      const images = distinctImages(usage.Images ?? [])
       const removals = yield* this.#removals(images, containers, {
+        retention: (yield* this.policy()).appRetention,
         unknownImages: true,
         unusedGraceMs: 0,
       })
       const total = (kinds: (kind: ImageRemovalKind) => boolean) => {
-        const chosen = removals.filter((removal) => kinds(removal.kind))
+        const chosen = removals.filter(
+          (removal) => !removal.untagOnly && kinds(removal.kind)
+        )
         return {
           bytes: chosen.reduce(
             (sum, removal) => sum + imageOwnBytes(removal.image),
@@ -445,7 +513,8 @@ export class DockerCleanup {
         buildCache: {
           bytes: cache.reduce((sum, record) => sum + (record.Size ?? 0), 0),
           reclaimableBytes: cache.reduce(
-            (sum, record) => sum + (record.InUse ? 0 : (record.Size ?? 0)),
+            (sum, record) =>
+              sum + (record.InUse || record.Shared ? 0 : (record.Size ?? 0)),
             0
           ),
         },
@@ -470,8 +539,7 @@ export class DockerCleanup {
 
   /**
    * Passes for as long as the Relay runs: a minute after it starts, then
-   * hourly, and every ten minutes while the disk holding the Relay's data,
-   * usually Docker's too, is nearly full. Each pass is its own operations.
+   * hourly, and every ten minutes while the disk is under pressure. Each pass is its own operations.
    */
   run(): Effect.Effect<never> {
     let lastPass = Number.NEGATIVE_INFINITY
@@ -573,14 +641,80 @@ export class DockerCleanup {
     })
   }
 
+  // Prefer the daemon's own filesystem on Relays with the host mounted.
+  // A host mount change recreates the Relay, so only resolve the path once.
+  #disk() {
+    return Effect.gen({ self: this }, function* () {
+      const config = this.#config
+      if (this.#diskDirectory === undefined) {
+        const root = config.hostAccess
+          ? (yield* this.#engine.info({ timeout: 2_500 })).DockerRootDir
+          : undefined
+        this.#diskDirectory = root?.startsWith("/")
+          ? join(config.hostRootDirectory, root)
+          : config.dataDirectory
+      }
+      const path = this.#diskDirectory
+      const disk = yield* Effect.tryPromise(() => statfs(path)).pipe(
+        Effect.catch(() => {
+          this.#diskDirectory = config.dataDirectory
+          return Effect.tryPromise(() => statfs(config.dataDirectory))
+        })
+      )
+      return disk.blocks > 0 && disk.bsize > 0
+        ? {
+            used: (100 * (disk.blocks - disk.bavail)) / disk.blocks,
+            bytes: disk.blocks * disk.bsize,
+          }
+        : null
+    }).pipe(Effect.orElseSucceed(() => null))
+  }
+
   #underPressure(): Effect.Effect<boolean> {
-    return Effect.tryPromise(() => statfs(this.#config.dataDirectory)).pipe(
-      Effect.map(
-        (disk) =>
-          disk.blocks > 0 && 1 - disk.bavail / disk.blocks >= DISK_PRESSURE
-      ),
-      Effect.orElseSucceed(() => false)
-    )
+    return Effect.gen({ self: this }, function* () {
+      if (
+        (yield* Clock.currentTimeMillis) - this.#lastPressurePass <
+        PRESSURE_PASS_INTERVAL_MS
+      )
+        return false
+      const disk = yield* this.#disk()
+      return disk !== null && disk.used >= (yield* this.policy()).startPercent
+    }).pipe(Effect.orElseSucceed(() => false))
+  }
+
+  // Older daemons ignore the free-space bound. Check both on opt-in and
+  // before pruning in case the Engine changed while the policy was saved.
+  #checkCacheSupport() {
+    return Effect.gen({ self: this }, function* () {
+      const version = yield* this.#engine.version()
+      const match = /^(\d+)\.(\d+)$/u.exec(version.ApiVersion ?? "")
+      if (
+        !match ||
+        Number(match[1]) < 1 ||
+        (Number(match[1]) === 1 && Number(match[2]) < 48)
+      ) {
+        return yield* Effect.fail(
+          new Error(
+            "Automatic cache cleanup requires Docker Engine API 1.48 or later."
+          )
+        )
+      }
+    })
+  }
+
+  #trimCache(policy: RelayDockerPolicy) {
+    return Effect.gen({ self: this }, function* () {
+      const disk = yield* this.#disk()
+      if (!disk || disk.used <= policy.targetPercent)
+        return { SpaceReclaimed: 0 }
+      yield* this.#checkCacheSupport()
+      return yield* this.#engine.pruneBuildCache({
+        hours: policy.cacheHours,
+        minFreeBytes: Math.ceil(
+          (disk.bytes * (100 - policy.targetPercent)) / 100
+        ),
+      })
+    })
   }
 
   // What the rules would remove now. Hearth's and the Relay's old images
@@ -608,7 +742,11 @@ export class DockerCleanup {
           containers,
           deployments,
           desktopImageId,
-          images,
+          images: images.filter(
+            (image) =>
+              !image.Labels?.["kiln.app.id"] ||
+              relayOwnsLabels(this.#config, image.Labels)
+          ),
           now,
           ownsApp: (container) => {
             const owner = kilnContainerOwner(this.#config, container)
@@ -622,12 +760,6 @@ export class DockerCleanup {
     })
   }
 
-  // Notes which images Kiln's containers use now, then removes what the
-  // rules allow, and BuildKit's unused cache when asked. Beside each App's
-  // deployments, which hold it shared: a deployment that finds an image it
-  // pulled gone pulls it again, and each build is new. After a deployment,
-  // only that App's builds, and its deletion, which removes them itself,
-  // waits.
   readonly #collect = operation<CollectInput>()({
     name: "relay.docker.cleanup.images",
     locks: ({ input }) => [
@@ -636,10 +768,32 @@ export class DockerCleanup {
     ],
     run: ({ input }) =>
       Effect.gen({ self: this }, function* () {
+        const policy = yield* this.policy()
+        const automatic =
+          input.mode === "scheduled" || input.mode === "beforeBuild"
+        const disk = automatic ? yield* this.#disk() : null
+        const pressure = disk && disk.used >= policy.startPercent ? disk : null
+        const now = yield* Clock.currentTimeMillis
+        if (
+          input.mode === "beforeBuild" &&
+          (!pressure ||
+            now - this.#lastPressurePass < PRESSURE_PASS_INTERVAL_MS)
+        )
+          return NOTHING
+        if (pressure) {
+          this.#lastPressurePass = now
+          input.onPressure?.(Math.floor(pressure.used))
+        }
+        const critical =
+          pressure !== null && pressure.used >= policy.criticalPercent
+        const limit =
+          input.mode === "scheduled" && !pressure
+            ? IMAGES_PER_PASS
+            : IMAGES_PER_CLEANUP
         const [containers, images] = yield* Effect.all(
           [
             this.#engine.listContainers({ all: true }),
-            this.#engine.listImages(),
+            this.#engine.listImages().pipe(Effect.map(distinctImages)),
           ],
           { concurrency: 2 }
         )
@@ -651,7 +805,9 @@ export class DockerCleanup {
           }
         }
         const removals = (yield* this.#removals(images, containers, {
-          ...input.rules,
+          retention: policy.appRetention,
+          unusedGraceMs:
+            input.mode === "manual" || critical ? 0 : UNUSED_IMAGE_GRACE_MS,
           unknownImages: input.request.unknownImages,
         }))
           .filter(
@@ -659,26 +815,46 @@ export class DockerCleanup {
               input.appId === null ||
               (removal.kind === "app" && removal.appId === input.appId)
           )
-          .slice(0, input.limit)
+          .sort((a, b) => (a.image.Created ?? 0) - (b.image.Created ?? 0))
+          .slice(0, limit)
         let removedImages = 0
         let imageBytes = 0
         let error: string | null = null
         for (const removal of removals) {
-          const outcome = yield* this.#removeImage(removal.image, removal.kind)
+          const outcome = yield* this.#removeImage(removal)
           error ??= outcome.error
           if (outcome.removed) {
             removedImages += 1
             imageBytes += imageOwnBytes(removal.image)
             yield* this.#state.forgetDockerImage(removal.image.Id)
+            if (
+              pressure &&
+              ((yield* this.#disk())?.used ?? 0) <= policy.targetPercent
+            )
+              break
           }
         }
         // Deployments no longer among their App's newest have nothing more
         // to keep.
         const deployments = yield* this.#state.listAppDeploymentImages()
-        const kept = keptDeployments(deployments)
+        const kept = keptDeployments(
+          deployments,
+          yield* Clock.currentTimeMillis,
+          policy.appRetention
+        )
+        const byImage = new Map(images.map((image) => [image.Id, image]))
         const dropped = new Map<string, Set<string>>()
         for (const record of deployments) {
           if (kept.has(`${record.appId}/${record.deploymentId}`)) continue
+          // Keep the evidence for a retry if Docker still has this tag.
+          const image = byImage.get(record.imageId)
+          if (
+            image &&
+            appBuildTags(image, record.appId).some((tag) =>
+              tag.endsWith(`:${record.deploymentId}`)
+            )
+          )
+            continue
           const app = dropped.get(record.appId) ?? new Set<string>()
           app.add(record.deploymentId)
           dropped.set(record.appId, app)
@@ -688,9 +864,21 @@ export class DockerCleanup {
             ...deploymentIds,
           ])
         }
-        const buildCacheBytes = input.request.buildCache
-          ? ((yield* this.#engine.pruneBuildCache()).SpaceReclaimed ?? 0)
-          : 0
+        const cache = input.request.buildCache
+          ? this.#engine.pruneBuildCache()
+          : pressure && policy.pruneCache
+            ? this.#trimCache(policy)
+            : Effect.succeed({ SpaceReclaimed: 0 })
+        const buildCacheBytes = yield* cache.pipe(
+          Effect.map((result) => result.SpaceReclaimed ?? 0),
+          Effect.catch((cause) => {
+            error ??= errorMessage(cause)
+            return Effect.logWarning(
+              "Relay couldn't prune Docker build cache",
+              cause
+            ).pipe(Effect.as(0))
+          })
+        )
         return {
           ...NOTHING,
           buildCacheBytes,
@@ -857,27 +1045,61 @@ export class DockerCleanup {
   // Unforced, so Docker keeps one a container started using meanwhile:
   // that refusal (409) isn't a failure, nor is one already gone; anything
   // else is, and goes in the cleanup's result.
-  #removeImage(
-    image: DockerImageSummary,
-    kind: ImageRemovalKind
-  ): Effect.Effect<{
+  #removeImage({ image, kind, tags, untagOnly }: ImageRemoval): Effect.Effect<{
     readonly error: string | null
     readonly removed: boolean
   }> {
     const attributes = { "cleanup.kind": kind }
-    return this.#engine.removeImage(image.Id, { force: false }).pipe(
-      Effect.andThen(
-        Effect.all([
-          Metric.update(Metric.withAttributes(imagesRemoved, attributes), 1),
-          Metric.update(
-            Metric.withAttributes(imageBytesRemoved, attributes),
-            imageOwnBytes(image)
+    const engine = this.#engine
+    return Effect.gen(function* () {
+      if (!tags) {
+        if (kind === "app") {
+          // An untagged cache entry can gain a fresh deployment tag after
+          // the list call. Recheck before deleting the image by ID.
+          const current = yield* engine.inspectImage<DockerImageSummary>(
+            image.Id
+          )
+          if (current.RepoTags?.some((tag) => tag !== "<none>:<none>"))
+            return false
+        }
+        yield* engine.removeImage(image.Id, { force: false })
+        return true
+      }
+      for (const tag of tags) {
+        // Docker resolves a tag at removal time. Never follow one that moved.
+        yield* engine.inspectImage(tag).pipe(
+          Effect.flatMap((target) =>
+            target.Id === image.Id
+              ? engine.removeImage(tag, { force: false })
+              : Effect.void
           ),
-        ])
+          // A concurrent untag doesn't prevent retiring the other names.
+          Effect.catchIf(isDockerNotFound, () => Effect.void)
+        )
+      }
+      if (untagOnly) return false
+      return yield* engine.inspectImage(image.Id).pipe(
+        Effect.as(false),
+        Effect.catchIf(isDockerNotFound, () => Effect.succeed(true))
+      )
+    }).pipe(
+      Effect.tap((removed) =>
+        !removed
+          ? Effect.void
+          : Effect.all([
+              Metric.update(
+                Metric.withAttributes(imagesRemoved, attributes),
+                1
+              ),
+              Metric.update(
+                Metric.withAttributes(imageBytesRemoved, attributes),
+                imageOwnBytes(image)
+              ),
+            ])
       ),
-      Effect.as<RemovalOutcome>({ error: null, removed: true }),
+      Effect.map((removed): RemovalOutcome => ({ error: null, removed })),
       Effect.catchIf(isDockerNotFound, () =>
-        Effect.succeed<RemovalOutcome>({ error: null, removed: true })
+        Effect.succeed<RemovalOutcome>({ error: null, removed: false })
       ),
       Effect.catch((cause): Effect.Effect<RemovalOutcome> =>
         cause.status === 409

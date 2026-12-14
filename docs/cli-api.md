@@ -132,23 +132,65 @@ deployment's while one runs or there are no services, else the first
 service. `?since=` and `?grep=` (a plain substring, not a pattern) narrow
 the lines as `followedLog` gathers them, so `?limit=` counts the lines kept.
 
+Each streamed event carries an opaque `cursor` that the CLI keeps out of
+its output. It identifies the log by its stream and start time and the
+position by the Relay's line ID. On a broken response body, the CLI opens
+a new authenticated request with the same selection and `?after=` set to
+the last cursor. Hearth sends the missed lines as `line` events, even if
+there are more than `limit`, or acknowledges a quiet log with an empty
+`history` at that cursor. If the position is gone, a truncated `history`
+signals a possible gap. A different log still starts with a `reset`.
+The CLI renews its retry budget after receiving new output or staying
+connected for 10 seconds after a quiet acknowledgement. This keeps a
+proxy’s idle timeout from exhausting retries on an otherwise healthy log.
+
 An instance's info (`/instances/:id`) reads its parts at once; a part its
 Relay can't give in time, as an App's volumes or its domains, is null
 rather than holding up the rest. `?details=skip` leaves those parts out,
 for a caller that only checks its kind.
 
+For an App, `/instances/:id` and `/instances/:id/config` both return
+`deployed` with `app.read`. Hearth matches the ID the Relay assigned the
+successful deployment to the deployment label on each container. While a
+newer attempt runs or after it fails, Hearth checks its last successful
+record on that Relay. Stopped containers still identify their deployment.
+A missing match, an unavailable Relay or `?details=skip` on info leaves
+`deployed` null.
+
+- `deployed.commitSha` is the full Git commit, null for a build without one.
+- `deployed.images` has one entry per matching container, with its `service`,
+  `running` flag, Docker image reference (`image`) and local `imageId`.
+  `imageDigest` is the registry manifest digest when Docker created the
+  container from a pinned reference. A tag alone or a local Dockerfile
+  build leaves it null.
+- `deployment` on instance info describes the Relay's latest attempt,
+  including its own `commitSha`. The top-level `source` and the configuration's
+  `image` are saved settings for the next deployment.
+
 A watch (`/instances/:id/watch`) streams an instance's status as NDJSON:
 what it is now, then each change, and the same again at least every 20
 seconds so a stalled stream can be told from a quiet one. A game server's
 is read again when Hearth hears news of it or its Relay; an App's, a
-database's and a gateway's every 2 seconds, as their pages poll. It ends
-when the instance is deleted or the caller may no longer read it, and
+database's and a gateway's every 2 seconds, as their pages poll.
+
+An App's info and watch check the same queued operations and running
+deployments as Hearth's Deploy button before reading the Relay. While the
+Relay still reports an earlier result, both show `starting` and leave
+`deployment` null. Info also reports `pendingDeployment`, with `started`
+and `queued` both true if another deployment is waiting behind one in
+progress. An unreachable Relay still leaves the App's state unknown.
+
+The watch ends when the instance is deleted or the caller loses access, and
 after 5 minutes at most, so the CLI opens it again and its credential is
 checked again. `kiln wait` and `kiln watch` read it.
 
-A Relay's info (`/relays/:id`) adds its `capacity` when it is connected
-and the caller has `relay.read`, else null. Its totals count every
-instance; it lists only those the caller may read.
+A Relay's info (`/relays/:id`) separates Hearth's connection (`address`)
+from the Relay's own `advertisedHost` and the intended `webDnsTarget`.
+The target names the host and its [source](domains.md), including when
+Hearth falls back to its connection hostname. This read makes no DNS query.
+The response includes `capacity` when the Relay is connected and the caller
+has `relay.read`, else null. Its totals count every instance and it lists
+only those the caller may read.
 
 Files (`/instances/:id/files`) are a game server's and an App's. A
 database has none to browse, and is refused by name: its data is reached
@@ -169,9 +211,11 @@ one file's bytes, with their count in `x-kiln-size`. Hearth fetches it as a
 browser's download is fetched (`server/cli-file-transfer.server.ts`): under
 a file capability issued for the CLI's credential, signed with a key made
 for that one request, through the pass-through that reaches any Relay
-Hearth can. So it takes the permission a browser's download takes, ends
-when that credential or the person's access is revoked, and the Relay
-audits it as theirs; the CLI never reaches the Relay itself. A Relay
+Hearth can. The CLI never reaches the Relay itself. The download takes
+the same permission as a browser download and ends when that credential
+or the person's access is revoked. The capability's subject stays the user
+ID. The Relay identifies CLI transfers by the signed login session
+(`cli:<credential>`) for its audit. A Relay
 Hearth can't reach answers `relay_unavailable` (503), which a retry may
 mend, and a download that ends short of its size fails rather than
 replacing the local file.
@@ -197,16 +241,54 @@ restore of the backup's kind (`backup.instance.restore`,
 connections and `database.dump.import` for a dump imported into it; `volume.create`, `volume.rename` and `volume.delete` for a
 Relay's volumes; `relay.hostFiles.mount` to mount a Relay's host files, as
 its Files page does, answering whether it is restarting with them or
-already had them; and `cli.credentials.revoke` for the credential that
-asks.
+already had them; `resource.migration` to move a game server, an App or a
+database to another Relay (below); and `cli.credentials.revoke` for the
+credential that asks.
 Run for a credential, an operation's audit and the Relay's record the
 change as the CLI's (`cli/<credential>/<user>`).
+
+A move (`POST /instances/:id/move`) starts the durable `resource.migration`
+the Move dialog starts, through the same server-side handler
+(`startResourceMoveHandler`, `server/resource-migrations.server.ts`), with
+what the dialog chooses when nothing in it is changed: the instance's own
+name unless the request gives another, everything it can carry that the
+caller may carry, and its copy deployed where the dialog would deploy it.
+The request includes two booleans. A database move requires
+`writersStopped: true` to confirm the operator has stopped all writers
+through cutover. Kiln cannot enforce a write freeze. An engine without
+dump support also requires `allowEmpty: true`. On failure check both
+instances before recovery, as App storage may already have changed hands.
+What the dialog refuses to start, the move refuses before anything stops,
+as the start does: the Relay it is on, one the caller can't create it on,
+domains its Relay can't list. It answers the move as it stands, its Relays
+named, with the notes the dialog would show (`notes`) and whether its copy
+starts empty (`emptyCopy`, a database Kiln can't dump), and is readable by
+its ID as soon as it's answered: the start records the move before its
+workflow does. The move's progress
+and end are read by its ID (`GET /migrations/:migrationId`), as the
+progress toast reads them: only the caller's own, and another's is not
+found. `POST /migrations/:migrationId/cancel` requests cancellation of
+the caller's move with a writable credential. Check the final state before
+restarting either side. The `resource.migration.request` audit records the
+CLI credential. A `resource.migration.cancel` audit records the actor and
+migration ID for cancellation requests. The durable workflow keeps the
+user ID for permissions and the credential ID for attribution.
+Background work such as deployment
+continues under its existing identity.
 
 An instance's domains (`/instances/:id/domains`) are a game server's, an
 App's and a database's, read, added, changed, removed and starred one at a
 time through one instance feature (`server/instance-domains.server.ts`),
 which runs the operation that kind's Network page runs:
 
+- `POST /instances/:id/domains/:hostname/certificate` runs
+  `webHostname.certificate.check` with network write permission.
+  The `action` field accepts `check` (refresh without requesting),
+  `retry` (require DNS readiness) or `force` (override readiness once).
+  The result includes `asked`, `restarted` and the pending `certificate`
+  or null. Times are Unix milliseconds. CLI requests cannot restart the
+  shared proxy. Set `deferCertificate` on a new web route to hold issuance
+  until a manual retry. DNS changes still apply.
 - A game server's join addresses run `domain.add`, `domain.remove` and,
   to star one, `domain.rename` as the page's star does. A hostname left
   out is generated under the first vanity domain the caller may use, as
@@ -277,6 +359,17 @@ its record goes through Cloudflare's proxy (`proxied`, false for DNS only)
 follows the rule its row in the Routes table does: null where Kiln keeps no
 record of its own for it.
 
+`POST /instances/:id/domains/sync` (`kiln domains sync <id>`) brings just
+that instance's managed DNS records in line with the public address its
+Relay reports. It requires a full-access credential and
+`instance.network.write` for a game server or App, or
+`database.network.public-port.write` for a database. It leaves external
+records and manual DNS alone, creates no vanity names and skips renames
+and removals in progress. It returns `{ synced }`, the number of hostnames
+synced, including those already current. If some records fail, others may
+already have changed. Check `kiln domains list <id>` before retrying.
+Verify HTTPS separately after DNS changes.
+
 A web route's fields are named as a Kiln file's `routes` name them, so one
 read can be written into the file: `targetPort` (null for a redirect),
 `service` (null for a redirect, whatever its Relay kept from before it was
@@ -305,21 +398,29 @@ server's page disconnects a database through `instance.database.disconnect`
 too; the CLI has the database's side alone. A database's credentials,
 connection string, and dump export are the pages' alone.
 
-A dump is imported into a database (`POST /instances/:id/import`) as its
-Settings page imports one: the request's body, streamed as it is read, is
-uploaded to the database's dump folder on its Relay under a name of its
-own, as a CLI download is fetched, under a file capability issued for the
-CLI's credential (`database.dump.import`, checked before anything is
-sent) through the pass-through; then `database.dump.import` runs that
-upload, and the Relay removes it. The answer is the database's ID and the
-bytes the Relay received, with their SHA-256. Another kind's ID is refused
+A database import (`POST /instances/:id/import`) takes a streamed dump as
+`application/gzip` or raw `application/octet-stream`. The CLI sends gzip
+to fit more dumps through proxies that limit the request body. It sends
+one request and never resends a failed import. A proxy can still answer
+413 when the compressed body exceeds its limit.
+
+Hearth streams the original bytes through the pass-through to a unique
+file in the database's dump folder. As on the Settings page, the file
+capability requires `database.dump.import` for the caller. Hearth enforces
+the Relay's 20 GiB limit on the expanded bytes. It checks the end of the
+stream, including the gzip trailer, and matches the Relay's path, byte
+count and SHA-256 before running `database.dump.import` once. The Relay
+removes the file after the import. The answer includes the database's ID
+and the original byte count and SHA-256. Another kind's ID is refused
 by name. The CLI checks the start of the dump before sending it, with the
 check Hearth's dialog runs (`databaseDumpRefusal` in
 `@workspace/contracts`), and the Relay refuses a PostgreSQL custom-format
 dump for any other engine in its own words. A failure of the database's
 client is the Relay's own, answered without its text. An import refused
 before it runs, as while something else holds the database, leaves its
-upload in the dump folder, as a page's does.
+upload in the dump folder, as a page's does. Activity shows the upload
+and the successful import separately, both on the database. An upload
+alone does not establish that an import ran.
 
 A hostname and a path, in a request to add one or naming one to change,
 remove or star, are taken as a web route's are saved: both trimmed, the hostname
@@ -508,6 +609,12 @@ takes both:
   `sourceError`. `databases` names, by key, a database already on the Relay
   to use for one the file names; the rest are made. `group: false` keeps
   the App and the databases made with it out of a group.
+- Both App creation endpoints take `deploy: false` (`--no-deploy`) to skip
+  the initial deployment. Provisioning, database connections and source
+  setup still run. For GitHub, Hearth remembers the branch head at creation
+  so polling only deploys a new commit. `autoDeploy` controls later pushes
+  independently, under `source` for a Brick and at the top level for a
+  Kiln file.
 - Creating an App, from a Brick or a Kiln file, answers with the ID of
   everything made or connected with it, so a caller finds each again
   without listing: `databases` (each `{ id, key, made }`, in the file's
