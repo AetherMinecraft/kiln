@@ -76,8 +76,9 @@ jobs:
 
       - name: Pack and verify npm package
         id: package
+        shell: bash
         env:
-          VERSION: ${{ steps.release.outputs.version }}
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
         run: |
           diff -ru \
             .agents/skills/kiln-cli \
@@ -86,8 +87,13 @@ jobs:
           filename="$(npm pack ./apps/cli/dist/npm \
             --pack-destination artifacts \
             --json | jq -er '.[0].filename')"
-          test "$(node -p 'require("./apps/cli/dist/npm/package.json").version')" = "$VERSION"
-          asset="kiln-cli-${VERSION}.tgz"
+          bootstrap_version="$(jq -er '.version' apps/cli/npm/version.json)"
+          packed_version="$(tar -xOf "artifacts/$filename" package/package.json | jq -er '.version')"
+          if [ "$packed_version" != "$bootstrap_version" ]; then
+            echo "::error::Expected npm bootstrap $bootstrap_version, packed $packed_version"
+            exit 1
+          fi
+          asset="kiln-cli-${RELEASE_VERSION}.tgz"
           if [ "$filename" != "$asset" ]; then
             mv "artifacts/$filename" "artifacts/$asset"
           fi
