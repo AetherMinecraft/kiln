@@ -1,4 +1,6 @@
+import { TagButton, useTagSearch } from "@/components/tags"
 import { ServerKindIcon } from "@/components/instance-kind-icon"
+import { useLiveSuspenseQuery } from "@/lib/db"
 import {
   loadingInfraTableSource,
   useInfraTableSource,
@@ -12,7 +14,6 @@ import {
   type PendingInvitationCells,
 } from "@/components/pending-resource-invitations"
 import * as React from "react"
-import { useLiveSuspenseQuery } from "@tanstack/react-db"
 import { useSuspenseQuery, useQueryClient } from "@tanstack/react-query"
 import { Link } from "@tanstack/react-router"
 import {
@@ -61,7 +62,7 @@ import {
   DataTableTextCell,
   useRowMenuDialogs,
   dataTableRowLinkClassName,
-  dataTableRowMenuTriggerClassName,
+  dataTableSharedMenuTriggerClassName,
   dataTablePhoneDetailCellClassName,
   dataTablePhoneDetailWidth,
 } from "@/components/data-table"
@@ -361,11 +362,12 @@ const ServerDataTable = React.memo(function ServerDataTable({
       ),
     [visibleSource.rows]
   )
+  const tagNames = useTagSearch()
   const [initialTableState] = React.useState(() => ({
     sorting: [{ desc: false, id: "server" }],
   }))
-  const definition = React.useMemo(() => {
-    const columns = serverTableColumnHelper.columns([
+  const columns = React.useMemo(() => {
+    return serverTableColumnHelper.columns([
       serverTableColumnHelper.accessor(({ server }) => server.instanceStatus, {
         id: "status",
         header: () => <span className="sr-only sm:not-sr-only">Status</span>,
@@ -520,7 +522,7 @@ const ServerDataTable = React.memo(function ServerDataTable({
           )
         },
         meta: dataTableColumnMeta(
-          { width: { base: "3rem", md: "9.5rem" } },
+          { width: { base: "5.5rem", md: "11.75rem" } },
           {
             cellClassName: "relative z-10 px-0 md:px-3",
             headerClassName: "px-1 md:px-3",
@@ -528,6 +530,8 @@ const ServerDataTable = React.memo(function ServerDataTable({
         ),
       }),
     ])
+  }, [deleteAccess, onDelete])
+  const definition = React.useMemo(() => {
     return defineDataTable({
       ariaLabel: "Game Servers",
       columns,
@@ -535,10 +539,15 @@ const ServerDataTable = React.memo(function ServerDataTable({
       model: {
         initialState: initialTableState,
       },
-      search: { fields: serverTableSearchFields },
+      search: {
+        fields: [
+          ...serverTableSearchFields,
+          (row: ServerTableItem) => tagNames(row.serverId),
+        ],
+      },
       virtualization: true,
     })
-  }, [deleteAccess, initialTableState, onDelete])
+  }, [initialTableState, tagNames, columns])
   return (
     <DataTable
       leadingBody={
@@ -598,6 +607,7 @@ const ServerActions = React.memo(function ServerActions({
     })
   return (
     <DataTableActionGroup>
+      <TagButton compact subjects={[{ id: serverId, kind: "server" }]} />
       <DataTableInlineActions>
         <ServerActionLink
           icon={TerminalSquare}
@@ -640,7 +650,7 @@ const ServerActions = React.memo(function ServerActions({
             type="button"
             size="icon-sm"
             variant="ghost"
-            className={dataTableRowMenuTriggerClassName}
+            className={dataTableSharedMenuTriggerClassName}
             aria-label={`More actions for ${server.name}`}
           >
             <EllipsisVertical />

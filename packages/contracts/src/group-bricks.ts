@@ -1,3 +1,4 @@
+import { isContext, sourceReference, referenceField } from "./instance-alias.js"
 import {
   appBrickDeploy,
   appBrickProblem,
@@ -76,7 +77,10 @@ export function resolveGroupApps<T extends BrickRecipe>(
           input.type !== "text" || input.destination || !supplied.has(input.key)
       )
     )
+    const tags = [...new Set([...(child.tags ?? []), ...(member.tags ?? [])])]
     members[key] = {
+      ...(tags.length && { tags }),
+      ...(member.alias && { alias: member.alias }),
       kind: "app",
       deploy,
       ...(member.connect ? { connect: member.connect } : {}),
@@ -263,6 +267,31 @@ export function groupBrickInstall(
         problem: `Kiln installs ${key} from an image, or a file its recipe carries`,
       }
     }
+    // Local names remain the keys in this recipe, even when an instance
+    // is given another alias on installation.
+    const connect = { ...member.connect }
+    for (const [name, value] of Object.entries(deploy.environment)) {
+      const ref = sourceReference(value)
+      if (!ref || isContext(ref.key)) continue
+      const field = brickConnectionTemplateNames.find(
+        (f) => referenceField(f) === ref.field
+      )
+      if (
+        !field ||
+        ref.key === key ||
+        !Object.hasOwn(recipe.group.members, ref.key)
+      )
+        return {
+          problem: "Unknown group reference " + ref.key + "." + ref.field,
+        }
+      if (Object.values(connect).some((vars) => Object.hasOwn(vars, name)))
+        return { problem: "Duplicate connection for " + name }
+      connect[ref.key] = {
+        ...(Object.hasOwn(connect, ref.key) ? connect[ref.key] : {}),
+        [name]: "{{ " + field + " }}",
+      }
+      delete deploy.environment[name]
+    }
     const privatePort = member.deploy?.ports?.find(
       (port) => port.expose === "private"
     )
@@ -279,7 +308,7 @@ export function groupBrickInstall(
       ...(installed.deploy.command === undefined
         ? {}
         : { command: installed.deploy.command }),
-      connect: member.connect ?? {},
+      connect,
       environment: installed.deploy.environment,
       key,
       runs:

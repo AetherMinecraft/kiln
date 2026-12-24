@@ -8,12 +8,12 @@
     "lint": "vp lint src"
   },
   "dependencies": {
-    "cron-parser": "5.10.1",
-    "effect": "4.2.0",
-    "zod": "^4.6.5"
+    "cron-parser": "5.10.7",
+    "effect": "4.2.1",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
-    "typescript": "^6",
+    "typescript": "^7.1.2",
     "vite": "catalog:",
     "vite-plus": "catalog:"
   },
@@ -22,6 +22,11 @@
       "types": "./dist/index.d.ts",
       "development": "./src/index.ts",
       "default": "./dist/index.js"
+    },
+    "./schedule-cron": {
+      "types": "./dist/schedule-cron.d.ts",
+      "development": "./src/schedule-cron.ts",
+      "default": "./dist/schedule-cron.js"
     },
     "./schedules": {
       "types": "./dist/schedules.d.ts",

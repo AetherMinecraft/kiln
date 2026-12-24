@@ -10,15 +10,20 @@ import type { WebHostnameResource } from "@/effect/addresses"
 import { Effect } from "effect"
 import { z } from "zod"
 
-import { listCloudflareZonesEffect } from "@/effect/cloudflare-api"
+import {
+  listCloudflareRecordsEffect,
+  listCloudflareZonesEffect,
+} from "@/effect/cloudflare-api"
 import {
   addManualDomainEffect,
   deleteDomainConnectionEffect,
   listDomainConnectionsEffect,
   listManualDomainsEffect,
   listUsableVanityDomainsEffect,
+  listRouteDomainSuffixesEffect,
   loadDomainConnectionCredentialEffect,
   loadDomainConnectionEffect,
+  refreshDomainConnectionZonesEffect,
   removeManualDomainEffect,
   requireConnectionUnusedEffect,
   saveDomainConnectionEffect,
@@ -30,6 +35,7 @@ import { listAppRecordsEffect } from "@/effect/managed-apps"
 import { recoverPromise } from "@/effect/promise"
 import { runAppEffect } from "@/effect/runtime"
 import {
+  listAddressesEffect,
   listWebHostnamesEffect,
   listGameAddressesEffect,
   vanityLabelOf,
@@ -43,9 +49,11 @@ import {
   domainHasActiveSrvRecord,
   managedDomainConnectAddress,
 } from "@/lib/domain-address"
-import { domainCatalogKey } from "@/lib/dns-operations"
+import { dnsKey, domainCatalogKey } from "@/lib/dns-operations"
 import { publishDomainChange } from "@/lib/domain-realtime.server"
 import {
+  connectionZones,
+  zoneReplacements,
   domainInZone,
   domainNameSchema,
   validateBlacklistPatterns,
@@ -71,6 +79,7 @@ import {
 import { requireFastReservedPatterns } from "@/server/reserved-names"
 import {
   attachManualHostnamesEffect,
+  copiedAddressRecordsEffect,
   invalidateManagedDomainAddressesEffect,
   resyncAddressesEffect,
   type RoutedHostname,
@@ -84,6 +93,14 @@ import type {
   SaveDomainConnectionInput,
   WebHostnameOverview,
 } from "@/server/domains"
+
+export async function getRouteDomainSuffixesHandler() {
+  const user = await requireEligibleResourceUser()
+  return runAppEffect(
+    "domains.routeSuffixes",
+    listRouteDomainSuffixesEffect(user.id)
+  )
+}
 
 /** Whether a person may see and change a connection. */
 function canManageConnection(
@@ -461,6 +478,7 @@ function publicConnection(connection: DomainConnection) {
     name: connection.name,
     platform: connection.ownerId === null,
     zones: connection.zones,
+    previousZones: connection.previousZones,
   }
 }
 
@@ -487,6 +505,45 @@ function zoneNameFor(
 // its zones needs no lock.
 const connectionKey = (connectionId: string) =>
   `cloudflare-connection:${connectionId}`
+
+// Refresh the same connections the Domains page can edit. A failed token
+// keeps its cache and does not prevent other accounts from updating.
+const refreshConnections = operation<void>()({
+  name: "dns.connection.refresh",
+  doing: "Refreshing Cloudflare domains",
+  authorize: ({ user }) =>
+    Effect.gen(function* () {
+      const person = yield* signedIn(user)
+      return yield* listDomainConnectionsEffect(
+        isPlatformAdmin(person) ? [null, person.id] : [person.id]
+      )
+    }),
+  locks: ({ context }) =>
+    context.map(({ id }) => exclusive(partKey(connectionKey(id), "settings"))),
+  run: ({ context }) =>
+    Effect.forEach(
+      context,
+      (connection) =>
+        refreshDomainConnectionZonesEffect(connection).pipe(
+          Effect.match({
+            onFailure: () => connection.name,
+            onSuccess: () => null,
+          })
+        ),
+      { concurrency: 4 }
+    ).pipe(Effect.map((names) => names.filter((name) => name !== null))),
+  publish: ({ context, exit }) => {
+    if (exit._tag === "Success" && exit.value.length < context.length) {
+      publishDomainChange()
+    }
+  },
+})
+
+export async function refreshCloudflareDomainsHandler() {
+  return runOperationPromise(refreshConnections, undefined, {
+    user: await requireEligibleResourceUser(),
+  })
+}
 
 /** The zones a pasted token, or a saved connection's, can manage. */
 export async function discoverCloudflareDomainsHandler(
@@ -551,11 +608,6 @@ async function prepareConnectionSave(
   ) {
     throw new Error("Choose a default domain from the list")
   }
-  // The dialog lists one domain per zone, so its choices can't collapse.
-  const zoneIds = new Set(requested.map((item) => item.zoneId))
-  if (zoneIds.size !== requested.length) {
-    throw new Error("Choose one domain per Cloudflare zone")
-  }
   const apiToken =
     data.apiToken ?? (data.id ? await savedApiToken(user, data.id) : undefined)
   if (!apiToken) throw new Error("Enter a Cloudflare API token")
@@ -563,10 +615,19 @@ async function prepareConnectionSave(
     "cloudflare.zones.list",
     listCloudflareZonesEffect(apiToken)
   )
+  const replacements = zoneReplacements(
+    existing ? connectionZones(existing.connection) : [],
+    zones
+  )
+  if (replacements.size && !data.apiToken && !data.reconnectZoneIds?.length) {
+    throw new Error(
+      "A Cloudflare zone moved. Refresh the domain list and choose Reconnect."
+    )
+  }
   const zonesById = new Map(zones.map((zone) => [zone.id, zone]))
   const domains = requested.map(
     (item): Omit<ManagedDomain, "connectionId" | "ownerId"> => {
-      const zone = zonesById.get(item.zoneId)
+      const zone = zonesById.get(replacements.get(item.zoneId) ?? item.zoneId)
       if (!zone) {
         throw new Error(`This token can't manage the zone for ${item.domain}`)
       }
@@ -582,6 +643,9 @@ async function prepareConnectionSave(
       }
     }
   )
+  if (new Set(domains.map(({ zoneId }) => zoneId)).size !== domains.length) {
+    throw new Error("Choose one domain per Cloudflare zone")
+  }
   const id = existing?.connection.id ?? randomUUID().replaceAll("-", "")
   // Domains left out that still have game server domains stay, disabled;
   // the save decides which under its locks.
@@ -589,7 +653,62 @@ async function prepareConnectionSave(
     data.blacklistPatterns ?? existing?.connection.blacklistPatterns ?? []
   )
   requireFastReservedPatterns(blacklistPatterns)
-  return { domains, existing, id, ownerId, zones, blacklistPatterns }
+  const addresses =
+    replacements.size === 0
+      ? []
+      : await runAppEffect(
+          "domains.connection.addresses",
+          listAddressesEffect({ connectionId: id })
+        )
+  const transfers = addresses.flatMap((row) => {
+    const destination = row.zoneId && replacements.get(row.zoneId)
+    return destination ? [{ ...row, destination }] : []
+  })
+  // Seeing a zone doesn't necessarily mean we can read its DNS records.
+  // Check each replacement in use before committing the new credential.
+  if (replacements.size) {
+    const used = new Set([
+      ...domains.map((domain) => domain.zoneId),
+      ...transfers.map((row) => row.destination),
+    ])
+    const destinations = new Set(replacements.values())
+    await runAppEffect(
+      "domains.connection.checkDns",
+      Effect.forEach(
+        zones.filter((zone) => destinations.has(zone.id) && used.has(zone.id)),
+        (zone) => listCloudflareRecordsEffect(apiToken, zone.id, zone.name),
+        { concurrency: 4, discard: true }
+      )
+    )
+  }
+  // Consent is limited to the new zone IDs the dialog showed. The server
+  // independently matched those zones to the connection's previous ones.
+  const approved = new Set(data.reconnectZoneIds)
+  const moving = transfers.length
+    ? await runAppEffect(
+        "domains.connection.copies",
+        Effect.forEach(
+          transfers,
+          (row) =>
+            approved.has(row.destination)
+              ? copiedAddressRecordsEffect(apiToken, row).pipe(
+                  Effect.map((copies) => ({ ...row, ...copies }))
+                )
+              : Effect.succeed({ ...row, copyId: null, srvCopyId: null }),
+          { concurrency: 4 }
+        )
+      )
+    : []
+  return {
+    domains,
+    existing,
+    id,
+    ownerId,
+    zones,
+    blacklistPatterns,
+    replacements,
+    moving,
+  }
 }
 
 const saveConnection = operation<SaveDomainConnectionInput>()({
@@ -604,6 +723,7 @@ const saveConnection = operation<SaveDomainConnectionInput>()({
   locks: ({ context }) => [
     exclusive(partKey(connectionKey(context.id), "settings")),
     exclusive(domainCatalogKey),
+    ...context.moving.map((address) => exclusive(dnsKey(address))),
   ],
   run: ({ context, input }) =>
     saveDomainConnectionEffect({
@@ -612,6 +732,9 @@ const saveConnection = operation<SaveDomainConnectionInput>()({
       domains: context.domains,
       id: context.id,
       insert: !context.existing,
+      previousVerification: context.existing?.row.last_verified_at ?? null,
+      replacements: context.replacements,
+      moving: context.moving,
       name: input.name,
       ownerId: context.ownerId,
       zones: context.zones,
@@ -620,8 +743,11 @@ const saveConnection = operation<SaveDomainConnectionInput>()({
       Effect.as({ id: context.id })
     ),
   audit: ({ context }) => ({ id: context.id, kind: "cloudflare-connection" }),
-  publish: ({ exit }) => {
-    if (exit._tag === "Success") publishDomainChange()
+  publish: ({ exit, context }) => {
+    if (exit._tag === "Success") {
+      if (context.moving.length) wakePollingWorker("Domains.dns")
+      publishDomainChange()
+    }
   },
 })
 

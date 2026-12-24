@@ -1,14 +1,15 @@
 import type { RowDataPacket } from "mysql2/promise"
 import {
   relayInstanceImageCheckResultsSchema,
+  type RegistryLogin,
   type RelayInstanceImageCheckResult,
   scopeType,
 } from "@workspace/contracts"
 import { logException } from "@workspace/telemetry"
-import { Cause, Clock, Effect, Fiber, Schedule, Semaphore } from "effect"
+import { Cause, Clock, Effect, Semaphore } from "effect"
 
 import { Database } from "@/effect/database"
-import { ExternalServiceError } from "@/effect/errors"
+import { ExternalServiceError, PermissionDeniedError } from "@/effect/errors"
 import {
   autoBrickUpdateAt,
   autoUpdateAt,
@@ -32,39 +33,37 @@ import { forkAppWorker } from "@/effect/runtime"
 import { newestBrickRevision } from "@/lib/brick-revisions.server"
 import { databaseTable } from "@/lib/database-config"
 import {
+  revisionClaim,
   updatedKind,
   updatedKinds,
   type DueUpdate,
   type UpdateSubject,
 } from "@/lib/instance-update-kinds.server"
-import { relayRpc } from "@/lib/relay-connection"
+import { isPlatformAdmin } from "@/lib/access-control"
+import {
+  relayConnectionFailing,
+  relayHoldsDeployments,
+  relayRpc,
+} from "@/lib/relay-connection"
 import {
   listPersistedRelaysEffect,
   type PersistedRelay,
 } from "@/lib/relay-registry"
 import { notificationAudienceEffect } from "@/lib/resource-audience.server"
-import { outsideOperation } from "@/operations/current"
+import { CurrentOperation, outsideOperation } from "@/operations/current"
 import { resourceKey, shared } from "@/operations/lanes"
-import { inLanes } from "@/operations/operation"
+import { inLanes, operation } from "@/operations/operation"
 
 // Checks whether instances' image tags name newer images than the ones
-// they run, an hour apart, by asking each Relay about each kind's
-// instances at once. A new image tells everyone who can deploy the
+// they run, when Kiln's Instance update checks automation runs or someone
+// asks, by asking each Relay about each kind's instances at once. A new image tells everyone who can deploy the
 // instance, and deploys itself once it's been out as long as the instance
 // waits, if it's set to. What differs by kind (which instances check, and
 // how one takes an update) is in `instance-update-kinds.server.ts`.
 
-// How often Hearth looks for Relays due a check, and how far apart an
-// instance's checks are.
-const sweepInterval = "5 minutes"
-const checkIntervalMs = 60 * 60_000
 // Instances per request, which the Relay checks four registries at a time.
 const batchSize = 16
 const checkTimeoutMs = 120_000
-
-declare global {
-  var kilnInstanceUpdateChecker: Fiber.Fiber<void> | undefined
-}
 
 // Tells everyone who can deploy the instance about an image they haven't
 // heard of, unless it was skipped. Whoever asked for the check sees what it
@@ -220,29 +219,25 @@ const askImagesEffect = Effect.fnUntraced(function* <E, R>(
   ) => Effect.Effect<void, E, R>
 ) {
   const adapter = updatedKind(kind)
-  const now = yield* Clock.currentTimeMillis
   const subjects = (yield* adapter.subjects(relay)).filter(
     (subject) => onlyId === undefined || subject.id === onlyId
   )
   const updates = yield* loadInstanceUpdatesEffect(
     subjects.map((subject) => subject.id)
   )
-  // Kiln's own checks ask about each instance once an hour, by when it was
-  // last asked; one someone asks for, at once.
-  const due = subjects.filter((subject) => {
-    const update = updates.get(subject.id)
-    if ((update?.mode ?? defaultInstanceUpdatePolicy.mode) === "off") {
-      return false
-    }
-    const checkedAt = update?.checkedAt ?? null
-    return (
-      onlyId !== undefined ||
-      checkedAt === null ||
-      now - checkedAt >= checkIntervalMs
-    )
-  })
+  // The schedule that asks says how often; registries' limits are why it
+  // can't ask more than hourly.
+  const due = subjects.filter(
+    (subject) =>
+      (updates.get(subject.id)?.mode ?? defaultInstanceUpdatePolicy.mode) !==
+      "off"
+  )
   for (let start = 0; start < due.length; start += batchSize) {
     const batch = due.slice(start, start + batchSize)
+    const logins = yield* (
+      adapter.registryLogins?.(relay.id, batch) ??
+      Effect.succeed(new Map<string, RegistryLogin>())
+    )
     const askedAt = yield* Clock.currentTimeMillis
     const results = yield* Effect.tryPromise({
       try: (signal) =>
@@ -250,10 +245,14 @@ const askImagesEffect = Effect.fnUntraced(function* <E, R>(
           relay,
           "instance.image.check",
           {
-            instances: batch.map((subject) => ({
-              id: subject.id,
-              ...(subject.image !== null && { image: subject.image }),
-            })),
+            instances: batch.map((subject) => {
+              const login = logins.get(subject.id)
+              return {
+                id: subject.id,
+                ...(subject.image !== null && { image: subject.image }),
+                ...(login && { registryLogins: [login] }),
+              }
+            }),
             kind: scopeType(adapter.kind),
           },
           checkTimeoutMs,
@@ -438,6 +437,7 @@ const recordBrickAnswerEffect = Effect.fnUntraced(function* (
       `${prefix}${offered}`,
       {
         brickName: catalog.name,
+        revisionKey: revisionClaim(installed.source, offered),
         kind: "instance.brick-update",
         resource: {
           id: subject.id,
@@ -508,8 +508,14 @@ function startOwnUpdate(
     turns = Semaphore.makeUnsafe(ownUpdatesAtOnce)
     ownUpdateTurns.set(relay.id, turns)
   }
+  // Each is tried once, so none starts on a Relay about to restart: the next
+  // check starts it. An App's waits in its own queue instead.
   const taking = turns.withPermits(1)(
-    updatedKind(kind).autoUpdate(relay, instanceId, due)
+    Effect.suspend(() =>
+      kind !== "app" && relayHoldsDeployments(relay.id)
+        ? Effect.void
+        : updatedKind(kind).autoUpdate(relay, instanceId, due)
+    )
   )
   outsideOperation(() =>
     forkAppWorker(
@@ -587,46 +593,56 @@ const checkImagesEffect = (
   )
 }
 
-export function startInstanceUpdateChecks(): void {
-  const sweep = Effect.gen(function* () {
-    for (const relay of yield* listPersistedRelaysEffect()) {
-      if (!relay.enabled) continue
-      for (const { kind } of updatedKinds) {
-        yield* checkImagesEffect(kind, relay).pipe(
-          Effect.catchCause((cause) =>
-            logException(Cause.squash(cause), {
-              operation: "Instances.updates.check",
-              attributes: { "instance.kind": kind, "relay.id": relay.id },
+/**
+ * Checks every instance that checks for updates, on every Relay Hearth
+ * reaches: what Kiln's Instance update checks automation runs. A Relay
+ * that's away is checked on the next run after it's back.
+ */
+export const checkAllInstanceUpdates = operation<void>()({
+  name: "instances.updates.checkAll",
+  doing: "Checking every instance for updates",
+  authorize: ({ user }) =>
+    user === null || isPlatformAdmin(user)
+      ? Effect.void
+      : Effect.fail(
+          PermissionDeniedError.make({
+            message: "Only an administrator can check every instance",
+          })
+        ),
+  locks: () => [],
+  run: ({ user }) =>
+    Effect.gen(function* () {
+      const failed = new Set<string>()
+      for (const relay of yield* listPersistedRelaysEffect()) {
+        // One still connecting, as each is when Hearth starts, is waited
+        // for; one Hearth can't reach is checked on a later run.
+        if (!relay.enabled || relayConnectionFailing(relay.id)) continue
+        for (const { kind } of updatedKinds) {
+          yield* checkImagesEffect(kind, relay, undefined, user?.id).pipe(
+            // Each answer is recorded in its own operation, holding its
+            // instance, which this one doesn't.
+            Effect.provideService(CurrentOperation, null),
+            Effect.catchCause((cause) => {
+              failed.add(relay.name)
+              return logException(Cause.squash(cause), {
+                operation: "Instances.updates.check",
+                attributes: { "instance.kind": kind, "relay.id": relay.id },
+              })
             })
           )
-        )
+        }
       }
-    }
-  }).pipe(
-    Effect.catchCause((cause) =>
-      logException(Cause.squash(cause), {
-        operation: "Instances.updates.sweep",
-      })
-    )
-  )
-  // The first sweep waits a little, so Relays have connected.
-  globalThis.kilnInstanceUpdateChecker ??= forkAppWorker(
-    Effect.sleep("1 minute").pipe(
-      Effect.andThen(sweep.pipe(Effect.repeat(Schedule.spaced(sweepInterval)))),
-      Effect.asVoid
-    )
-  )
-}
-
-export function stopInstanceUpdateChecks(): Promise<void> {
-  const checker = globalThis.kilnInstanceUpdateChecker
-  globalThis.kilnInstanceUpdateChecker = undefined
-  return checker
-    ? Effect.runPromise(Fiber.interrupt(checker))
-    : Promise.resolve()
-}
-
-if (import.meta.hot) import.meta.hot.dispose(() => stopInstanceUpdateChecks())
+      if (failed.size)
+        return yield* Effect.fail(
+          new Error(
+            `Could not check instances on ${[...failed].join(", ")} for updates`
+          )
+        )
+    }),
+  // Kiln's own hourly checks show in its automation's history.
+  audit: ({ user }) =>
+    user ? { id: "instance-updates", kind: "platform" } : null,
+})
 
 /**
  * Asks about one instance now, as when someone asks, with no lane held;

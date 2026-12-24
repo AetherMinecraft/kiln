@@ -1,3 +1,9 @@
+import type { EnvironmentEdits } from "@/lib/shared-values"
+import {
+  requireOwnerAccess,
+  requireSource,
+  valueCatalog,
+} from "@/server/value-catalog.server"
 import { isDeepStrictEqual } from "node:util"
 import type { RowDataPacket } from "mysql2/promise"
 import {
@@ -6,12 +12,15 @@ import {
   appEnvironmentHolds,
   appEnvironmentVariables,
   appEnvironmentReserved,
+  appServiceNameSchema,
   changeAppEnvironment,
+  healthCheckSchema,
   permissionRelayReach,
+  sameHealthCheck,
 } from "@workspace/contracts"
 import type { AppConfig, AppEnvironmentChange } from "@workspace/contracts"
 import { Effect } from "effect"
-import type { z } from "zod"
+import { z } from "zod"
 
 import {
   listAppBrickNamesEffect,
@@ -25,6 +34,10 @@ import { InvalidRequestError, ResourceNotFoundError } from "@/effect/errors"
 import { promiseEffect } from "@/effect/promise"
 import { ownerDisplayName } from "@/effect/relay-owners"
 import { loadPrimaryTunnelNamesEffect } from "@/effect/primary-addresses"
+import {
+  changesAppRegistryLoginsEffect,
+  registryLoginKey,
+} from "@/effect/registry-logins"
 import { runAppEffect } from "@/effect/runtime"
 import {
   isPlatformAdmin,
@@ -40,6 +53,7 @@ import { databaseTable } from "@/lib/database-config"
 import { databasePool } from "@/lib/database"
 import { transferResourceOwnershipEffect } from "@/lib/platform-access"
 import { accessPermissions, grantHasPermission } from "@/lib/permissions"
+import { brickLogListener } from "@/lib/log-drain"
 import type { AccessPermission } from "@/lib/permissions"
 import { publishRealtimeChange } from "@/lib/realtime-source.server"
 import { listPersistedRelays } from "@/lib/relay-registry"
@@ -105,9 +119,12 @@ export async function authorizedAppFor(
 // applies them to running containers, databases through the network,
 // which the Relay keeps, and mounts one at a time (`AppMountChange`);
 // everything else waits for the next deployment. A host port is published
-// once for each protocol: a second couldn't deploy.
+// once for each protocol: a second couldn't deploy. A field with a default is
+// left out or named anew: `partial` keeps the default, which would empty it in
+// every edit of something else. A service's health check changes on its own, and
+// null goes back to what its file or image says.
 export const appConfigPatchSchema = appConfigSchema
-  .omit({ mounts: true, serviceLimits: true })
+  .omit({ mounts: true, serviceHealthchecks: true, serviceLimits: true })
   .partial()
   .extend({
     ports: appConfigSchema.shape.ports
@@ -125,6 +142,9 @@ export const appConfigPatchSchema = appConfigSchema
         }
       })
       .optional(),
+    serviceHealthchecks: z
+      .record(appServiceNameSchema, healthCheckSchema.nullable())
+      .optional(),
   })
 
 // The app's configuration. Its environment and the files it mounts carry
@@ -136,6 +156,8 @@ export async function getAppConfigHandler(
   /** The Brick it follows, for an App that follows one. */
   brick:
     | (Pick<AppBrickRecord, "member" | "name" | "revision"> & {
+        /** Whether it's one of Kiln's that logs can be sent to. */
+        takesLogs: boolean
         /** Whether it carries the file the App runs, which is the Brick's. */
         written: boolean
       })
@@ -171,6 +193,7 @@ export async function getAppConfigHandler(
           member: app.brick.member,
           name: app.brick.name,
           revision: app.brick.revision,
+          takesLogs: brickLogListener(app.brick.source) !== null,
           written: app.brick.written ?? false,
         }
       : null,
@@ -273,7 +296,10 @@ function configSummary(
   ] as const) {
     if (before[key] !== after[key]) fields.push(key)
   }
-  if (before.healthcheck?.command !== after.healthcheck?.command)
+  if (
+    !sameHealthCheck(before.healthcheck, after.healthcheck) ||
+    !isDeepStrictEqual(before.serviceHealthchecks, after.serviceHealthchecks)
+  )
     fields.push("healthcheck")
   if (!isDeepStrictEqual(before.ports, after.ports)) fields.push("ports")
   if (!isDeepStrictEqual(before.mounts, after.mounts)) fields.push("mounts")
@@ -306,6 +332,9 @@ export async function updateAppConfigHandler(
     ports?: AppPortChange
     relayId: string
     variables?: AppVariablesChange
+    environmentEdits?: EnvironmentEdits | undefined
+    /** The registry logins it's to use, saved with the rest or not at all. */
+    registryLogins?: ReadonlyArray<string> | undefined
   },
   /** How its Relay is told who asked, as their operation has it. */
   subject?: string
@@ -319,8 +348,14 @@ export async function updateAppConfigHandler(
   /** What changing `variables` did, by name; null when none were named. */
   variables: AppVariablesChanged | null
 }> {
-  const patch = appConfigPatchSchema.parse(data.config)
-  const { ports, variables } = data
+  const { serviceHealthchecks, ...patch } = appConfigPatchSchema.parse(
+    data.config
+  )
+  const { ports, variables, environmentEdits } = data
+  if (environmentEdits && patch.environment === undefined)
+    throw new InvalidRequestError({
+      message: "Include the environment when editing its sources.",
+    })
   if (variables && patch.environment !== undefined) {
     throw new InvalidRequestError({
       message: "Change the environment's text or its variables, not both",
@@ -347,7 +382,19 @@ export async function updateAppConfigHandler(
     const { environment: _text, ...named } = change
     return named
   }
-  if (Object.keys(patch).length === 0 && (variables || ports || mounts)) {
+  const { registryLogins } = data
+  const loginsChanged =
+    registryLogins !== undefined &&
+    (await runAppEffect(
+      "apps.registryLogins.changes",
+      changesAppRegistryLoginsEffect(data.relayId, data.appId, registryLogins)
+    ))
+  if (
+    Object.keys(patch).length === 0 &&
+    !serviceHealthchecks &&
+    !loginsChanged &&
+    (variables || ports || mounts || registryLogins)
+  ) {
     const change = variables
       ? changedAppEnvironment(app.config.environment, variables)
       : null
@@ -376,6 +423,37 @@ export async function updateAppConfigHandler(
     mounts: AppMountsChanged | null
     ports: AppPortsChanged | null
   } = { before: app.config, change: null, mounts: null, ports: null }
+  if (environmentEdits?.approve.length) {
+    await runAppEffect(
+      "apps.config.approve",
+      Effect.gen(function* () {
+        const catalog = yield* valueCatalog(user)
+        for (const grant of environmentEdits.approve) {
+          const source = yield* requireSource(
+            catalog,
+            grant.source,
+            data.relayId,
+            data.appId
+          )
+          if (
+            source.scope?.kind === "app" ||
+            source.id === data.appId ||
+            !!grant.alias !== !!source.alias ||
+            (!grant.alias && !source.scope)
+          )
+            return yield* new InvalidRequestError({
+              message: "Choose a variable or another instance.",
+            })
+        }
+        yield* requireOwnerAccess(
+          catalog,
+          data.relayId,
+          data.appId,
+          environmentEdits.approve.map((grant) => grant.source)
+        )
+      })
+    )
+  }
   const config = await runAppEffect(
     "apps.config.save",
     updateAppConfigEffect(
@@ -394,6 +472,16 @@ export async function updateAppConfigHandler(
         return appConfigSchema.parse({
           ...current,
           ...patch,
+          ...(serviceHealthchecks
+            ? {
+                serviceHealthchecks: Object.fromEntries(
+                  Object.entries({
+                    ...current.serviceHealthchecks,
+                    ...serviceHealthchecks,
+                  }).filter(([, check]) => check !== null)
+                ),
+              }
+            : {}),
           ...(change ? { environment: change.environment } : {}),
           ...(saved.ports ? { ports: saved.ports.ports } : {}),
           ...(saved.mounts ? { mounts: saved.mounts.mounts } : {}),
@@ -460,12 +548,16 @@ export async function updateAppConfigHandler(
           if (absent.length > 0) {
             yield* promiseEffect(() => makeKilnVolumes(subject, relay, absent))
           }
-        })
+        }),
+      environmentEdits,
+      loginsChanged ? registryLogins : undefined
     )
   )
+  const summary = configSummary(saved.before, config)
+  if (loginsChanged) summary.fields.push("registryLogins")
   return {
     changed: true,
-    summary: configSummary(saved.before, config),
+    summary,
     config,
     ports: saved.ports,
     variables: saved.change && what(saved.change),
@@ -694,8 +786,18 @@ export const changeAppConfig = resourceOperation({
     config: z.infer<typeof appConfigPatchSchema>
     relayId: string
     variables?: AppVariablesChange
+    environmentEdits?: EnvironmentEdits | undefined
+    registryLogins?: ReadonlyArray<string> | undefined
   }) => input.appId,
   name: "app.config.update",
+  alsoLocks: (input) => [
+    ...(input.environmentEdits?.approve ?? []).map((g) =>
+      shared("variable:" + g.source.id)
+    ),
+    ...[...new Set(input.registryLogins)].map((id) =>
+      shared(registryLoginKey(id))
+    ),
+  ],
   lock: { part: "config" },
   doing: "Changing this App's configuration",
   permission: () => "app.manage",

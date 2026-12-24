@@ -1,7 +1,7 @@
-import {
-  relayVolumesSchema,
-  type BackupTarget,
-  type BackupTargetKind,
+import type {
+  AccessGrantScopeType,
+  BackupTarget,
+  BackupTargetKind,
 } from "@workspace/contracts"
 
 import {
@@ -9,13 +9,19 @@ import {
   ResourceNotFoundError,
   StateConflictError,
 } from "@/effect/errors"
-import { isPlatformAdmin, listUserGrants } from "@/lib/access-control"
+import type { BackupReader } from "@/effect/backup-visibility"
+import { readRelayVolumes } from "@/lib/volume-reads.server"
+import {
+  isPlatformAdmin,
+  listUserGrants,
+  type AccessGrant,
+} from "@/lib/access-control"
 import type { AuthenticatedUser } from "@/lib/auth-session"
 import {
+  appBackupPermission,
   grantsAllowBackup,
   type BackupAction,
 } from "@/lib/backup-target-permissions"
-import { relayRpc } from "@/lib/relay-connection"
 import type { PersistedRelay } from "@/lib/relay-registry"
 import { grantHasPermission } from "@/lib/permissions"
 
@@ -35,6 +41,38 @@ const kindNames: Record<BackupTargetKind, string> = {
   instance: "this game server",
   platform: "Kiln",
   volume: "this volume",
+}
+
+/**
+ * Whose backups a person sees. Backup grants live on Relays, game servers,
+ * and databases, never on one App; an App's backups follow the App's own
+ * permissions.
+ */
+export async function backupReader(
+  user: AuthenticatedUser
+): Promise<BackupReader> {
+  if (isPlatformAdmin(user)) {
+    return { allowedScopes: [], appScopes: [], isAdmin: true }
+  }
+  const grants = await listUserGrants(user.id)
+  return {
+    allowedScopes: grants.filter(
+      (grant): grant is AccessGrant & { resourceType: AccessGrantScopeType } =>
+        grant.resourceType !== "app" && grantHasPermission(grant, "backup.read")
+    ),
+    appScopes: grants.flatMap((grant) =>
+      (grant.resourceType === "relay" || grant.resourceType === "app") &&
+      grantHasPermission(grant, appBackupPermission("backup.read"))
+        ? [
+            {
+              appId: grant.resourceType === "app" ? grant.resourceId : null,
+              relayId: grant.relayId,
+            },
+          ]
+        : []
+    ),
+    isAdmin: false,
+  }
 }
 
 /** Refuses an action on a target's backups the user may not take. */
@@ -82,9 +120,7 @@ export async function volumeUsersOf(
   relay: PersistedRelay,
   userId: string
 ): Promise<(volumeId: string) => Array<string> | null> {
-  const { protection, volumes } = relayVolumesSchema.parse(
-    await relayRpc(relay, "relay.volumes.read", {}, 30_000, userId)
-  )
+  const { protection, volumes } = await readRelayVolumes(relay, userId)
   return (volumeId) => {
     const volume = volumes.find((candidate) => candidate.id === volumeId)
     if (!volume) return null

@@ -58,7 +58,7 @@ CLI is shown to what its caller may see, and each does only its part:
   `CliNotFound`, `invalid_input` is `CliInvalid`, `operation_refused`,
   `state_conflict` and a busy Relay are `CliConflict`). A file too large
   to read whole (`file_too_large`) is `CliInvalid` with `reason:
-"too_large"`, so the CLI can offer another way to fetch it without
+  "too_large"`, so the CLI can offer another way to fetch it without
   reading the words. The Relay gives a
   refusal's code only to words its own code wrote for whoever asked, marked
   where they are written (`refusal` on its Brick and file errors, and
@@ -307,7 +307,7 @@ which runs the operation that kind's Network page runs:
   are the operations', and this API only translates. One added names its hostname and
   its port or a redirect; an App's reaches its one service unless the
   request names one, and a Compose App's must. What else the route dialog
-  sets (its label, `www`, `httpsRedirect`, `stripPrefix`, a redirect and
+  sets (its label, `www`, `httpsRedirect`, `compress`, `stripPrefix`, a redirect and
   Cloudflare's proxy) is taken too; what's left out is what the route's
   schema gives a new route, and its name's proxy stays as it is.
 - A change (`PATCH .../domains/:hostname`) names what changes, and Hearth
@@ -374,7 +374,7 @@ A web route's fields are named as a Kiln file's `routes` name them, so one
 read can be written into the file: `targetPort` (null for a redirect),
 `service` (null for a redirect, whatever its Relay kept from before it was
 one), `path`, its label as `name` (empty when it has none), `www`,
-`httpsRedirect`, `stripPrefix` and `redirect`. Each is null for anything
+`httpsRedirect`, `compress`, `stripPrefix` and `redirect`. Each is null for anything
 else. A database's public port is `port`, null for anything else. Requests
 still say `port`, as the CLI's `--port` does, for either.
 
@@ -580,7 +580,7 @@ takes both:
   named after the App unless named, or one on its Relay. An App whose
   Brick builds a file takes where the file is, in the same request: a
   repository, read through one of the caller's GitHub sources (`GET
-/sources`), which saves it as the App's source and deploys its branch
+  /sources`), which saves it as the App's source and deploys its branch
   (`app.source.save`); or the file itself, saved as its Compose file or
   Dockerfile (`app.config.update`) and deployed (`app.deploy.ask`). What
   the dialog picks in the browser is decided by Hearth when it isn't
@@ -678,7 +678,7 @@ takes both:
   `/instances/{id}/config`) is the same operation's patch: what it runs (an
   image, a Compose file or a Dockerfile, which becomes what it deploys, as
   the Source dialog switches it), its start command and its health check
-  (null removes it). It takes no ports: those are changed one at a time
+  (a command, or an HTTP request as `GET :3000/health`; null removes it). It takes no ports: those are changed one at a time
   through its ports (above), as its Network page changes them. Its answer
   is what the page's read gives, field by field, the ports it publishes
   included: of its Compose file and Dockerfile only their length, and
@@ -714,8 +714,9 @@ takes both:
 - Saving a file creates it when nothing is at its path yet, and the
   folders above it that aren't there (`files.save`, as the editor saves).
 - Deleting a backup takes its ID typed again; deleting an instance takes its
-  name and the account password, and a final backup only when asked, with
-  where it goes. A final backup that can't be taken (an App's, a database
+  exact name and the account password by default. An empty password
+  works only when [policies](security-policies.md) exempt this link.
+  A required final backup must include its destination. A final backup that can't be taken (an App's, a database
   whose engine has no dumps, that isn't running or that its Relay has
   nothing of) is refused, by the rule the page's dialog follows too,
   saying so, before anything is frozen; it is never skipped. One that
@@ -823,6 +824,33 @@ its Relay doesn't know yet which volumes its Apps use or a volume it mounts
 is missing, so its backup never leaves data out without saying; the answer
 lists every backup it started.
 
+## Registry logins
+
+`/registry-logins` lists, saves, changes and deletes the logins of the
+Registries page, through the operations it runs (`registryLogin.create`,
+`.update` and `.delete`), so the same people may do each. `list` answers the
+logins the caller may use, on read-only links too, and never a password. A
+password's schema checks nothing, since a refusal would quote it: Hearth
+checks it and says only what is wrong. `PATCH` keeps what it isn't sent, and
+a change of username takes a password with it. Changing and deleting answer
+`detachedApps`, how many Apps stopped using the login.
+
+Both App creation endpoints take `registryLogins`, the IDs of the logins the
+App pulls with. `PATCH /instances/:id/config` takes it too, replacing the ones
+it uses in the same save as the rest (`app.config.update`), so a refusal of
+either changes neither. The configuration answers `registryLogins` as null to a caller who
+can't configure the App. The CLI never picks a login by itself, as the form
+does for a typed image.
+
+## Saved variables
+
+`GET /variables` lists the saved variables in the authenticated user's
+`valueCatalog`, including on read-only links. It returns only the name,
+ID, scope, notes and `{{ var.NAME }}` reference. It never reads the encrypted
+value. The reference asks for an input. Pass the selected ID with
+`--shared-variable NAME=ID` at App creation to approve it. App-scoped
+variables stay with their own App.
+
 ## Groups
 
 Groups (`/groups`) are listed as New Backup lists them
@@ -862,4 +890,4 @@ anything changes. An instance's `info` names the group it is in.
    operation. An exception goes in `readOnlyCliEndpoints` or
    `cliEndpointsNotOperations` with its reason. An endpoint that deletes
    an instance goes in `confirmedCliDeletions`, and must reach the same
-   name-and-password check the pages' deletions do.
+   name and deletion policy checks the pages' deletions do.

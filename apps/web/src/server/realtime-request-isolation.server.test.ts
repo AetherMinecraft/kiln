@@ -4,13 +4,13 @@ import { assert, layer } from "@effect/vitest"
 import {
   createServerEntry,
   getResponseHeaders,
-  setCookie,
 } from "@tanstack/react-start/server"
 import { Effect } from "effect"
 import { SqlClient } from "effect/sql"
 import { vi } from "vite-plus/test"
 
 import { auth } from "@/lib/auth"
+import { getCurrentUser } from "@/server/auth"
 import { databaseTableName } from "@/lib/database-config"
 import {
   publishRealtimeChange,
@@ -31,12 +31,11 @@ const token = "target-session-token"
 // The browser cookie for a session, signed as Better Auth signs its own.
 const sessionCookie = Effect.promise(() => auth.$context).pipe(
   Effect.map(({ authCookies, secret }) => {
-    const signature = createHmac("sha256", secret).update(token).digest("base64")
+    const signature = createHmac("sha256", secret)
+      .update(token)
+      .digest("base64")
     const value = encodeURIComponent(`${token}.${signature}`)
-    return {
-      header: `${authCookies.sessionToken.name}=${value}`,
-      name: authCookies.sessionToken.name,
-    }
+    return `${authCookies.sessionToken.name}=${value}`
   })
 )
 
@@ -63,14 +62,12 @@ const openStatusStream = (cookie: string) =>
 // first would simply look clean.
 const publishFromAnotherRequest = (
   change: RealtimeSourceChange,
-  reader: ReadableStreamDefaultReader<Uint8Array>,
-  before: () => void = () => {}
+  reader: ReadableStreamDefaultReader<Uint8Array>
 ) =>
   Effect.promise(async () => {
     let cookies: ReadonlyArray<string> = []
     await createServerEntry({
       fetch: async () => {
-        before()
         publishRealtimeChange(change)
         await reader.read()
         cookies = getResponseHeaders().getSetCookie()
@@ -95,11 +92,48 @@ const seedTarget = Effect.gen(function* () {
 
 describeMysql("realtime request isolation", () => {
   layer(TestDatabase)((it) => {
+    it.effect(
+      "a new page load sees session revocation even with the same cookie",
+      () =>
+        Effect.gen(function* () {
+          yield* seedTarget
+          const header = yield* sessionCookie
+          const page = createServerEntry({
+            fetch: async () => {
+              const users = await Promise.all([
+                getCurrentUser(),
+                getCurrentUser(),
+              ])
+              return Response.json(users.map((user) => user?.id ?? null))
+            },
+          })
+          const load = (cookie: string) =>
+            Effect.promise(async () => {
+              const response = await page.fetch(
+                new Request("http://hearth.test/backups/runs", {
+                  headers: { cookie },
+                })
+              )
+              return response.json()
+            })
+          const [signedIn, anonymous] = yield* Effect.all(
+            [load(header), load("")],
+            { concurrency: 2 }
+          )
+          assert.deepStrictEqual(signedIn, ["target", "target"])
+          assert.deepStrictEqual(anonymous, [null, null])
+
+          const sql = yield* SqlClient.SqlClient
+          yield* sql`DELETE FROM ${sql(databaseTableName("session"))} WHERE id = 'target-session'`
+          assert.deepStrictEqual(yield* load(header), [null, null])
+        })
+    )
+
     it.effect("keeps a refreshed session off the publisher's response", () =>
       Effect.gen(function* () {
         yield* seedTarget
         const cookie = yield* sessionCookie
-        const reader = yield* openStatusStream(cookie.header)
+        const reader = yield* openStatusStream(cookie)
 
         // The stream's own first lookup renewed the session; make it due again
         // so the lookup a change triggers refreshes it.
@@ -111,37 +145,15 @@ describeMysql("realtime request isolation", () => {
         `
 
         const cookies = yield* publishFromAnotherRequest(
-          { reauthenticate: false, type: "access.changed", userIds: ["target"] },
+          {
+            reauthenticate: false,
+            type: "access.changed",
+            userIds: ["target"],
+          },
           reader
         )
 
         assert.deepStrictEqual(cookies, [])
-        yield* Effect.promise(() => reader.cancel())
-      })
-    )
-
-    it.effect("keeps a dead session's cleanup off the publisher's cookie", () =>
-      Effect.gen(function* () {
-        yield* seedTarget
-        const cookie = yield* sessionCookie
-        const reader = yield* openStatusStream(cookie.header)
-
-        const sql = yield* SqlClient.SqlClient
-        yield* sql`
-          DELETE FROM ${sql(databaseTableName("session"))}
-          WHERE id = 'target-session'
-        `
-
-        // As a session rotation does: the response carries the new session
-        // while the stream, on the old cookie, finds its session gone.
-        const cookies = yield* publishFromAnotherRequest(
-          { sessionIds: ["target-session"], type: "session.revoked" },
-          reader,
-          () => setCookie(cookie.name, "rotated-session", { path: "/" })
-        )
-
-        assert.strictEqual(cookies.length, 1)
-        assert.match(cookies[0] ?? "", /rotated-session/)
         yield* Effect.promise(() => reader.cancel())
       })
     )

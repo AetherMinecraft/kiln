@@ -13,6 +13,13 @@ import {
 
 export const RELAY_OWNER_LABEL = "kiln.relay.owner"
 
+/** Narrow Docker listings before reading labels. Check Relay ownership too. */
+export function appFilters(appId: string) {
+  return {
+    label: ["kiln.resource.kind=app", `kiln.app.id=${physicalKey(appId)}`],
+  }
+}
+
 export interface RelayResourceNames {
   // The name an app's service answers to on its network, which routes and
   // connections reach it by. An App from before 12-character IDs keeps the
@@ -34,6 +41,8 @@ export interface RelayResourceNames {
   limboContainer: string
   relayEdgeAlias: string
   relayEdgeNetwork: string
+  /** The collector that sends logs to the log drain (log-drain.ts). */
+  logDrain: string
   /** Retired: removed as the Relay starts, if still there. */
   tailscaleContainer: string
   tunnelContainer(stackId: string): string
@@ -70,6 +79,7 @@ export function relayResourceNames(
     instanceContainer: (instanceId) =>
       name(`kiln-${physicalShortKey(instanceId)}`),
     limboContainer: name("kiln-limbo"),
+    logDrain: name("kiln-log-drain"),
     relayEdgeAlias: "kiln-relay",
     relayEdgeNetwork: name("kiln-relay-edge"),
     tailscaleContainer: name("kiln-tailscale"),

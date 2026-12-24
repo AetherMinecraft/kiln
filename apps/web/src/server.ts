@@ -1,3 +1,6 @@
+// Load metadata before the dynamic Hearth import. In production the X.509
+// dependency can run before the certificate module that imports it.
+import "reflect-metadata"
 import { loadKilnSettings } from "./effect/kiln-settings"
 import { migrateDatabase } from "./effect/migrations"
 import { checkHearthSettings } from "./lib/settings"
@@ -14,5 +17,6 @@ await loadKilnSettings()
 const hearth = await import("./hearth")
 
 export const handleUpgrade = hearth.handleUpgrade
+export const prepareShutdown = hearth.prepareShutdown
 export const shutdownHearth = hearth.shutdownHearth
 export default hearth.default

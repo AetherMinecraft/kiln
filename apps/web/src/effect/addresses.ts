@@ -284,19 +284,6 @@ export const loadWebHostnameEffect = Effect.fn("webHostnames.load")(function* (
   return row && usedByWeb(row) ? forWebRoutes(row) : null
 })
 
-export const loadWebHostnameByNameEffect = Effect.fn("webHostnames.byName")(
-  function* (hostname: string) {
-    const database = yield* Database
-    const [found] = yield* database.queryRows<AddressRow>(
-      "webHostnames.byName",
-      `${addressSelect} WHERE hostname = ? LIMIT 1`,
-      [hostname]
-    )
-    const row = found ? address(found) : null
-    return row && usedByWeb(row) ? forWebRoutes(row) : null
-  }
-)
-
 /** The hostnames an instance's web routes may answer on, generated first. */
 export const listResourceWebHostnamesEffect = Effect.fn(
   "webHostnames.resource"
@@ -390,16 +377,18 @@ export const insertWebHostnameEffect = Effect.fn("addresses.insert")(function* (
               WHERE domain = ? AND provider = 'manual'
               LOCK IN SHARE MODE`
           : `SELECT 1 FROM ${databaseTable("domain_integration")}
-              WHERE id = ?
+              WHERE id = ? AND JSON_CONTAINS(zones, JSON_OBJECT('id', ?))
               LOCK IN SHARE MODE`,
-        [input.connectionId ?? input.vanityDomain ?? ""]
+        input.connectionId === null
+          ? [input.vanityDomain ?? ""]
+          : [input.connectionId, input.zoneId]
       )
       if (holders.length === 0) {
         return yield* StateConflictError.make({
           message:
             input.connectionId === null
               ? `${input.vanityDomain} is no longer a domain in Kiln`
-              : "The Cloudflare connection for this hostname was removed",
+              : "The Cloudflare connection for this hostname changed. Refresh its zones in Domains and reconnect if prompted.",
         })
       }
       yield* claimHostnamesEffect(input, [input.hostname])

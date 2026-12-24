@@ -2,6 +2,7 @@ import type { RelayInstance } from "@workspace/contracts"
 import { Effect, Option, Schema } from "effect"
 import type { RowDataPacket } from "mysql2/promise"
 
+import { documentRead } from "@/effect/document-reads"
 import { Database } from "@/effect/database"
 import { databaseTable } from "@/lib/database-config"
 
@@ -65,9 +66,10 @@ const decodeMetadata = Schema.decodeUnknownOption(MetadataJson)
  * records from before the directory existed stay hidden until a snapshot
  * fills them in, since nothing identifies their kind yet.
  */
-export const listInstanceDirectoryEffect = Effect.fn(
-  "instances.directory.list"
-)(function* () {
+const loadDirectory = Effect.fn("instances.directory.list")(function* (
+  ids?: readonly string[]
+) {
+  if (ids?.length === 0) return []
   const database = yield* Database
   const rows = yield* database.queryRows<DirectoryRow>(
     "instances.directory.list",
@@ -75,7 +77,9 @@ export const listInstanceDirectoryEffect = Effect.fn(
             CAST(directory_metadata AS CHAR) AS metadata
        FROM ${databaseTable("instance")}
       WHERE directory_metadata IS NOT NULL
-      ORDER BY created_at, instance_id`
+        ${ids ? `AND instance_id IN (${ids.map(() => "?").join(", ")})` : ""}
+      ORDER BY created_at, instance_id`,
+    ids ? [...ids] : []
   )
   return rows.flatMap((row) => {
     // One unreadable record must not hide every other game server.
@@ -92,3 +96,19 @@ export const listInstanceDirectoryEffect = Effect.fn(
     ]
   })
 })
+
+const fullDirectory = documentRead(loadDirectory())
+
+export const listInstanceDirectoryEffect = (ids?: readonly string[]) =>
+  ids ? loadDirectory(ids) : fullDirectory
+
+// Current records for selecting instances in a transaction. Reservations
+// outlive deleted instances. A tunnel has no single host.
+export const resourceDirectorySql = () => `
+  SELECT instance_id id, COALESCE(display_name,source_name,instance_id) name, 'instance' kind, relay_id relayId, owner_id ownerId FROM ${databaseTable("instance")}
+  UNION ALL SELECT app_id,name,'app',relay_id,owner_id FROM ${databaseTable("app")}
+  UNION ALL SELECT database_id,name,'database',relay_id,owner_id FROM ${databaseTable("database")}`
+
+export const instanceDirectorySql = () => `${resourceDirectorySql()}
+  UNION ALL SELECT id,name,'relay',id,created_by FROM ${databaseTable("relay")}
+  UNION ALL SELECT id,name,'tunnel',NULL,owner_id FROM ${databaseTable("tunnel")}`

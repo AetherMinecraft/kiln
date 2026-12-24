@@ -103,6 +103,7 @@ export const hearthSettings = {
       )
     )
   ),
+  profileSigningFile: optional(text("KILN_PROFILE_SIGNING_FILE")),
   // Ignored unless it's an http or https address; see `webUrl`.
   marketingUrl: optional(text("KILN_MARKETING_URL")),
   publicUrl: optional(
@@ -168,6 +169,12 @@ export const hearthSettings = {
   }).pipe(Config.withDefault(30)),
   resendApiKey: optional(secret("RESEND_API_KEY", { trim: true })),
   resendFromEmail: optional(text("RESEND_FROM_EMAIL")),
+  smtpHost: optional(text("SMTP_HOST")),
+  smtpPort: port("SMTP_PORT").pipe(Config.withDefault(587)),
+  smtpUsername: optional(text("SMTP_USERNAME")),
+  smtpPassword: optional(secret("SMTP_PASSWORD")),
+  smtpFromEmail: optional(text("SMTP_FROM_EMAIL")),
+  heartbeatUrl: optional(secret("KILN_HEARTBEAT_URL", { trim: true })),
   superUserEmail: optional(text("KILN_SUPER_USER_EMAIL")),
   superUserPassword: optional(secret("KILN_SUPER_USER_PASSWORD")),
   setupToken: optional(secret("KILN_SETUP_TOKEN", { trim: true })),

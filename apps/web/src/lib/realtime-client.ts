@@ -1,8 +1,9 @@
-import type { QueryClient } from "@tanstack/react-query"
+import type { QueryClient, QueryKey } from "@tanstack/react-query"
 import { Result } from "effect"
 import type { RelayInstance } from "@workspace/contracts"
 
-import type { RelayInstancesCollection } from "@/lib/collections/relay-instances"
+import { forkPromise } from "@/effect/promise"
+import { refreshActivity } from "@/lib/activity-cache"
 import {
   invalidateNameDependentBackupRuns,
   refreshHearthRealtimeTopics,
@@ -36,7 +37,6 @@ import type { UpdateEligibility, UpdateOverview } from "@/server/updates"
 
 export interface ApplyRealtimeEventInput {
   event: Exclude<RealtimeClientEvent, { type: "relay.invalidate" | "reset" }>
-  instances: RelayInstancesCollection
   queryClient: QueryClient
   refreshTopics?: (
     topics: ReadonlyArray<(typeof hearthRealtimeTopics)[number]>,
@@ -45,7 +45,7 @@ export interface ApplyRealtimeEventInput {
 }
 
 function applyRealtimeEvent(input: ApplyRealtimeEventInput): void {
-  const { event, instances, queryClient, refreshTopics } = input
+  const { event, queryClient, refreshTopics } = input
   if (event.type === "collections.invalidate") {
     void (
       refreshTopics?.(event.topics, event.scope) ??
@@ -112,10 +112,8 @@ function applyRealtimeEvent(input: ApplyRealtimeEventInput): void {
     const snapshot = queryClient.getQueryData<RelayFleetSnapshot>(
       queryKeys.relay.snapshot
     )
-    // The fleet collection follows this Query, as for every other fleet
-    // write. A direct collection write would stop it following later Query
-    // updates, such as stream recovery. With no fleet loaded there is
-    // nothing to patch; its first reader fetches it fresh.
+    // With no fleet loaded there is nothing to patch; its first reader
+    // fetches it fresh.
     queryClient.setQueryData<Array<FleetInstance>>(
       queryKeys.relay.instances,
       (current) => {
@@ -148,32 +146,33 @@ function applyRealtimeEvent(input: ApplyRealtimeEventInput): void {
       status: event.status,
       updating: event.updating ?? false,
     })
+    void queryClient.invalidateQueries({
+      queryKey: queryKeys.relayControlDial(event.relayId),
+    })
     refreshUpdatesForReachability(queryClient, event)
+    // One that's back has what it recorded while it was away, and what lists
+    // that were loaded meanwhile are without.
+    if (event.status === "connected") {
+      forkPromise(
+        () => refreshActivity(queryClient),
+        (cause) => {
+          console.warn("[Kiln activity] Could not read a Relay that's back", {
+            cause,
+          })
+        }
+      )
+    }
     // Every observation on this Relay depends on its reachability.
     void recheckInstanceObservations(queryClient, {
       predicate: ({ queryKey }) =>
         queryKey[0] === "instance-inventory" && queryKey[2] === event.relayId,
     })
-    if (!instances.isReady()) {
-      const snapshot = queryClient.getQueryData<RelayFleetSnapshot>(
-        queryKeys.relay.snapshot
-      )
-      queryClient.setQueryData<Array<FleetInstance>>(
-        queryKeys.relay.instances,
-        snapshot?.instances
-      )
-      return
-    }
+    const snapshot = queryClient.getQueryData<RelayFleetSnapshot>(
+      queryKeys.relay.snapshot
+    )
     queryClient.setQueryData<Array<FleetInstance>>(
       queryKeys.relay.instances,
-      (current) =>
-        current?.some((instance) => relayStatusChanged(instance, event))
-          ? current.map((instance) =>
-              relayStatusChanged(instance, event)
-                ? withRelayStatus(instance, event)
-                : instance
-            )
-          : current
+      snapshot?.instances
     )
   }
 }
@@ -249,7 +248,10 @@ function refreshUpdatesForReachability(
     shown.reachable &&
     (inspected === undefined || inspected.pending || inspected.reachable)
   if (reachable === (event.status === "connected")) return
-  void queryClient.invalidateQueries({ exact: true, queryKey: queryKeys.updates })
+  void queryClient.invalidateQueries({
+    exact: true,
+    queryKey: queryKeys.updates,
+  })
   void queryClient.invalidateQueries({
     exact: true,
     queryKey: queryKeys.updateEligibility,
@@ -407,7 +409,8 @@ export function applyDeletedInstance(
 
 export function applyRecoveredRelayConnection(
   queryClient: QueryClient,
-  connection: RelayConnection
+  connection: RelayConnection,
+  options?: RecheckPushedStateOptions
 ): Promise<void> {
   const snapshot =
     connection.status === "connected" || connection.status === "unreachable"
@@ -423,7 +426,7 @@ export function applyRecoveredRelayConnection(
   queryClient.setQueryData(queryKeys.relay.instances, snapshot.instances)
   queryClient.setQueryData(queryKeys.relay.snapshot, snapshot)
   queryClient.setQueryData(queryKeys.relay.connection, connection)
-  recheckPushedState(queryClient)
+  recheckPushedState(queryClient, options)
   return cancellation
 }
 
@@ -431,12 +434,7 @@ export function applyRecoveredRelayConnection(
  * Whether anything on this page holds, reads, or is loading the fleet
  * snapshot. Stream recovery only needs a fresh fleet when it does.
  */
-export function fleetCacheInUse(
-  queryClient: QueryClient,
-  instances: RelayInstancesCollection
-): boolean {
-  if (instances.status !== "idle" && instances.status !== "cleaned-up")
-    return true
+export function fleetCacheInUse(queryClient: QueryClient): boolean {
   return [
     queryKeys.relay.connection,
     queryKeys.relay.snapshot,
@@ -459,11 +457,9 @@ export function fleetCacheInUse(
  */
 export function fleetEventNeedsRecovery(
   queryClient: QueryClient,
-  instances: RelayInstancesCollection,
   event: Exclude<RealtimeClientEvent, { type: "relay.invalidate" | "reset" }>
 ): boolean {
   if (event.type === "collections.invalidate") return false
-  if (instances.status === "loading") return true
   return [
     queryKeys.relay.connection,
     queryKeys.relay.snapshot,
@@ -478,11 +474,25 @@ export function fleetEventNeedsRecovery(
   })
 }
 
+export interface RecheckPushedStateOptions {
+  /**
+   * False when the stream follows the server render with no change in
+   * between. Relay reachability and every observation were read after that
+   * render, and the stream pushes each later change, so they are already
+   * current.
+   */
+  observations?: boolean
+}
+
 /**
  * Game server and Relay state refreshes only on pushed changes, and stream
  * recovery means some may have been missed. Recheck what is mounted.
  */
-export function recheckPushedState(queryClient: QueryClient): void {
+export function recheckPushedState(
+  queryClient: QueryClient,
+  { observations = true }: RecheckPushedStateOptions = {}
+): void {
+  if (!observations) return
   recordReachabilityGap(queryClient)
   void queryClient.invalidateQueries({
     queryKey: queryKeys.relay.reachability,
@@ -510,6 +520,30 @@ export function recheckRelayProxyState(queryClient: QueryClient): void {
     predicate: ({ queryKey }) =>
       queryKey.length === 2 && queryKey[0] === "web-routes",
   })
+}
+
+/**
+ * Whether stream recovery rereads this query itself: the fleet, from one
+ * authoritative read that later events replay over, game server pages, and
+ * the pushed state and proxy reads it rechecks.
+ */
+export function rereadByStreamRecovery(queryKey: QueryKey): boolean {
+  const startsWith = (prefix: QueryKey, exact = false) =>
+    (exact
+      ? queryKey.length === prefix.length
+      : queryKey.length >= prefix.length) &&
+    prefix.every((part, index) => queryKey[index] === part)
+  return (
+    startsWith(queryKeys.relay.connection, true) ||
+    startsWith(queryKeys.relay.snapshot, true) ||
+    startsWith(queryKeys.relay.instances, true) ||
+    startsWith(queryKeys.relay.reachability, true) ||
+    startsWith(queryKeys.relay.servers) ||
+    startsWith(instanceInventoryScope({ kind: "server" })) ||
+    startsWith(instanceInventoryScope({ kind: "relay" })) ||
+    startsWith(queryKeys.relayProxyModes, true) ||
+    (queryKey.length === 2 && queryKey[0] === "web-routes")
+  )
 }
 
 function applyRealtimeRelayStatus(

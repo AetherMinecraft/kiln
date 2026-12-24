@@ -1,4 +1,7 @@
-import { instanceKind, type ResourceType } from "@workspace/contracts"
+import {
+  instanceKind,
+  type ResourceType,
+} from "@workspace/contracts/instance-kind"
 import * as React from "react"
 import { useQuery } from "@tanstack/react-query"
 import { useNavigate } from "@tanstack/react-router"
@@ -115,6 +118,12 @@ const InfoRailGroupCard = React.memo(function InfoRailGroupCard({
   return <InstanceGroupRailCard canGroup={canGroup} instance={instance} />
 })
 
+const alertKinds = [
+  "instance.unhealthy",
+  "instance.deploy-failed",
+  "instance.backup-failed",
+] as const satisfies ReadonlyArray<NotificationKind>
+
 // What this person can hear about it depends on what they can do with it.
 const InfoRailNotifications = React.memo(function InfoRailNotifications({
   resource,
@@ -132,6 +141,13 @@ const InfoRailNotifications = React.memo(function InfoRailNotifications({
     // An update is told to whoever may take it.
     if (kind === "instance")
       return [
+        ...(canAccessInstancePermission(
+          capabilities,
+          { id, relayId },
+          "instance.read"
+        )
+          ? alertKinds
+          : []),
         ...(canAccessInstancePermission(
           capabilities,
           { id, relayId },
@@ -153,7 +169,7 @@ const InfoRailNotifications = React.memo(function InfoRailNotifications({
         { id, relayId },
         "database.read"
       )
-        ? (["resource.disk-limit"] as const)
+        ? ([...alertKinds, "resource.disk-limit"] as const)
         : []),
       ...(canAccessDatabasePermission(
         capabilities,
@@ -288,9 +304,11 @@ const InfoRailOwner = React.memo(function InfoRailOwner({
 // The Relay the instance runs on, with its ID to copy. It opens the Relay for
 // those who manage it; others see just the name the instance reports.
 export function InfoRailRelayLink({
+  linked = true,
   name,
   relayId,
 }: {
+  linked?: boolean
   name: string
   relayId: string
 }) {
@@ -303,7 +321,7 @@ export function InfoRailRelayLink({
   )
   const { data } = useQuery({ ...relaysQueryOptions(), select })
   const copyId = <CopyRelayIdButton relayId={relayId} />
-  if (!data) {
+  if (!linked || !data) {
     return (
       <InfoRailRow action={copyId} leading={<RelayKindIcon />}>
         {name}
@@ -432,8 +450,10 @@ type BackupsResource =
 
 // Opens the instance's backups on the Backups page, with how many it keeps.
 export function InfoRailBackupsLink({
+  linked = true,
   resource,
 }: {
+  linked?: boolean
   resource: BackupsResource
 }) {
   const { id, kind, relayId } = resource
@@ -459,6 +479,16 @@ export function InfoRailBackupsLink({
     select,
   })
   if (!canReadBackups) return null
+  if (!linked) {
+    return (
+      <InfoRailRow
+        leading={<Archive />}
+        detail={<BackupCount resource={resource} />}
+      >
+        Backups
+      </InfoRailRow>
+    )
+  }
   return (
     <InfoRailLink
       to="/backups/runs"

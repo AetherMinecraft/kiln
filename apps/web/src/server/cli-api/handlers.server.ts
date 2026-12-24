@@ -1,7 +1,17 @@
+import { hearthRootEffect } from "@/effect/tunnel-https"
+import {
+  connectTunnelOperation,
+  tunnelConnectionSchema,
+} from "@/server/tunnels.server"
+import { changeTags, listTags } from "@/server/tags.server"
+import { invalidTag } from "@/server/tag-membership.server"
+import { tagChange } from "@/lib/tags"
+import { aliasNotice, savedVariables } from "@/server/value-catalog.server"
 import { createHash, randomUUID } from "node:crypto"
 
 import {
   CliApi,
+  appTailscaleMemberId,
   CliBrickId,
   CliConflict,
   CliForbidden,
@@ -24,7 +34,9 @@ import {
   relayFileSyncPrepareSchema,
   relayFileSyncActivateSchema,
   relayFileSyncCleanupSchema,
+  describeHealthCheck,
   relaySaveFileInputSchema,
+  writtenHealthCheck,
   ResourceKind,
   scopeType,
   instanceKind,
@@ -78,6 +90,10 @@ import {
   findResourceMigrationEffect,
   type ResourceMigrationView,
 } from "@/lib/resource-migrations.server"
+import {
+  createRegistryLoginSchema,
+  updateRegistryLoginSchema,
+} from "@/lib/registry-logins"
 import { revokeCliCredentialOperation } from "@/server/account-access.server"
 import { createAppFor } from "@/server/app-create.server"
 import {
@@ -92,7 +108,7 @@ import {
   changedAppEnvironment,
   getAppConfigHandler,
 } from "@/server/app-access"
-import { createAppInputSchema } from "@/server/apps"
+import { createAppInputSchema } from "@/server/app-inputs.server"
 import { containerPath } from "@/server/app-mounts.server"
 import {
   downloadFileForCli,
@@ -104,7 +120,7 @@ import { appMountChangesSchema } from "@/lib/app-mount-changes"
 import type { AppStorageMount } from "@/lib/app-storage"
 import type { AuthenticatedUser } from "@/lib/auth-session"
 import type { BackupRunsQuery } from "@/lib/backup-runs"
-import { getActivityForUser } from "@/server/activity-data.server"
+import { listLatestActivity } from "@/server/activity-data.server"
 import {
   backUpTargets,
   downloadBackup,
@@ -114,6 +130,7 @@ import {
   restoreResource,
   syncBackups,
 } from "@/server/backup-operations.server"
+import { hearOfBackupsEffect } from "@/server/backup-runs.server"
 import { appBackupTargetsNow } from "@/server/app-backups.server"
 import { readBackupTargets } from "@/server/backup-targets.server"
 import {
@@ -123,7 +140,7 @@ import {
 import {
   hearthCreateInstanceInputSchema,
   hearthUpdateInstanceStartupInputSchema,
-} from "@/server/bricks"
+} from "@/server/brick-inputs.server"
 import {
   changeInstanceStartup,
   createGameServerFor,
@@ -136,7 +153,7 @@ import {
   importDatabaseInputSchema,
 } from "@/server/database-dumps.server"
 import { changeDatabaseData } from "@/server/database-data.server"
-import { createDatabaseInputSchema } from "@/server/databases"
+import { createDatabaseInputSchema } from "@/server/database-inputs.server"
 import {
   changeFiles,
   saveFile,
@@ -158,7 +175,7 @@ import {
   installableBrickSource,
   installableBricksFor,
 } from "@/server/installable-bricks.server"
-import { createKilnFileAppInputSchema } from "@/server/kiln-file"
+import { createKilnFileAppInputSchema } from "@/server/kiln-file-inputs.server"
 import {
   followAppKilnFile,
   unfollowAppKilnFile,
@@ -237,6 +254,7 @@ import {
   createVolume,
   deleteVolumeFor,
   relayVolumesFor,
+  relayVolumeNamesFor,
   renameVolume,
 } from "@/server/relay-volumes.server"
 import {
@@ -246,6 +264,13 @@ import {
   relayAddressDetails,
 } from "@/server/relay-snapshots.server"
 import { relayCapacityFor } from "@/server/relay-capacity.server"
+import {
+  appRegistryLoginsFor,
+  createRegistryLogin,
+  deleteRegistryLogin,
+  listRegistryLoginsFor,
+  updateRegistryLogin,
+} from "@/server/registry-logins.server"
 import { requestMove } from "@/server/resource-migrations.server"
 
 import { cliRefusal, refusals } from "./errors.server"
@@ -612,6 +637,7 @@ const relays = HttpApiBuilder.group(CliApi, "relays", (handlers) =>
           installation: joinInstallation(view),
           joinId: view.id,
           name: payload.name?.trim() || (view.intent?.name ?? null),
+          uptimeChecks: view.intent?.uptimeChecks,
         })
         return cliJoin(confirmed)
       }).pipe(joinRefusals, refusals)
@@ -719,17 +745,109 @@ const limitsOf = (answer: InstanceLimitsAnswer) => {
 
 const instances = HttpApiBuilder.group(CliApi, "instances", (handlers) =>
   handlers
-    .handle("list", ({ query }) =>
-      person.pipe(
-        Effect.flatMap((user) =>
-          readInstanceList(user, {
-            ...(query.kind ? { kind: query.kind } : {}),
-            ...(query.relay ? { relayId: query.relay } : {}),
+    .handle("tags", () =>
+      Effect.gen(function* () {
+        const { tags } = yield* listTags(yield* person)
+        return {
+          tags: tags.map((t) => ({
+            id: t.id,
+            name: t.name,
+            members: t.members.map((m) => m.instanceId),
+          })),
+        }
+      }).pipe(refusals)
+    )
+    .handle("tag", ({ payload }) =>
+      Effect.gen(function* () {
+        const user = yield* person
+        if (!isPlatformAdmin(user))
+          return yield* new CliForbidden({
+            message: "Only platform administrators can change tags.",
+            retryable: false,
           })
-        ),
-        Effect.map((rows) => ({ instances: rows })),
-        refusals
-      )
+        const { action, name, instances } = payload
+        const tag =
+          action === "create"
+            ? undefined
+            : (yield* listTags(user)).tags.find(
+                (t) => t.name.toLowerCase() === name.trim().toLowerCase()
+              )
+        if (action !== "create" && !tag)
+          return yield* invalidTag("Tag not found.")
+        const input = tagChange.safeParse(
+          tag
+            ? {
+                action: "assign",
+                subjects: instances,
+                add: action === "add" ? [tag.id] : [],
+                remove: action === "remove" ? [tag.id] : [],
+              }
+            : { action, name }
+        )
+        if (!input.success)
+          return yield* invalidTag(
+            input.error.issues[0]?.message ?? "Invalid tag."
+          )
+        return yield* operationFor(changeTags, input.data)
+      }).pipe(refusals)
+    )
+    .handle("list", ({ query }) =>
+      Effect.gen(function* () {
+        const user = yield* person
+        const rows = yield* readInstanceList(user, {
+          ...(query.kind ? { kind: query.kind } : {}),
+          ...(query.relay ? { relayId: query.relay } : {}),
+        })
+        if (query.tag === undefined) return { instances: rows }
+        const name = query.tag.trim().toLowerCase()
+        const tag = (yield* listTags(user)).tags.find(
+          (t) => t.name.toLowerCase() === name
+        )
+        const ids = new Set(tag ? tag.members.map((m) => m.instanceId) : [])
+        return { instances: rows.filter((r) => ids.has(r.id)) }
+      }).pipe(refusals)
+    )
+    .handle("tunnelCa", ({ params }) =>
+      Effect.gen(function* () {
+        const target = yield* located(params.id)
+        if (target.kind !== "tunnel")
+          return yield* lacks(target, (s) => s + " has no tunnel CA")
+        const certificate = yield* hearthRootEffect()
+        if (!certificate)
+          return yield* new CliInvalid({
+            message:
+              "Connect the first private HTTPS App on this Hearth to create its root.",
+            retryable: false,
+          })
+        return { certificate }
+      }).pipe(refusals)
+    )
+    .handle("tunnelHttps", ({ params, payload }) =>
+      Effect.gen(function* () {
+        const target = yield* located(params.id)
+        if (target.kind !== "tunnel")
+          return yield* lacks(target, (s) => s + " cannot act as a tunnel")
+        const app = yield* anApp(
+          payload.appId,
+          (s) => s + " cannot serve private HTTPS"
+        )
+        const [label, ...suffix] = payload.hostname.toLowerCase().split(".")
+        const input = yield* validated(tunnelConnectionSchema, {
+          tunnelId: target.id,
+          relayId: app.relayId,
+          connected: true,
+          memberId: appTailscaleMemberId(app.appId, payload.service ?? "app"),
+          httpsPort: payload.port,
+          label,
+          domain: suffix.join("."),
+        })
+        const view = yield* operationFor(connectTunnelOperation, input)
+        const tunnel = view.tunnels.find((t) => t.id === target.id)
+        return {
+          hostname: payload.hostname.toLowerCase(),
+          pending: !tunnel || Object.keys(tunnel.dnsPending).length > 0,
+        }
+      }).pipe(refusals)
     )
     .handle("info", ({ params, query }) =>
       asker.pipe(
@@ -995,6 +1113,7 @@ const servers = HttpApiBuilder.group(CliApi, "servers", (handlers) =>
           payload.relayId
         )
         const input = yield* validated(hearthCreateInstanceInputSchema, {
+          alias: payload.alias,
           idempotencyKey: payload.idempotencyKey,
           ...(payload.limits ? { limits: payload.limits } : {}),
           name: payload.name,
@@ -1008,6 +1127,8 @@ const servers = HttpApiBuilder.group(CliApi, "servers", (handlers) =>
           createGameServerFor(who, input)
         )
         return {
+          ...(yield* aliasNotice(who.user, server.id)),
+          ...(server.tagWarning && { tagWarning: server.tagWarning }),
           id: server.id,
           name: server.name,
           relayId: payload.relayId,
@@ -1149,6 +1270,73 @@ const sources = HttpApiBuilder.group(CliApi, "sources", (handlers) =>
     )
 )
 
+// A saved login, by its ID, as the caller sees it.
+const registryLoginOf = (id: string) =>
+  person.pipe(
+    Effect.flatMap(listRegistryLoginsFor),
+    Effect.flatMap((logins) => {
+      const login = logins.find((candidate) => candidate.id === id)
+      return login
+        ? Effect.succeed(login)
+        : Effect.fail(
+            new CliNotFound({
+              message: "This registry login no longer exists.",
+              retryable: false,
+            })
+          )
+    })
+  )
+
+const registries = HttpApiBuilder.group(CliApi, "registries", (handlers) =>
+  handlers
+    .handle("list", () =>
+      person.pipe(
+        Effect.flatMap(listRegistryLoginsFor),
+        Effect.map((logins) => ({
+          logins: logins.map((login) => ({
+            id: login.id,
+            name: login.name,
+            registry: login.registry,
+            username: login.username,
+            relays: login.allRelays ? ("all" as const) : login.relayIds,
+            apps: login.appCount,
+            canManage: login.canManage,
+          })),
+        })),
+        refusals
+      )
+    )
+    .handle("add", ({ payload }) =>
+      validated(createRegistryLoginSchema, {
+        ...payload,
+        name: payload.name ?? payload.username.slice(0, 100),
+      }).pipe(
+        Effect.flatMap((input) => operationFor(createRegistryLogin, input)),
+        refusals
+      )
+    )
+    // What isn't sent is left out, to stay as it's saved when the change
+    // takes its turn.
+    .handle("update", ({ params, payload }) =>
+      Effect.gen(function* () {
+        const { id } = yield* registryLoginOf(params.id)
+        const input = yield* validated(updateRegistryLoginSchema, {
+          id,
+          ...payload,
+        })
+        const { detached } = yield* operationFor(updateRegistryLogin, input)
+        return { id, detachedApps: detached }
+      }).pipe(refusals)
+    )
+    .handle("remove", ({ params }) =>
+      Effect.gen(function* () {
+        const { id } = yield* registryLoginOf(params.id)
+        const { detached } = yield* operationFor(deleteRegistryLogin, { id })
+        return { id, detachedApps: detached }
+      }).pipe(refusals)
+    )
+)
+
 // What the CLI is told of a source or a first deployment the App didn't
 // get: a refusal in its own words, anything else only that it failed.
 const failureFor = (failure: unknown, otherwise: string) =>
@@ -1180,15 +1368,18 @@ const appConfigShown = Effect.fnUntraced(function* (app: {
   relayId: string
 }) {
   const user = yield* person
-  const [{ read, source }, deployed] = yield* Effect.all(
+  const [{ read, registryLogins, source }, deployed] = yield* Effect.all(
     [
       promiseEffect(async () => {
         const read = await getAppConfigHandler(user, app)
-        const source =
+        const [source, registryLogins] = await Promise.all([
           read.config.sourceType === "github"
-            ? await readAppGitHubSource(user, app)
-            : null
-        return { read, source }
+            ? readAppGitHubSource(user, app)
+            : null,
+          // Only for those who may configure it, as its environment is.
+          read.environmentHidden ? null : appRegistryLoginsFor(user, app),
+        ])
+        return { read, registryLogins, source }
       }),
       // The saved configuration stays readable when the Relay can't answer.
       observeApp(user, { id: app.appId, relayId: app.relayId }).pipe(
@@ -1205,6 +1396,7 @@ const appConfigShown = Effect.fnUntraced(function* (app: {
   return {
     ...read,
     deployed,
+    registryLogins,
     source,
     runsCompose:
       read.config.sourceType === "compose" || source?.build === "compose",
@@ -1218,10 +1410,12 @@ const appConfigAnswer = ({
   config,
   deployed,
   kilnFile,
+  registryLogins,
   runsCompose,
   source,
 }: AppConfigRead & {
   deployed: CliAppConfig["deployed"]
+  registryLogins: CliAppConfig["registryLogins"]
   runsCompose: boolean
   source: CliAppConfig["source"]
 }): CliAppConfig => ({
@@ -1230,7 +1424,9 @@ const appConfigAnswer = ({
   source,
   image: cliAppImage(config.image)?.image ?? "",
   command: config.command,
-  healthCheck: config.healthcheck?.command ?? null,
+  healthCheck: config.healthcheck
+    ? describeHealthCheck(config.healthcheck)
+    : null,
   ports: config.ports.map(({ containerPort, hostPort, protocol }) => ({
     hostPort,
     containerPort,
@@ -1248,6 +1444,9 @@ const appConfigAnswer = ({
       }
     : null,
   containerSettingsApply: !runsCompose,
+  registryLogins:
+    registryLogins?.map(({ id, name, registry }) => ({ id, name, registry })) ??
+    null,
 })
 
 // Its variables by name, as the page shows them to those who manage it,
@@ -1321,6 +1520,10 @@ const apps = HttpApiBuilder.group(CliApi, "apps", (handlers) =>
                     : { autoDeploy: payload.source.autoDeploy }),
                 }
         const input = yield* validated(createAppInputSchema, {
+          references: payload.references,
+          sharedVariables: payload.sharedVariables,
+          registryLogins: payload.registryLogins,
+          alias: payload.alias,
           brick,
           ...(database ? { database } : {}),
           deploy: payload.deploy,
@@ -1333,6 +1536,8 @@ const apps = HttpApiBuilder.group(CliApi, "apps", (handlers) =>
         const who = yield* caller
         const created = yield* promiseEffect(() => createAppFor(who, input))
         return {
+          ...(yield* aliasNotice(who.user, created.id)),
+          ...(created.tagWarning && { tagWarning: created.tagWarning }),
           id: created.id,
           name: input.name,
           relayId: created.relayId,
@@ -1369,6 +1574,10 @@ const apps = HttpApiBuilder.group(CliApi, "apps", (handlers) =>
     .handle("createFromKilnFile", ({ payload }) =>
       Effect.gen(function* () {
         const input = yield* validated(createKilnFileAppInputSchema, {
+          references: payload.references,
+          variables: payload.sharedVariables,
+          registryLogins: payload.registryLogins,
+          alias: payload.alias,
           ...(payload.autoDeploy === undefined
             ? {}
             : { autoDeploy: payload.autoDeploy }),
@@ -1392,6 +1601,8 @@ const apps = HttpApiBuilder.group(CliApi, "apps", (handlers) =>
           createAppFromKilnFile(who, input)
         )
         return {
+          ...(yield* aliasNotice(who.user, created.id)),
+          ...(created.tagWarning && { tagWarning: created.tagWarning }),
           id: created.id,
           name: input.name,
           relayId: created.relayId,
@@ -1493,12 +1704,16 @@ const apps = HttpApiBuilder.group(CliApi, "apps", (handlers) =>
                 healthcheck:
                   payload.healthCheck === null
                     ? undefined
-                    : { command: payload.healthCheck },
+                    : writtenHealthCheck(payload.healthCheck),
               }),
         })
         // A health check removed is named as one left undefined, which the
         // save spreads over the one saved.
-        yield* operationFor(changeAppConfig, { ...app, config })
+        yield* operationFor(changeAppConfig, {
+          ...app,
+          config,
+          registryLogins: payload.registryLogins,
+        })
         return appConfigAnswer(yield* appConfigShown(app))
       }).pipe(refusals)
     )
@@ -1871,6 +2086,7 @@ const databases = HttpApiBuilder.group(CliApi, "databases", (handlers) =>
           payload.relayId
         )
         const input = yield* validated(createDatabaseInputSchema, {
+          alias: payload.alias,
           brick,
           ...(payload.databaseName === undefined
             ? {}
@@ -1888,6 +2104,8 @@ const databases = HttpApiBuilder.group(CliApi, "databases", (handlers) =>
           createDatabaseFor(who, input)
         )
         return {
+          ...(yield* aliasNotice(who.user, created.id)),
+          ...(created.tagWarning && { tagWarning: created.tagWarning }),
           id: created.id,
           name: created.name,
           relayId: created.relayId,
@@ -2407,6 +2625,7 @@ const backupSummary = (backup: BackupRun) => ({
   createdAt: backup.createdAt,
   completedAt: backup.completedAt,
   reason: backup.reason,
+  ...(backup.startedBy === null ? {} : { startedBy: backup.startedBy }),
   destinations: [
     ...new Set(
       backup.artifacts.map(({ storageId }) =>
@@ -2720,6 +2939,7 @@ const backups = HttpApiBuilder.group(CliApi, "backups", (handlers) =>
     .handle("create", ({ payload }) =>
       Effect.gen(function* () {
         const targets = yield* requestedTargets(payload)
+        yield* hearOfBackupsEffect(targets.map(({ relayId }) => relayId))
         const run = yield* operationFor(backUpTargets, {
           consistency: payload.consistency ?? "live",
           ...(payload.mode ? { mode: payload.mode } : {}),
@@ -2734,6 +2954,7 @@ const backups = HttpApiBuilder.group(CliApi, "backups", (handlers) =>
         return {
           backupId,
           backupIds: run.backupIds,
+          waiting: run.waiting,
           relayAccepted: run.relayAccepted,
         }
       }).pipe(refusals)
@@ -2821,11 +3042,11 @@ const activity = HttpApiBuilder.group(CliApi, "activity", (handlers) =>
   handlers.handle("list", ({ query }) =>
     person.pipe(
       Effect.flatMap((user) =>
-        promiseEffect(() => getActivityForUser(user, { limit: query.limit }))
+        promiseEffect(() => listLatestActivity(user, { limit: query.limit }))
       ),
       // Without the raw event, which is the Relay's own record.
-      Effect.map(({ entries }) => ({
-        entries: entries.slice(0, query.limit).map((entry) => ({
+      Effect.map((items) => ({
+        entries: items.map((entry) => ({
           id: entry.id,
           occurredAt: entry.occurredAt,
           label: entry.label,
@@ -3033,11 +3254,11 @@ const ports = HttpApiBuilder.group(CliApi, "ports", (handlers) =>
     )
 )
 
-type RelayVolumeRead = Awaited<
+type CliVolumeRow = Awaited<
   ReturnType<typeof relayVolumesFor>
 >["volumes"][number]
 
-const cliVolume = (volume: RelayVolumeRead) => ({
+const cliVolume = (volume: CliVolumeRow) => ({
   id: volume.id,
   name: volume.name,
   kind: volume.kind,
@@ -3099,7 +3320,7 @@ const volumesAmong = (id: string) =>
         filesAvailable: boolean
         measuring: boolean
         referencesKnown: boolean
-        volumes: ReadonlyArray<RelayVolumeRead>
+        volumes: ReadonlyArray<CliVolumeRow>
       }> => {
         if (holder.kind !== "relay") {
           return appVolumesFor(user, {
@@ -3151,10 +3372,12 @@ const volumeAmong = (
 
 // One of them, by its ID, or its name where only one has it. A name can
 // look like an ID, so one that's another volume's ID too names neither.
-const namedVolume = (
-  volumes: ReadonlyArray<RelayVolumeRead>,
+const namedVolume = <
+  V extends Pick<CliVolumeRow, "id" | "name" | "dockerName">,
+>(
+  volumes: ReadonlyArray<V>,
   name: string
-): Effect.Effect<RelayVolumeRead, CliNotFound | CliInvalid> => {
+): Effect.Effect<V, CliNotFound | CliInvalid> => {
   const wanted = name.trim()
   const [first, ...others] = volumes.filter(
     (volume) => volume.id === name || volume.name === wanted
@@ -3377,7 +3600,7 @@ const mountSource = (
           return { type: "volume" as const, volumeId: source.volume }
         }
         const { volumes } = yield* promiseEffect(() =>
-          relayVolumesFor(user, app.relayId)
+          relayVolumeNamesFor(user, app.relayId)
         )
         const volume = yield* namedVolume(volumes, source.volume)
         if (volume.id === null) {
@@ -3674,6 +3897,30 @@ const groups = HttpApiBuilder.group(CliApi, "groups", (handlers) =>
     )
 )
 
+const variables = HttpApiBuilder.group(CliApi, "variables", (handlers) =>
+  handlers.handle("list", () =>
+    person.pipe(
+      Effect.flatMap(savedVariables),
+      Effect.map(({ sources }) => ({
+        variables: sources.flatMap((source) =>
+          source.scope
+            ? [
+                {
+                  id: source.id,
+                  name: source.label,
+                  scope: { ...source.scope, label: source.context },
+                  reference: "{{ var." + source.label + " }}",
+                  notes: source.notes ?? null,
+                },
+              ]
+            : []
+        ),
+      })),
+      refusals
+    )
+  )
+)
+
 /** Every endpoint's handler. */
 export const CliApiHandlersLive = Layer.mergeAll(
   account,
@@ -3683,6 +3930,7 @@ export const CliApiHandlersLive = Layer.mergeAll(
   servers,
   bricks,
   sources,
+  registries,
   apps,
   databases,
   logs,
@@ -3693,5 +3941,6 @@ export const CliApiHandlersLive = Layer.mergeAll(
   ports,
   volumes,
   mounts,
+  variables,
   groups
 )

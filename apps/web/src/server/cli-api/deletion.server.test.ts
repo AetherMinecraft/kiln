@@ -1,5 +1,8 @@
+import { seedPolicy } from "@/migrations/0132_security_policies"
+import { randomUUID } from "node:crypto"
 import { assert, layer } from "@effect/vitest"
 import { Effect } from "effect"
+import { TestClock } from "effect/testing"
 import { afterAll, vi } from "vite-plus/test"
 
 import { Database } from "@/effect/database"
@@ -8,8 +11,6 @@ import { disposeAppRuntime } from "@/effect/runtime"
 import { askCliApi, insertCliCredential } from "@/test/cli-api"
 import { TestDatabase, describeMysql } from "@/test/database"
 import {
-  deletionRelay as relay,
-  deletionUntil,
   operationsEnded,
   owner,
   relayId,
@@ -73,76 +74,81 @@ const seed = Effect.gen(function* () {
 const remove = (token: string, body: Record<string, unknown>) =>
   askCliApi(`/instances/${serverId}`, { body, method: "DELETE", token })
 
-const deletions = selectRows<{ backup_id: string | null; status: string }>(
-  "resource_deletion"
-)
-
 describeMysql("deleting an instance from the CLI", () => {
   layer(TestDatabase)((it) => {
     it.effect(
-      "refuses without the server's name and the account password, starting nothing",
+      "only exempts the creating credential while tagged and still enforces stronger rules",
       () =>
         Effect.gen(function* () {
-          const token = yield* seed
-          for (const [body, status] of [
-            // Asked to back it up first, but not where to.
-            [{ confirmation: "Survival", finalBackup: true, password }, 400],
-            [
-              {
-                confirmation: `${relayId}:${serverId}`,
-                finalBackup: false,
-                password,
-              },
-              403,
-            ],
-            [
-              { confirmation: "Survival", finalBackup: false, password: "no" },
-              403,
-            ],
-          ] as const) {
-            const refused = yield* remove(token, body)
-            assert.strictEqual(refused.status, status, refused.text)
-          }
-          assert.deepStrictEqual(relay.changes, [])
-          assert.lengthOf(yield* deletions, 0)
-        }),
-      60_000
-    )
-
-    it.effect(
-      "takes a final backup only when asked, with the permission it takes",
-      () =>
-        Effect.gen(function* () {
-          const token = yield* seed
-          // The owner may delete the server, but not back it up.
-          const database = yield* Database
-          yield* database.execute(
-            "test.withoutBackup",
-            `DELETE FROM kiln_access_selection WHERE selection_key = 'backup.create'`,
-            []
+          const other = yield* seed
+          const creator = yield* insertCliCredential(owner.id)
+          const db = yield* Database
+          yield* db.execute(
+            "test.creator",
+            "UPDATE kiln_instance_id SET creator_credential_id=? WHERE id=?",
+            [creator.id, serverId]
           )
-          const backedUp = yield* remove(token, {
-            confirmation: "Survival",
-            finalBackup: true,
-            password,
-            storageId: null,
-          })
-          assert.strictEqual(backedUp.status, 403, backedUp.text)
-          assert.lengthOf(yield* deletions, 0)
-
-          const deleted = yield* remove(token, {
+          const tag = (yield* selectRows<{ id: string }>("tag"))[0]!.id
+          const addPolicy = (rules: Record<string, unknown>) => {
+            const definition = {
+              id: randomUUID(),
+              revision: 1,
+              name: "Cleanup",
+              target: "tag",
+              subject: tag,
+              deletion: "creator",
+              move: null,
+              access: null,
+              preventDelete: false,
+              finalBackup: false,
+              cliHours: null,
+              ...rules,
+            }
+            return seedPolicy({ ...definition, exclude: [] })
+          }
+          yield* addPolicy({})
+          const request = {
             confirmation: "Survival",
             finalBackup: false,
-            password,
-          })
+            password: "",
+          }
+          assert.strictEqual(
+            (yield* remove(creator.token, request)).status,
+            403
+          )
+          yield* insertRows("tag_member", { tag_id: tag, subject_id: serverId })
+          assert.strictEqual((yield* remove(other, request)).status, 403)
+          assert.strictEqual(
+            (yield* remove(creator.token, {
+              ...request,
+              confirmation: "Other",
+            })).status,
+            403
+          )
+          for (const rules of [
+            { preventDelete: true },
+            { finalBackup: true },
+            { deletion: "password" },
+            { deletion: "twoFactor" },
+          ]) {
+            yield* addPolicy({
+              target: "all",
+              subject: "",
+              deletion: null,
+              ...rules,
+            })
+            const result = yield* remove(creator.token, request)
+            assert.strictEqual(result.status, 403, result.text)
+            yield* db.execute(
+              "test.clearRule",
+              "DELETE FROM kiln_security_policy WHERE target='all' AND JSON_UNQUOTE(JSON_EXTRACT(definition,'$.name'))='Cleanup'",
+              []
+            )
+          }
+          assert.lengthOf(yield* selectRows("resource_deletion"), 0)
+          const deleted = yield* remove(creator.token, request)
           assert.strictEqual(deleted.status, 200, deleted.text)
-          const row = yield* deletionUntil(serverId, ["completed"])
-          assert.strictEqual(row?.backup_id, null)
-          assert.deepStrictEqual(deleted.body, {
-            deleted: true,
-            continuing: false,
-          })
-        }),
+        }).pipe(TestClock.withLive),
       120_000
     )
   })

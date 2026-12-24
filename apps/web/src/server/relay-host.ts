@@ -1,5 +1,7 @@
 import { createServerFn } from "@tanstack/react-start"
 import {
+  filesystemExpansionSchema,
+  filesystemExpansionTokenSchema,
   relayControlDeadlineMs,
   relayHostAccessSchema,
   relayHostPackagesSchema,
@@ -24,10 +26,17 @@ import {
 import { requireEligibleResourceUser } from "@/server/auth"
 import { databaseRpc, requiredRelay } from "@/server/managed-database-access"
 import { authorizedRelay } from "@/server/relay-access"
+import { relayWorkWait } from "@/server/relay-work.server"
 import { mountRelayHostFilesOperation } from "@/server/relay-host-files.server"
 
 const targetSchema = z.object({ relayId: relayIdSchema })
-const restartHostSchema = targetSchema.extend({
+const restartSchema = targetSchema.extend({
+  // Without waiting for the Relay's deployments and restores.
+  now: z.boolean().optional(),
+})
+// `waits` when it lets what's running there finish first.
+const restartResultSchema = z.object({ waits: z.boolean() })
+const restartHostSchema = restartSchema.extend({
   password: z.string().max(128),
 })
 
@@ -76,22 +85,29 @@ export const mountRelayHostFiles = createServerFn({ method: "POST" })
 
 // Requires `relay.update`, as updating already restarts the Relay. Game
 // servers, apps, and databases keep running.
-const restartRelayProcess = operation<z.infer<typeof targetSchema>>()({
+const restartRelayProcess = operation<z.infer<typeof restartSchema>>()({
   name: "relay.restart",
   doing: "Restarting this Relay",
   authorize: ({ input, user }) => relayFor(user, input.relayId, "relay.update"),
   locks: ({ input }) => [relayProcess(input.relayId)],
-  run: ({ context: { relay }, subject }) =>
+  run: ({ context: { relay }, input, subject }) =>
     promiseEffect(async () => {
-      await requireRelayRestart(relay)
-      await databaseRpc(relay, "relay.restart", {}, 30_000, subject)
-      return { restarting: true }
+      await requireRelayNotUpdating(relay)
+      return restartResultSchema.parse(
+        await databaseRpc(
+          relay,
+          "relay.restart",
+          { waitMs: input.now ? 0 : await relayWorkWait(relay.id) },
+          30_000,
+          subject
+        )
+      )
     }),
   audit: ({ input }) => relayAudit(input.relayId),
 })
 
 export const restartRelay = createServerFn({ method: "POST" })
-  .validator(targetSchema)
+  .validator(restartSchema)
   .handler(async ({ data }) =>
     runOperationPromise(restartRelayProcess, data, {
       user: await requireEligibleResourceUser(),
@@ -113,14 +129,72 @@ const rebootRelayHost = operation<z.infer<typeof restartHostSchema>>()({
       )
     ),
   locks: ({ input }) => [relayProcess(input.relayId)],
-  run: ({ context: { relay }, subject }) =>
+  run: ({ context: { relay }, input, subject }) =>
     promiseEffect(async () => {
-      await requireRelayRestart(relay)
-      await databaseRpc(relay, "relay.host.restart", {}, 120_000, subject)
-      return { restarting: true }
+      await requireRelayNotUpdating(relay)
+      return restartResultSchema.parse(
+        await databaseRpc(
+          relay,
+          "relay.host.restart",
+          { waitMs: input.now ? 0 : await relayWorkWait(relay.id) },
+          120_000,
+          subject
+        )
+      )
     }),
   audit: ({ input }) => relayAudit(input.relayId),
 })
+
+export const inspectRelayFilesystem = createServerFn({ method: "GET" })
+  .validator(targetSchema)
+  .handler(async ({ data }) => {
+    const { relay, user } = await authorizedRelay(
+      data.relayId,
+      "relay.terminal"
+    )
+    return filesystemExpansionSchema.parse(
+      await databaseRpc(
+        relay,
+        "relay.host.filesystem.inspect",
+        {},
+        relayControlDeadlineMs("relay.host.filesystem.inspect"),
+        user.id
+      )
+    )
+  })
+
+const expandSchema = targetSchema.extend({
+  token: filesystemExpansionTokenSchema,
+})
+const expandHostFilesystem = operation<z.infer<typeof expandSchema>>()({
+  name: "relay.host.filesystem.expand",
+  doing: "Expanding the node’s filesystem",
+  authorize: ({ input, user }) =>
+    relayFor(user, input.relayId, "relay.terminal"),
+  // Keep a restart or update from interrupting the host command.
+  locks: ({ input }) => [relayProcess(input.relayId)],
+  run: ({ context: { relay }, input, subject }) =>
+    promiseEffect(async () => {
+      await requireRelayNotUpdating(relay)
+      const result = await databaseRpc(
+        relay,
+        "relay.host.filesystem.expand",
+        { token: input.token },
+        relayControlDeadlineMs("relay.host.filesystem.expand"),
+        subject
+      )
+      return z.object({ totalBytes: z.number().int().positive() }).parse(result)
+    }),
+  audit: ({ input }) => relayAudit(input.relayId),
+})
+
+export const expandRelayFilesystem = createServerFn({ method: "POST" })
+  .validator(expandSchema)
+  .handler(async ({ data }) =>
+    runOperationPromise(expandHostFilesystem, data, {
+      user: await requireEligibleResourceUser(),
+    })
+  )
 
 // The host's package manager, for those with a root shell on it, who could
 // run it themselves. Refreshing asks what an update would change.
@@ -184,10 +258,9 @@ export const restartRelayHost = createServerFn({ method: "POST" })
     })
   )
 
-async function requireRelayRestart(relay: PersistedRelay): Promise<void> {
-  const { isRelayUpdating } = await import("@/lib/relay-connection")
-  // A restart could interrupt the update replacing the Relay.
-  if (isRelayUpdating(relay.id)) {
+async function requireRelayNotUpdating(relay: PersistedRelay): Promise<void> {
+  const { isRelayUpdateStarted } = await import("@/lib/relay-connection")
+  if (isRelayUpdateStarted(relay.id)) {
     throw new Error("Wait for this Relay's update to finish.")
   }
 }

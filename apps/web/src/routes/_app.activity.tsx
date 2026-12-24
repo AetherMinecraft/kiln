@@ -6,62 +6,39 @@ import {
   ActivityPage,
   createActivityFiltersStore,
 } from "@/components/activity-page"
-import type { ActivityFilters } from "@/components/activity-page"
 import {
-  activityInstantSchema,
-  activityScopeKinds,
-  activitySources,
-  activityTypes,
-} from "@/lib/activity"
-import {
-  infraAppsCollectionOptions,
-  infraDatabasesCollectionOptions,
-  infraServersCollectionOptions,
-} from "@/lib/collections/infra-directories"
-import { activityQueryOptions } from "@/lib/query-options"
+  activityFilterShape,
+  activityRangeIsOrdered,
+  type ActivityFilters,
+} from "@/lib/activity-query"
+import { activityInfiniteQueryOptions } from "@/lib/query-options"
+import { openWithInfiniteQuery } from "@/lib/page-reads"
 import { pageTitle } from "@/lib/page-title"
+import { preloadCollections } from "@/lib/preload-collections"
 import { requireGlobalDestinationAccess } from "@/lib/route-access"
 
 const activitySearchSchema = z
-  .object({
-    app: z.string().max(64).optional(),
-    configuration: z.boolean().optional(),
-    database: z.string().max(64).optional(),
-    from: activityInstantSchema.optional(),
-    q: z.string().max(160).optional(),
-    relay: z.string().max(64).optional(),
-    scope: z.enum(activityScopeKinds).optional(),
-    server: z.string().max(64).optional(),
-    source: z.enum(activitySources).optional(),
-    to: activityInstantSchema.optional(),
-    type: z.enum(activityTypes).optional(),
-    user: z.string().max(64).optional(),
-  })
-  .refine(
-    ({ from, to }) =>
-      from === undefined ||
-      to === undefined ||
-      Date.parse(from) <= Date.parse(to),
-    "Activity start must be before its end"
-  )
+  .object(activityFilterShape)
+  .refine(activityRangeIsOrdered, "Activity start must be before its end")
 
 export const Route = createFileRoute("/_app/activity")({
   validateSearch: activitySearchSchema,
-  loaderDeps: ({ search }) => ({ from: search.from, to: search.to }),
+  loaderDeps: ({ search }) => search,
   beforeLoad: async ({ context }) => {
     await requireGlobalDestinationAccess(context.queryClient, "activity")
   },
   // The scope picker lists every instance from Hearth's own directories.
-  loader: async ({ context, deps }) => {
-    const [data] = await Promise.all([
-      context.queryClient.ensureQueryData(
-        activityQueryOptions(deps.from, deps.to)
-      ),
-      context.dbClient.collection(infraServersCollectionOptions).preload(),
-      context.dbClient.collection(infraAppsCollectionOptions).preload(),
-      context.dbClient.collection(infraDatabasesCollectionOptions).preload(),
+  loader: async ({ cause, context: { queryClient }, deps }) => {
+    await Promise.all([
+      // Once open, the list reads for its own filters.
+      cause === "stay"
+        ? undefined
+        : openWithInfiniteQuery(
+            queryClient,
+            activityInfiniteQueryOptions(deps)
+          ),
+      preloadCollections(queryClient, "servers", "apps", "databases"),
     ])
-    return data
   },
   head: () => ({ meta: [{ title: pageTitle("Activity") }] }),
   component: ActivityRoute,
@@ -69,7 +46,6 @@ export const Route = createFileRoute("/_app/activity")({
 
 function ActivityRoute() {
   const filters = Route.useSearch()
-  const initialData = Route.useLoaderData()
   const [filterStore] = React.useState(() =>
     createActivityFiltersStore(filters)
   )
@@ -86,11 +62,7 @@ function ActivityRoute() {
     [filterStore]
   )
   return (
-    <ActivityPage
-      initialData={initialData}
-      filterStore={filterStore}
-      onFiltersChange={updateFilters}
-    />
+    <ActivityPage filterStore={filterStore} onFiltersChange={updateFilters} />
   )
 }
 

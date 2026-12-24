@@ -172,13 +172,47 @@ where someone on the network could still get in the way.
 
 #### Relays Hearth can't reach
 
-A Relay's control connection can be opened from either end. Hearth opens
-it to the Relay, or the Relay opens it to Hearth (`/api/relays/control` on
-`KILN_URL`), and each Relay saved in Hearth prefers one, with the other as a
-fallback: Relays joined since Kiln could do this prefer to connect
-themselves, and older ones are still reached by Hearth. Every Relay keeps
-connecting to Hearth as a standby, so one whose address stops working
-reconnects on its own.
+Open **Connections** on a Relay to see which route is active. **Dial in**
+means Hearth opens the connection to the Relay at `/v1/socket`. **Dial out**
+means the Relay connects to Hearth at `/api/relays/control`. Both carry
+traffic in both directions. Select a route on the map to see its address.
+Latency is the round trip of a WebSocket ping on the live connection.
+
+Drag the handles or use their arrow keys to set priority. Kiln tries enabled
+routes in order when connecting. At the dial-out step, Hearth gives the
+Relay eight seconds to connect once per outage. The Relay retries
+independently and can still connect after that wait. **Add route**
+adds an alternate TLS address for this same Relay. The address must match
+the certificate presented by the Relay or its proxy. The two built-in
+routes follow the Relay's address and Hearth's dial URL. Disable either
+with its switch. Changes apply immediately. Changing the preferred route
+or dial-out permission can interrupt an active connection.
+
+Discovered addresses come from the Relay’s advertised addresses and observed
+connections. Check the port before adding one. A shared address in
+`100.64.0.0/10` may belong to Tailscale or another network using that range.
+Kiln never probes blocked endpoints for discovery.
+
+Red routes show the last observed failure. For example, HTTP 521 with a
+Cloudflare hop means the edge responded but couldn’t connect to the origin.
+Check where the Relay listens and which port Cloudflare targets. A Relay
+can report dial-out failures over a working dial-in connection. A timeout
+alone doesn’t identify which firewall or access rule is responsible.
+
+A platform administrator can restrict a Relay to **Dial in only** or
+**Dial out only**. The restriction applies even when a manager changes the
+order. This controls what Hearth opens or accepts for the paired connection.
+It leaves the Relay's listeners and firewall unchanged. With dial out only,
+Hearth skips public route checks and uses the Relay's tunnel for console,
+desktop, files and backups sent through Hearth.
+Use a join link to pair it again. Disabling dial out tells the Relay to
+forget its target. To switch from dial in only to dial out only, allow both
+directions and put dial out first. Once dial out is active, restrict
+the direction.
+
+These settings apply to a paired Relay. Initial enrollment can still check
+an address, and browsers may have direct connections. Hiding Hearth’s IP
+also requires a protected dial endpoint.
 
 When Hearth can't reach a joining Relay, it also puts the Relay in
 `hearth` proxy mode. Its consoles, file uploads and downloads, and backup
@@ -320,6 +354,21 @@ kiln login https://kiln.example.com
 It needs no Docker. See [the CLI's README](../apps/cli/README.md#install) for
 where it goes, `--nightly`, and other ways to install it.
 
+### Coding agents
+
+From a project directory on Linux or macOS, install the [Kiln skill](../.agents/skills/kiln-cli/SKILL.md)
+without installing Docker or keeping a CLI binary:
+
+```sh
+curl -fsSL https://kiln.site/install | sh -s -- --skill
+```
+
+This downloads and verifies the CLI, runs `kiln skill install`, then removes
+the temporary download. Add `--cli` to install both, or `--global` to put the
+skill in your home directory. If you already have Kiln's CLI, run
+`kiln skill install` directly to use its bundled version offline.
+See [skill locations and updates](../apps/cli/README.md#install-the-agent-skill).
+
 ## Platform mode
 
 `KILN_RELAY_MODE` is `node` (the default) or `platform`. Platform mode adds
@@ -387,16 +436,23 @@ Set these on the Relay. Everything else is generated.
 | `KILN_PLATFORM_BACKUP_KEY`         | Generated                                       | First start only; encrypts platform backups                                                               |
 
 These are passed on to Hearth when set on the Relay: `KILN_ENABLE_SIGNUPS`,
-`KILN_MARKETING_URL`, `KILN_SUPER_USER_EMAIL`, `KILN_SUPER_USER_PASSWORD`,
-`RESEND_API_KEY`, `RESEND_FROM_EMAIL`, `MCLOGS_API_URL`, `BETTER_AUTH_URL`,
+`KILN_HEARTBEAT_URL`, `KILN_MARKETING_URL`, `KILN_PROFILE_SIGNING_FILE`,
+`KILN_SUPER_USER_EMAIL`, `KILN_SUPER_USER_PASSWORD`,
+`RESEND_API_KEY`, `RESEND_FROM_EMAIL`, `SMTP_HOST`, `SMTP_PORT`,
+`SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_FROM_EMAIL`, `MCLOGS_API_URL`, `BETTER_AUTH_URL`,
 `BETTER_AUTH_TRUSTED_ORIGINS`, `TZ`, `DO_NOT_TRACK`, `OTEL_EXPORTER_OTLP_ENDPOINT`,
 `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_LOGS_EXPORTER`, `OTEL_METRICS_EXPORTER`,
 `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_SDK_DISABLED`, `OTEL_TRACES_EXPORTER` and
 `OTEL_TRACES_SAMPLER_ARG`.
 
+For [Apple profile signing](private-https.md#optional-apple-profile-signing),
+the path is inside Hearth. Provision the identity in the existing Hearth
+data volume before setting the variable. Keep a separate protected copy.
+Platform backups exclude that volume.
+
 Most of these are also [Kiln's settings](kiln-settings.md). For those, the
 value set here is only the first one: once Hearth has started with it, change
-it in **Kiln › Info › Settings**, and what's set here no longer counts.
+it in **Kiln › Platform admin › Settings**, and what's set here no longer counts.
 
 Hearth checks all of its settings as it starts. One it can't use, such as a
 port that isn't a number, stops it with an error naming the variable, rather
@@ -537,8 +593,8 @@ code also opens incremental backups
 Right after the first administrator account is created, Hearth asks for the
 recovery code to be saved before opening the app, and until a platform
 administrator says it's saved, a notification stays on every page; its
-**Save** opens the code on **Kiln → Info → Security**
-(`/kiln/info/security?recoveryCode=save`, or `/setup/recovery` while nobody has
+**Save** opens the code on **Kiln → Platform admin → Security**
+(`/kiln/security?recoveryCode=save`, or `/setup/recovery` while nobody has
 saved it). Hearth reads the code from the Relay hosting Kiln each time and
 never stores it. It shows it masked, with three ways to keep it:
 
@@ -602,8 +658,8 @@ compare the values with what Hearth had. Compose reads `$` in `.env` as the
 start of a variable and ` #` as the start of a comment, so put a value that has
 either in single quotes, or it reaches Hearth changed. They hold secrets, such
 as an email API key, and what that command prints also goes to Docker's log
-for its one-off container. Where Docker sends logs off the machine, give the
-service `logging: { driver: none }` for that run, or copy the settings from
+for its one-off container. Where Docker or a [log drain](log-drain.md) sends logs off the
+machine, give the service `logging: { driver: none }` for that run, or copy the settings from
 the lost machine's environment instead.
 
 **If it fails, run it again.** Each run puts everything back from the start, and
@@ -629,10 +685,22 @@ that ran on the lost machine come back from their own backups. Settings Hearth
 had, such as email, come back with it; other settings of the lost Relay's
 container, such as `KILN_RELAY_RESERVED_MEMORY`, are given again with `--env`.
 
+A backup taken after the first [private HTTPS](private-https.md) setup
+contains the Hearth root and its encrypted signing key. Anyone with that
+database and the matching encryption secrets could certify any HTTPS site
+for devices that trust this Hearth. The platform backup and recovery code
+together provide the same access. Store them separately. Check the
+root fingerprint after a restore, especially when recovering an older backup.
+
+If you use [Apple profile signing](private-https.md#optional-apple-profile-signing),
+reinstall the identity from your separate protected copy and set
+`KILN_PROFILE_SIGNING_FILE` on the replacement Relay. With the setting
+present and the file missing, Apple downloads return HTTP 503.
+
 ### Restoring on the same machine
 
 While Hearth works, restore one of Kiln's backups from **Backups**, and undo it
-from Kiln's Info page.
+from Kiln's System page.
 
 Otherwise, this puts a backup back into the Kiln already here, also when its
 database volume was lost:
@@ -906,7 +974,7 @@ again.
 
 #### Check it worked
 
-- Sign in at Kiln's address. The Kiln button's Info shows Hearth, its database,
+- Sign in at Kiln's address. Kiln → Platform admin → System shows Hearth, its database,
   its cache and Traefik as this Relay's, with Restart buttons.
 - Update the Relay from the Updates dialog, which shows the platform Relay can
   replace itself.
@@ -932,15 +1000,16 @@ go as well, once you've checked that its uninstaller leaves the Relay's volume.
 The old database is as it was when Hearth stopped, so going back loses what
 was done in Kiln since the move. The Relay's data needs two files put back:
 the move gave it Kiln's installation record and changed its saved proxy mode.
-With `<volume>` the Relay's volume, and any `--namespace` in front of each
-name:
+The following steps delete `kiln-hearth-data`, including any Apple profile
+signing key. Save the signing bundle securely before continuing. Substitute
+the Relay's volume for `<volume>` and prefix each name with any `--namespace`.
 
 ```sh
 # The Relay first, so it doesn't start the rest again.
 docker rm -f kiln-relay
 docker rm -f kiln-hearth kiln-hearth-cache kiln-hearth-mysql kiln-traefik
 # Kiln's new database, which holds the backup and what's been done since,
-# Hearth's vulnerability database cache, and Kiln's network.
+# Hearth's cache and optional signing identity, and Kiln's network.
 docker volume rm kiln-hearth-mysql kiln-hearth-data
 # Moved with --proxy coolify, Coolify's proxy is on Kiln's network.
 docker network disconnect kiln-platform coolify-proxy 2>/dev/null || true

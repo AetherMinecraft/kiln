@@ -65,6 +65,62 @@ const whole =
         : `${name} must be a whole number from ${minimum} to ${maximum}`
     )
 
+export const DEFAULT_NETWORK_POOL = "auto"
+export const PRIVATE_NETWORK_RANGE = "10.64.0.0/12"
+
+const ipv4Range = z.cidrv4()
+
+// Count aligned /24 slots in a single RFC 1918 block. Keep 10.128.0.0/10
+// for the routes tunnel gateways advertise.
+export function privateNetworkPool(value: string) {
+  if (!ipv4Range.safeParse(value).success) return null
+  const [ip, prefix] = value.split("/")
+  const [a, b, c, d] = ip!.split(".").map(Number)
+  const size = 2 ** (24 - Number(prefix))
+  const start = a! * 65536 + b! * 256 + c!
+  if (size < 1 || d !== 0 || start % size !== 0) return null
+  if (
+    (a === 10 &&
+      ((b! < 128 && size <= 32768) || (b! >= 192 && size <= 16384))) ||
+    (a === 172 && b! >= 16 && b! <= 31 && size <= 4096) ||
+    (a === 192 && b === 168 && size <= 256)
+  )
+    return { start, size }
+  return null
+}
+
+export const networkPoolSetting = matching(
+  "KILN_RELAY_NETWORK_POOL",
+  (value) =>
+    value === "auto" ||
+    value === "docker" ||
+    privateNetworkPool(value) !== null,
+  "KILN_RELAY_NETWORK_POOL must be an aligned private IPv4 range from /9 to /24 outside 10.128.0.0/10, such as 10.64.0.0/12, or auto or docker"
+)
+
+/** How much of its output each container keeps, unless a setting says. */
+export const DEFAULT_CONTAINER_LOG_LIMIT = "100m"
+
+const LOG_LIMIT_UNITS = { k: 1024, m: 1024 ** 2, g: 1024 ** 3 } as const
+
+/**
+ * The bytes a log limit such as `100m` comes to, or null for one Kiln can't
+ * use: under 1 MB, too little is left to find anything in.
+ */
+export function containerLogLimitBytes(value: string): number | null {
+  const match = /^(\d{1,9})([kmg])b?$/iu.exec(value)
+  if (!match) return null
+  const unit = match[2]!.toLowerCase() as keyof typeof LOG_LIMIT_UNITS
+  const bytes = Number(match[1]) * LOG_LIMIT_UNITS[unit]
+  return bytes >= LOG_LIMIT_UNITS.m ? bytes : null
+}
+
+export const containerLogLimitSetting = matching(
+  "KILN_CONTAINER_LOG_LIMIT",
+  (value) => value === "docker" || containerLogLimitBytes(value) !== null,
+  "KILN_CONTAINER_LOG_LIMIT must be a size of at least 1m, such as 100m or 1g, or docker"
+)
+
 const onOff: Rule = (name) =>
   oneOf(name, ["true", "false"], `${name} must be true or false`)
 
@@ -74,6 +130,18 @@ const webUrl: Rule = (name) =>
     (value) =>
       URL.canParse(value) && /^https?:$/u.test(new URL(value).protocol),
     `${name} must be an http or https URL`
+  )
+
+// One that's asked as it's written, which can't be done with a password in it.
+const askedUrl: Rule = (name) =>
+  matching(
+    name,
+    (value) => {
+      if (!URL.canParse(value)) return false
+      const { password, protocol, username } = new URL(value)
+      return /^https?:$/u.test(protocol) && !username && !password
+    },
+    `${name} must be an http or https URL without a username or password`
   )
 
 // Where Hearth is opened, which every address Kiln gives out is built on.
@@ -176,17 +244,60 @@ export const kilnSettings: ReadonlyArray<KilnSetting> = [
   }),
   define("RESEND_API_KEY", text, {
     group: "Email",
-    description: "The Resend API key Hearth sends email with.",
+    description:
+      "Recommended. Hearth sends email through Resend with this API key, whether or not an SMTP server is set.",
     kind: "secret",
     hearth: true,
-    restart: true,
   }),
   define("RESEND_FROM_EMAIL", text, {
     group: "Email",
-    description: "The address Hearth's email comes from.",
+    description:
+      "The address email sent through Resend comes from, at a domain verified there. Unset, it's kiln@ Kiln's own domain.",
     kind: "text",
     hearth: true,
-    restart: true,
+  }),
+  define("SMTP_HOST", text, {
+    group: "Email",
+    description:
+      "Hearth sends email through this SMTP server when no Resend API key is set.",
+    kind: "text",
+    hearth: true,
+  }),
+  define("SMTP_PORT", whole(1, 65_535), {
+    group: "Email",
+    description:
+      "The SMTP server's port. 465 is encrypted from the start; any other has to offer STARTTLS before it's sent a password.",
+    kind: "number",
+    fallback: "587",
+    hearth: true,
+  }),
+  define("SMTP_USERNAME", text, {
+    group: "Email",
+    description: "The SMTP server's username, if it asks for one.",
+    kind: "text",
+    hearth: true,
+  }),
+  define("SMTP_PASSWORD", text, {
+    group: "Email",
+    description:
+      "The password for that username. Changing SMTP_HOST clears it.",
+    kind: "secret",
+    hearth: true,
+  }),
+  define("SMTP_FROM_EMAIL", text, {
+    group: "Email",
+    description:
+      "The address email sent through the SMTP server comes from. Unset, it's kiln@ Kiln's own domain.",
+    kind: "text",
+    hearth: true,
+  }),
+  // A secret, since whoever has it can say Kiln is up when it isn't.
+  define("KILN_HEARTBEAT_URL", askedUrl, {
+    group: "Outages",
+    description:
+      "An address from a monitor outside Kiln, such as Healthchecks.io, Uptime Kuma or Better Stack. Hearth asks for it every minute while Kiln works, and the monitor tells you when that stops.",
+    kind: "secret",
+    hearth: true,
   }),
   define("KILN_RELAY_CRASH_RETRY_LIMIT", whole(0, 10), {
     group: "Game servers",
@@ -242,6 +353,14 @@ export const kilnSettings: ReadonlyArray<KilnSetting> = [
       relay: true,
     }
   ),
+  define("KILN_RELAY_NETWORK_POOL", () => networkPoolSetting, {
+    group: "Relays",
+    description: `Auto respects custom Docker pools and otherwise uses ${PRIVATE_NETWORK_RANGE} for new networks. Enter a private range that avoids your LAN and VPN, or docker to use Docker’s own settings. Existing networks keep their addresses.`,
+    kind: "text",
+    fallback: DEFAULT_NETWORK_POOL,
+    relay: true,
+    installationWide: true,
+  }),
   define("KILN_RELAY_DISCOVER_PUBLIC_IP", onOff, {
     group: "Relays",
     description:
@@ -280,6 +399,16 @@ export const kilnSettings: ReadonlyArray<KilnSetting> = [
     kind: "number",
     fallback: "60",
     relay: true,
+  }),
+  define("KILN_CONTAINER_LOG_LIMIT", () => containerLogLimitSetting, {
+    group: "Logs",
+    description:
+      "How much of its logs each container keeps on its Relay, such as 100m or 1g, before the oldest are dropped. A log drain keeps them for longer. Enter docker to use Docker’s own settings, which may set no limit. Applies as a container is next created or redeployed.",
+    kind: "text",
+    fallback: DEFAULT_CONTAINER_LOG_LIMIT,
+    relay: true,
+    installationWide: true,
+    normal: (value) => value.toLowerCase(),
   }),
   define("KILN_DATABASE_TERMINAL_IDLE_TIMEOUT_MINUTES", whole(1, 1_440), {
     group: "Sessions and transfers",

@@ -1,4 +1,5 @@
 import type { InstanceKind } from "@workspace/contracts"
+import type { ScheduleTarget } from "@workspace/contracts/schedules"
 import * as React from "react"
 
 import type { ServerPickerOption } from "@/components/server-scope-picker"
@@ -16,4 +17,27 @@ export const ScheduleScopeContext = React.createContext<ScheduleScope | null>(
 
 export function useScheduleScope() {
   return React.useContext(ScheduleScopeContext)
+}
+
+export function scheduleTargetKindLabel(kind: ScheduleTarget["kind"]) {
+  if (kind === "instance") return "Game Server"
+  if (kind === "database") return "Database"
+  if (kind === "app") return "App"
+  if (kind === "volume") return "Volume"
+  if (kind === "relay") return "Kiln"
+  if (kind === "all") return "All instances"
+  return "Relay"
+}
+
+/** Carry only the instance selection across automation tabs. */
+export function automationScope({
+  kind,
+  relay,
+  target,
+}: {
+  kind?: ScheduleScopeKind
+  relay?: string
+  target?: string
+}) {
+  return { kind, relay, target }
 }

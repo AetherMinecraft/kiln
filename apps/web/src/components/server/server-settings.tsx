@@ -8,10 +8,8 @@ import {
   LoaderCircle,
   TriangleAlert,
 } from "lucide-react"
-import {
-  instanceTailscaleMember,
-  MAXIMUM_INSTANCE_NAME_LENGTH,
-} from "@workspace/contracts"
+import { instanceTailscaleMember } from "@workspace/contracts/app-keys"
+import { MAXIMUM_INSTANCE_NAME_LENGTH } from "@workspace/contracts/instance-limits"
 
 import { Button } from "@workspace/ui/components/button"
 import {
@@ -32,7 +30,6 @@ import {
   InfoSection,
   InfoSectionLink,
 } from "@/components/info-page"
-import { InstanceFavoriteToggle } from "@/components/instance-favorite"
 import {
   InstanceProfile,
   InstanceProfileBrick,
@@ -101,6 +98,7 @@ export function ServerProfile({
   const provisioning = Boolean(instance.provisioning)
   return (
     <InstanceProfile
+      alias="inline"
       brick={
         <InstanceProfileBrick
           icon={
@@ -130,15 +128,8 @@ export function ServerProfile({
           </>
         )
       }
-      favorite={
-        <InstanceFavoriteToggle
-          id={instance.id}
-          kind="server"
-          name={instance.name}
-          relayId={instance.relayId}
-          variant="outline"
-        />
-      }
+      kind="server"
+      relayId={instance.relayId}
       icon={<EditableIcon canEdit={canRename} editor={editor} />}
       id={instance.id}
       idLabel="server ID"

@@ -165,8 +165,7 @@ The Relay image ships no `docker` CLI, so builds and Compose deploys don't
 start it. (Compose still starts buildx for `build:` services.) It ships Compose v5.5.1 at
 `/usr/local/bin/docker-compose` and buildx v0.37.2 at
 `/usr/local/libexec/docker/cli-plugins/docker-buildx`, both pinned by checksum
-for amd64 and arm64. `scripts/relay-docker-cli.test.mjs` fails if Relay code
-starts `docker` or the image definitions install the CLI.
+for amd64 and arm64.
 
 ### Adding Docker calls
 
@@ -184,19 +183,52 @@ either; it only wraps the binaries.
 
 ### Private registries
 
-Registry logins live in one file, the Relay's Docker config:
-`$DOCKER_CONFIG/config.json`, or `/root/.docker/config.json` in the Relay
-image. It is the format `docker login` writes, and pulls, Compose, and buildx
-all read it, so one login covers images, Compose services, and `FROM` lines.
-Only `auths` entries with the credentials inline are used. Credential helpers
-(`credsStore`, `credHelpers`) are programs the image doesn't ship.
+A private image is pulled with a login from one of two places.
 
-Hearth doesn't manage registry logins yet. Running `docker login` on the host
-doesn't reach the Relay: Docker keeps logins on the client, not in the daemon,
-and the Relay's container has its own filesystem. On many hosts, such as
-Docker Desktop, the login sits in the system keychain instead of the file. To
-pull private images today, mount a config file with inline `auths` into the
+**The App's own logins.** Hearth keeps them (see
+[Registry logins](app-deployments.md#registry-logins)) and sends them with each
+deployment of the App and each check of its image, as it sends a GitHub deployment's checkout token,
+and the Relay uses them for that request alone
+(`apps/relay/src/registry-auth.ts`):
+
+- Pulls and digest lookups go through Docker's API, which takes the login in
+  the request's header. No file is written.
+- Compose and buildx only read logins from a Docker config file. Each
+  deployment that runs them gets a config of its own, in a folder only the
+  Relay can read (`registry-logins/` in its data directory), named to that
+  process alone by `DOCKER_CONFIG`. The folder is removed when the deployment
+  ends, however it ends, and a Relay that stopped partway removes it when it
+  starts.
+
+Never write a login into a shared config file: Apps deploy at the same time,
+and one could pull with another's. For the same reason an image two Apps
+name is looked up once for each login.
+
+Docker's config holds one login for each registry host, so an App can use one
+login for each too. Different Apps can use different logins for one host.
+
+**The Relay's Docker config.** `$DOCKER_CONFIG/config.json`, or
+`/root/.docker/config.json` in the Relay image, is used for any registry the
+App has no login for, and for game servers, databases, and Kiln's own images.
+It is the format `docker login` writes, so one login covers images, Compose
+services, and `FROM` lines. Only `auths` entries with the credentials inline
+are used. Credential helpers (`credsStore`, `credHelpers`) are programs the
+image doesn't ship.
+
+Running `docker login` on the host doesn't reach the Relay: Docker keeps logins
+on the client, not in the daemon, and the Relay's container has its own
+filesystem. On many hosts, such as Docker Desktop, the login sits in the system
+keychain instead of the file. Mount a config file with inline `auths` into the
 Relay container and point `DOCKER_CONFIG` at its directory.
+
+### Container logs
+
+`DockerEngine.createContainer` limits the logs of every container it creates
+to `KILN_CONTAINER_LOG_LIMIT` (`apps/relay/src/container-logs.ts`), and
+Compose Apps get the same in their project. One that Kiln limited is labelled
+`kiln.log-limit`, so creating it again from what Docker says of it, as an
+update does, takes today's limit and not the one it was made with. See
+[Size limit](log-drain.md#size-limit).
 
 ## Docker cleanup
 

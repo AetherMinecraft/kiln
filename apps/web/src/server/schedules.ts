@@ -7,11 +7,14 @@ import { z } from "zod"
 
 import {
   normalizeScheduleCron,
+  runsInHearth,
+  scheduleActionTypeSchema,
+  scheduleExecutionIssue,
   scheduleActionSchema,
+  scheduleActionWithoutTargets,
   relayScheduleOverviewSchema,
   scheduleDefinitionSchema,
   scheduleActionsForSave,
-  scheduleInputSchema,
   scheduleRunSchema,
   scheduleTargetSchema,
   type ScheduleAction,
@@ -33,6 +36,7 @@ import {
 } from "@/lib/access-control"
 import type { AuthenticatedUser } from "@/lib/auth-session"
 import {
+  canReadSchedule,
   hasScheduleTargetPermission,
   scheduleActionOptionPermissions,
   scheduleAuthorizationFailure,
@@ -46,14 +50,16 @@ import {
   scheduleTargetsWithAvailability,
   type ScheduleTargetAvailability,
 } from "@/lib/schedule-target-options"
-import { readRelayVolumes } from "@/server/app-backups.server"
+import { readRelayVolumes } from "@/lib/volume-reads.server"
 import { promiseEffect, recoverPromise } from "@/effect/promise"
+import { startHearthSchedule } from "@/server/hearth-schedules.server"
 import { requireEligibleResourceUser } from "@/server/auth"
 import { scheduleKey, scheduleSettingsKey } from "@/lib/schedule-lanes"
 import { exclusive, shared } from "@/operations/lanes"
 import {
   operation,
   runOperationPromise,
+  type PersonCaller,
   signedIn,
 } from "@/operations/operation"
 import {
@@ -74,13 +80,28 @@ import {
   type ScheduleTargetRow,
 } from "@/server/schedule-deployment.server"
 
-const scheduleWriteSchema = scheduleInputSchema
+import { waitingSchedule } from "@/lib/schedule-tags"
+import { allInstancesName, systemOwner } from "@/lib/system-schedules"
+import { refuseKilnAutomationChange } from "@/server/system-schedules.server"
+import { tagKey } from "@/server/tag-membership.server"
+import { saveTagSelection } from "@/server/schedule-tags.server"
+import {
+  scheduleIdSchema,
+  scheduleUpdateSchema,
+  scheduleWriteSchema,
+  type ScheduleId,
+  type ScheduleUpdate,
+  type ScheduleWrite,
+} from "@/server/schedule-inputs.server"
 
-const scheduleUpdateSchema = scheduleWriteSchema.safeExtend({
-  id: z.uuid(),
-  revision: z.number().int().positive(),
-})
-const scheduleIdSchema = z.strictObject({ id: z.uuid() })
+function tagSelection(input: ScheduleWrite, person: AuthenticatedUser) {
+  const { tagIds = [], directKeys = [], ...data } = input
+  if (tagIds.length && !isPlatformAdmin(person))
+    throw new Error("Only platform administrators can target tags.")
+  const schema = tagIds.length ? waitingSchedule : scheduleDefinitionSchema
+  return { data, schema, directKeys, tagIds }
+}
+
 const scheduleReconciliationIntervalMs = 60_000
 let scheduleReconciliationActive = false
 let nextScheduleReconciliationAt = 0
@@ -234,8 +255,13 @@ function scheduleOptions(
     context.relays.map((relay) => [relay.id, relay.name])
   )
   return targets.flatMap((target) => {
-    // Kiln's backups are platform administrators' alone.
-    if (target.kind === "relay" && !isPlatformAdmin(user)) return []
+    // Kiln's backups, and what reaches every instance, are platform
+    // administrators' alone.
+    if (
+      (target.kind === "relay" || target.kind === "all") &&
+      !isPlatformAdmin(user)
+    )
+      return []
     if (
       !hasScheduleTargetPermission({
         grants,
@@ -246,9 +272,7 @@ function scheduleOptions(
     ) {
       return []
     }
-    const permittedActions = (
-      ["console_command", "backup", "power", "wait"] as const
-    ).filter((type) => {
+    const permittedActions = scheduleActionTypeSchema.options.filter((type) => {
       const permissions = scheduleActionOptionPermissions(type, target)
       return (
         permissions.length === 0 ||
@@ -298,24 +322,18 @@ export const getSchedules = createServerFn({ method: "GET" }).handler(
     const user = await requireEligibleResourceUser()
     const grants = isPlatformAdmin(user) ? [] : await listUserGrants(user.id)
     const schedules = await loadSchedules()
-    const visible = schedules.filter(
-      (schedule) =>
-        scheduleAuthorizationFailure({
-          actions: [],
-          grants,
-          schedulePermission: "schedule.read",
-          targets: schedule.targets,
-          user,
-        }) === null
+    const visible = schedules.filter((schedule) =>
+      canReadSchedule({
+        grants,
+        tagged: schedule.tagIds.length > 0,
+        targets: schedule.targets,
+        user,
+      })
     )
     requestScheduleReconciliation(schedules)
     return visible
   }
 )
-
-type ScheduleWrite = z.infer<typeof scheduleWriteSchema>
-type ScheduleUpdate = z.infer<typeof scheduleUpdateSchema>
-type ScheduleId = z.infer<typeof scheduleIdSchema>
 
 const scheduleAudit = ({ input }: { input: { id: string } }) => ({
   id: input.id,
@@ -332,11 +350,39 @@ const scheduleFor = (user: AuthenticatedUser | null, id: string) =>
           loadSchedules(),
         ])
         const schedule = schedules.find((candidate) => candidate.id === id)
-        if (!schedule) throw new Error("Schedule not found")
+        if (!schedule || (schedule.tagIds.length && !isPlatformAdmin(person)))
+          throw new Error("Schedule not found")
         return { grants, person, schedule }
       })
     )
   )
+
+async function validateScheduleSyncs(
+  definition: ScheduleDefinition,
+  person: AuthenticatedUser
+) {
+  for (const action of definition.actions) {
+    if (action.type === "sync") {
+      const { manageableSync } = await import("./github-sync.server")
+      await manageableSync(person, action.referenceId)
+    }
+  }
+}
+
+// Serialize changes to outgoing edges. Validate under the lane so two
+// concurrent edits cannot each close a cycle the other has not seen.
+const affectsReferences = (actions: readonly ScheduleAction[]) =>
+  actions.some(({ type }) => type === "run_schedule" || type === "update_kiln")
+
+const scheduleReferenceLocks = (actions: readonly ScheduleAction[]) =>
+  affectsReferences(actions) ? [exclusive("schedule-references")] : []
+
+async function validateReferencedSchedules(definition: ScheduleDefinition) {
+  if (!affectsReferences(definition.actions)) return
+  const { validateScheduleReferences } =
+    await import("./schedule-references.server")
+  validateScheduleReferences(definition, await loadSchedules())
+}
 
 const createNewSchedule = operation<ScheduleWrite & { readonly id: string }>()({
   name: "schedule.create",
@@ -348,14 +394,20 @@ const createNewSchedule = operation<ScheduleWrite & { readonly id: string }>()({
           const grants = isPlatformAdmin(person)
             ? []
             : await listUserGrants(person.id)
-          const definition = scheduleDefinitionSchema.parse({
-            ...input,
+          const { schema, data } = tagSelection(input, person)
+          const definition = schema.parse({
+            ...data,
             // Checked below, for every target they reach.
             actions: scheduleActionsForSave(input.actions),
             cron: normalizeScheduleCron(input.cron),
             revision: 1,
             targets: await canonicalTargets(input.targets),
           })
+          const issue = scheduleExecutionIssue(
+            definition.actions,
+            definition.targets
+          )
+          if (issue) throw new Error(issue)
           requireScheduleAuthorization({
             actions: definition.actions,
             grants,
@@ -370,16 +422,22 @@ const createNewSchedule = operation<ScheduleWrite & { readonly id: string }>()({
             grants,
             user: person,
           })
+          await validateScheduleSyncs(definition, person)
           await requireScheduleAppServices(definition)
           await requireScheduleAppBackups({ ...definition, user: person })
           return { definition, person }
         })
       )
     ),
-  locks: ({ input }) => [exclusive(scheduleKey(input.id))],
-  run: ({ context: { definition, person }, subject }) =>
+  locks: ({ input }) => [
+    exclusive(scheduleKey(input.id)),
+    ...scheduleReferenceLocks(input.actions),
+    ...(input.tagIds ?? []).map((id) => shared(tagKey(id))),
+  ],
+  run: ({ context: { definition, person }, subject, input }) =>
     promiseEffect(async () => {
-      await saveNewSchedule(definition, person.id)
+      await validateReferencedSchedules(definition)
+      await saveNewSchedule(definition, person.id, input)
       await deploySchedule(definition, subject)
       const created = (await loadSchedules()).find(
         (schedule) => schedule.id === definition.id
@@ -430,14 +488,25 @@ const saveSchedule = operation<ScheduleUpdate>()({
             grants,
             user: person,
           })
-          const definition = scheduleDefinitionSchema.parse({
-            ...input,
+          const { schema, data } = tagSelection(input, person)
+          const definition = schema.parse({
+            ...data,
             // Checked below, for every target they reach.
             actions: scheduleActionsForSave(input.actions),
             cron: normalizeScheduleCron(input.cron),
             revision: input.revision + 1,
             targets: await canonicalTargets(input.targets, existing.targets),
           })
+          const issue = scheduleExecutionIssue(
+            definition.actions,
+            definition.targets
+          )
+          if (issue) throw new Error(issue)
+          refuseKilnAutomationChange(
+            existing,
+            { ...definition, tagIds: input.tagIds },
+            person
+          )
           requireScheduleAuthorization({
             actions: definition.actions,
             grants,
@@ -452,6 +521,7 @@ const saveSchedule = operation<ScheduleUpdate>()({
             grants,
             user: person,
           })
+          await validateScheduleSyncs(definition, person)
           await requireScheduleAppServices({ ...definition, existing })
           await requireScheduleAppBackups({
             ...definition,
@@ -462,16 +532,33 @@ const saveSchedule = operation<ScheduleUpdate>()({
         })
       )
     ),
-  locks: ({ input }) => [exclusive(scheduleSettingsKey(input.id))],
+  locks: ({ input, context }) => [
+    exclusive(scheduleSettingsKey(input.id)),
+    ...scheduleReferenceLocks(input.actions),
+    ...[...new Set([...context.existing.tagIds, ...(input.tagIds ?? [])])].map(
+      (id) => shared(tagKey(id))
+    ),
+  ],
   run: ({ context: { definition, existing }, input, subject }) =>
     promiseEffect(async () => {
+      await validateReferencedSchedules(definition)
       const previousRelayIds = new Set(
-        existing.targets.map((target) => target.relayId)
+        runsInHearth(existing.actions)
+          ? []
+          : existing.targets.map((target) => target.relayId)
       )
-      await replaceSchedule(definition, input.revision)
+      await replaceSchedule(
+        definition,
+        input.revision,
+        input,
+        existing.createdBy,
+        previousRelayIds
+      )
       await deploySchedule(definition, subject)
       const nextRelayIds = new Set(
-        definition.targets.map((target) => target.relayId)
+        runsInHearth(definition.actions)
+          ? []
+          : definition.targets.map((target) => target.relayId)
       )
       await removeRelayProjections(
         definition.id,
@@ -502,15 +589,19 @@ const removeSchedule = operation<ScheduleId>()({
   authorize: ({ input, user }) =>
     scheduleFor(user, input.id).pipe(
       Effect.tap(({ grants, person, schedule }) =>
-        Effect.sync(() =>
-          requireScheduleAuthorization({
-            actions: [],
-            grants,
-            schedulePermission: "schedule.delete",
-            targets: schedule.targets,
-            user: person,
-          })
-        )
+        Effect.try({
+          try: () => {
+            refuseKilnAutomationChange(schedule, null, person)
+            requireScheduleAuthorization({
+              actions: [],
+              grants,
+              schedulePermission: "schedule.delete",
+              targets: schedule.targets,
+              user: person,
+            })
+          },
+          catch: (cause) => cause,
+        })
       )
     ),
   locks: ({ input }) => [exclusive(scheduleKey(input.id))],
@@ -621,6 +712,11 @@ export const removeDeletedResourceFromSchedules = createServerOnlyFn(
           "schedules.removeDeletedTarget",
           (transaction) =>
             Effect.gen(function* () {
+              if (resource.kind !== "volume" && resource.kind !== "relay")
+                yield* transaction.execute(
+                  `DELETE FROM ${databaseTable("tag_member")} WHERE subject_id=?`,
+                  [resource.id]
+                )
               const affected = yield* transaction.queryRows<
                 { schedule_id: string } & RowDataPacket
               >(
@@ -680,6 +776,41 @@ export const removeDeletedResourceFromSchedules = createServerOnlyFn(
                   (target) => targetKey(target) !== deletedKey
                 )
                 const revision = row.revision + 1
+                // A live selector survives even when the last match goes.
+                const tagged = yield* transaction.queryRows(
+                  `SELECT 1 FROM ${databaseTable("schedule_tag")} WHERE schedule_id=? LIMIT 1 LOCK IN SHARE MODE`,
+                  [scheduleId]
+                )
+                if (tagged.length) {
+                  yield* oweSchedule(transaction, {
+                    scheduleId,
+                    revision,
+                    now,
+                    relayIds: new Set(relayIds),
+                  })
+                  yield* transaction.execute(
+                    `DELETE FROM ${databaseTable("schedule_target")} WHERE schedule_id=? AND target_kind=? AND target_id=? AND relay_id=?`,
+                    [scheduleId, resource.kind, resource.id, resource.relayId]
+                  )
+                  yield* transaction.execute(
+                    `UPDATE ${databaseTable("schedule")} SET revision=?,updated_at=? WHERE id=?`,
+                    [revision, now, scheduleId]
+                  )
+                  const schedule = waitingSchedule.parse({
+                    id: scheduleId,
+                    name: row.name,
+                    enabled: Boolean(row.enabled),
+                    cron: row.cron_expression,
+                    continueOnFailure: Boolean(row.continue_on_failure),
+                    revision,
+                    targets: remaining,
+                    actions: actions.map((action) =>
+                      jsonValue(action.action_config)
+                    ),
+                  })
+                  changes.push({ relayIds, revision, schedule, scheduleId })
+                  continue
+                }
                 if (remaining.length === 0) {
                   yield* transaction.execute(
                     `UPDATE ${databaseTable("schedule")}
@@ -697,31 +828,14 @@ export const removeDeletedResourceFromSchedules = createServerOnlyFn(
                   continue
                 }
                 const schedule = scheduleDefinitionSchema.parse({
-                  // An action that named it names the rest; one that named
-                  // only it keeps an empty list rather than running on all. A
-                  // command forgets the service it ran in on a deleted App.
-                  actions: actions.map((action) => {
-                    const parsed = scheduleActionSchema.parse(
-                      jsonValue(action.action_config)
+                  actions: actions.map((action) =>
+                    scheduleActionWithoutTargets(
+                      scheduleActionSchema.parse(
+                        jsonValue(action.action_config)
+                      ),
+                      (key) => key === deletedKey
                     )
-                    const scoped =
-                      parsed.type === "wait" || parsed.targetKeys === undefined
-                        ? parsed
-                        : {
-                            ...parsed,
-                            targetKeys: parsed.targetKeys.filter(
-                              (key) => key !== deletedKey
-                            ),
-                          }
-                    if (scoped.type !== "console_command" || !scoped.services)
-                      return scoped
-                    const { [deletedKey]: _deleted, ...services } =
-                      scoped.services
-                    const { services: _all, ...rest } = scoped
-                    return Object.keys(services).length > 0
-                      ? { ...rest, services }
-                      : rest
-                  }),
+                  ),
                   continueOnFailure: Boolean(row.continue_on_failure),
                   cron: row.cron_expression,
                   enabled: Boolean(row.enabled),
@@ -813,6 +927,10 @@ const runSchedule = operation<ScheduleId>()({
   locks: ({ input }) => [shared(scheduleSettingsKey(input.id))],
   run: ({ context: { schedule }, subject }) =>
     promiseEffect(async () => {
+      if (runsInHearth(schedule.actions)) {
+        const runId = await startHearthSchedule(schedule)
+        return { relays: [], started: 1, total: 1, runId }
+      }
       const relays = new Map(
         (await listPersistedRelays()).map((relay) => [relay.id, relay])
       )
@@ -860,7 +978,12 @@ const runSchedule = operation<ScheduleId>()({
               imported.failure
             )
           }
-          return { error: null, relayId, started: true }
+          return {
+            error: null,
+            relayId,
+            started: true,
+            runId: started.success.id,
+          }
         })
       )
       publishScheduleCollectionChange(
@@ -874,6 +997,15 @@ const runSchedule = operation<ScheduleId>()({
     }),
   audit: scheduleAudit,
 })
+
+export const runReferencedSchedule = createServerOnlyFn(
+  (caller: PersonCaller, id: string) =>
+    runOperationPromise(runSchedule, { id }, caller)
+)
+export const recordReferencedRun = createServerOnlyFn(
+  (relayId: string, run: ScheduleRun) =>
+    importScheduleRun(relayId, run, Date.now())
+)
 
 export const runScheduleNow = createServerFn({ method: "POST" })
   .validator(scheduleIdSchema)
@@ -900,9 +1032,24 @@ function requireScheduleAuthorization(input: {
 
 async function loadTargetDirectory(): Promise<Array<ScheduleTarget>> {
   const [rows] = await databasePool.query<TargetDirectoryRow[]>(
-    // A Relay target is Kiln itself, backed up on that Relay.
+    // A Relay target is Kiln itself, backed up on that Relay. All instances
+    // is kept where Kiln's own automations are.
     `SELECT relay.id AS id, 'relay' AS kind, 'Kiln' AS name,
             relay.id AS relay_id
+       FROM ${databaseTable("relay")} relay
+      WHERE relay.enabled = TRUE
+      UNION ALL
+     (SELECT relay.id, 'all', ?, relay.id
+        FROM ${databaseTable("schedule_target")} target
+        JOIN ${databaseTable("schedule")} schedule
+          ON schedule.id = target.schedule_id
+         AND schedule.created_by = ? AND schedule.deleted_at IS NULL
+        JOIN ${databaseTable("relay")} relay
+          ON relay.id = target.relay_id AND relay.enabled = TRUE
+       ORDER BY relay.id
+       LIMIT 1)
+      UNION ALL
+     SELECT relay.id, 'node', relay.name, relay.id
        FROM ${databaseTable("relay")} relay
       WHERE relay.enabled = TRUE
       UNION ALL
@@ -923,7 +1070,8 @@ async function loadTargetDirectory(): Promise<Array<ScheduleTarget>> {
        FROM ${databaseTable("app")} app
        JOIN ${databaseTable("relay")} relay ON relay.id = app.relay_id
       WHERE relay.enabled = TRUE
-      ORDER BY relay_id, kind, name`
+      ORDER BY relay_id, kind, name`,
+    [allInstancesName, systemOwner]
   )
   return rows.map((row) =>
     scheduleTargetSchema.parse({
@@ -1048,7 +1196,8 @@ function targetKey(target: ScheduleTarget) {
 
 async function saveNewSchedule(
   schedule: ScheduleDefinition,
-  createdBy: string
+  createdBy: string,
+  input: ScheduleWrite
 ) {
   await runAppEffect(
     "schedules.create",
@@ -1056,7 +1205,24 @@ async function saveNewSchedule(
       const database = yield* Database
       const now = yield* Clock.currentTimeMillis
       const create = database.transaction("schedules.create", (transaction) =>
-        insertSchedule(transaction, schedule, createdBy, now)
+        Effect.gen(function* () {
+          yield* insertSchedule(transaction, schedule, createdBy, now)
+          if (input.tagIds?.length) {
+            yield* saveTagSelection(
+              transaction,
+              schedule,
+              input.tagIds,
+              input.directKeys ?? [],
+              createdBy
+            )
+            yield* oweSchedule(transaction, {
+              now,
+              revision: schedule.revision,
+              scheduleId: schedule.id,
+              relayIds: new Set(schedule.targets.map((t) => t.relayId)),
+            })
+          }
+        })
       )
       yield* create.pipe(Effect.catchIf(isDeadlock, () => create))
     })
@@ -1065,7 +1231,10 @@ async function saveNewSchedule(
 
 async function replaceSchedule(
   schedule: ScheduleDefinition,
-  expectedRevision: number
+  expectedRevision: number,
+  input: ScheduleWrite,
+  owner: string | null,
+  previousRelayIds: ReadonlySet<string>
 ) {
   await runAppEffect(
     "schedules.update",
@@ -1108,6 +1277,24 @@ async function replaceSchedule(
             [schedule.id]
           )
           yield* insertScheduleParts(transaction, schedule, now)
+          yield* saveTagSelection(
+            transaction,
+            schedule,
+            input.tagIds ?? [],
+            input.directKeys ?? [],
+            owner
+          )
+          yield* oweSchedule(transaction, {
+            now,
+            revision: schedule.revision,
+            scheduleId: schedule.id,
+            relayIds: new Set([
+              ...previousRelayIds,
+              ...(runsInHearth(schedule.actions)
+                ? []
+                : schedule.targets.map((t) => t.relayId)),
+            ]),
+          })
         })
       )
       yield* replace.pipe(Effect.catchIf(isDeadlock, () => replace))
@@ -1157,6 +1344,7 @@ async function reconcileScheduleState(
     Array<{ schedule: ScheduleDefinition; targets: Array<ScheduleTarget> }>
   >()
   for (const schedule of schedules) {
+    if (runsInHearth(schedule.actions)) continue
     for (const [relayId, targets] of groupRows(
       schedule.targets,
       (target) => target.relayId
@@ -1386,8 +1574,8 @@ async function importScheduleRun(
        updated_at = IF(status <=> VALUES(status)
            AND run_json <=> VALUES(run_json),
          updated_at, VALUES(updated_at)),
-       status = VALUES(status),
-       run_json = VALUES(run_json)`,
+       status = IF(relay_id = VALUES(relay_id), VALUES(status), status),
+       run_json = IF(relay_id = VALUES(relay_id), VALUES(run_json), run_json)`,
     [
       run.id,
       run.scheduleId,

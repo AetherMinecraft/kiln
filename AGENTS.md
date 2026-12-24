@@ -60,7 +60,8 @@ Before editing files for a substantial task:
 ## Work
 
 - Use Vite+ (`vp`) and existing Effect patterns.
-- Keep `.agents/skills/kiln-cli/SKILL.md` in sync with CLI changes.
+- Keep `.agents/skills/kiln-cli/SKILL.md` and its topic guides in `references/`
+  in sync with CLI changes. Include new guides in `apps/cli/src/skill-bundle.ts`.
 - Follow the Testing rules below; prefer browser validation during
   development.
 - Hearth, Relays, and the browser export OpenTelemetry traces, logs, and
@@ -85,6 +86,11 @@ Before editing files for a substantial task:
   a comment saying why.
 - Avoid patching framework/library internals unless explicitly given permission.
 - Use Sonner for transient feedback and shared tooltips
+- Hearth's browser code imports each contract from its module, as
+  `@workspace/contracts/instance-id`, never the package root: the root
+  re-exports every module, so a page importing it builds every schema before
+  it runs, and Hearth's client build refuses it. Server-only code may import
+  the root.
 - Every change the Relay makes to a game server, App, database, or shared
   infrastructure runs in its operation lanes, naming the lane keys it
   changes, never a lock, queue or busy flag of its own. Hearth's control
@@ -119,18 +125,24 @@ Before editing files for a substantial task:
 
 ## Testing
 
-Tests exist to catch breakage that is expensive and hard to notice by hand.
-Add or keep a test only when it protects one of:
+Kiln is tested by using it. The suite is small on purpose, and has been cut
+down three times: by default, a change comes with no new test. Check it in the
+browser, the CLI or a dev stack instead.
 
-- Security boundaries: authentication, permissions, credentials and secrets,
-  path traversal, SSRF, parsing untrusted input.
-- Data loss: backups, restores, file writes, migrations, deletion ordering.
-- Formats that outlive a release: Docker labels, on-disk and backup formats,
-  stored data, CLI config, release manifests, and the update path an outdated
-  Relay uses.
-- Non-trivial state machines and concurrency: power state, crash recovery,
-  reconnects, races, cancellation.
-- A regression you just fixed.
+Add or keep a test only when all of these hold:
+
+- What it catches is severe: someone gets access they must not have, a secret
+  leaks, data is lost or corrupted, or an update or restore strands an
+  existing installation.
+- It is silent: someone using the feature normally would not notice.
+- Nothing else covers it: types, lint, a database constraint, or another test.
+- It is fast and deterministic: no real sleeps, races or polling.
+
+Fixing a bug is not by itself a reason for a test; it must pass the same bar.
+Test a rule once, where it is decided, not again for each feature that uses
+it. Add a case to an existing file before adding a file: each file costs
+seconds of imports. Delete a test that turns flaky rather than retrying it,
+unless what it guards is worth fixing it for.
 
 Don't write tests that:
 
@@ -153,8 +165,9 @@ How to write them:
   clock), swap the Effect service or Layer that production already uses for
   it, or fake it at that single boundary.
 - Web code that touches MySQL runs against a real database with
-  `apps/web/src/test/database.ts`; assert rows and results. CI runs these
-  suites on MySQL, and on MariaDB too: those under `src/effect` for a pull
+  `apps/web/src/test/database.ts`; assert rows and results. A run migrates one
+  database and copies it for each worker, so never replay the migrations in a
+  test. CI runs these suites on MySQL, and on MariaDB too: those under `src/effect` for a pull
   request, all of them on `main`. Locally run `pnpm dev:docker:test` on the
   box's shared MySQL. Hearth's SQL must work on both, so write
   `LOCK IN SHARE MODE`, `JSON_UNQUOTE(JSON_EXTRACT(...))` and

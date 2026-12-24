@@ -5,6 +5,8 @@ import {
   createStart,
 } from "@tanstack/react-start"
 
+import { kilnDocument, kilnWorkspaceHeader } from "./lib/admin-view"
+import { withDocumentReads } from "./effect/document-reads"
 import { tapPromiseError } from "./effect/promise"
 import {
   getRenderedAccount,
@@ -40,7 +42,7 @@ const tracingMiddleware = createMiddleware().server(
           async () =>
             handlerType === "serverFn"
               ? serveServerFunctionRequest(span, async () => next())
-              : next(),
+              : withDocumentReads(request, async () => next()),
           (cause) => {
             // The browser hung up, as when it leaves a page mid-stream:
             // Node ends the request with a connection reset.
@@ -85,11 +87,12 @@ const renderedAccountMiddleware = createMiddleware({ type: "function" }).client(
     const account = getRenderedAccount()
     return tapPromiseError(
       () =>
-        next(
-          account === null
-            ? undefined
-            : { headers: { [renderedAccountHeader]: account } }
-        ),
+        next({
+          headers: {
+            ...(account === null ? {} : { [renderedAccountHeader]: account }),
+            ...(kilnDocument ? { [kilnWorkspaceHeader]: "kiln" } : {}),
+          },
+        }),
       (cause) => {
         if (isAccountChangedError(cause) && !isSessionRotating())
           window.location.reload()
@@ -114,9 +117,7 @@ function reportRequestError(cause: unknown, operation: string): void {
 
 function isConnectionReset(cause: unknown): boolean {
   return (
-    cause instanceof Error &&
-    "code" in cause &&
-    cause.code === "ECONNRESET"
+    cause instanceof Error && "code" in cause && cause.code === "ECONNRESET"
   )
 }
 

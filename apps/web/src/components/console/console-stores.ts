@@ -3,7 +3,6 @@ import type {
   RelayConsoleLevel,
   RelayConsoleLine,
 } from "@workspace/contracts"
-import type { RelayConsoleTransport } from "@/lib/relay-console-stream"
 
 export const consoleLevels: Array<RelayConsoleLevel> = [
   "info",
@@ -23,6 +22,13 @@ export interface ConsoleFilterSnapshot {
   redactSensitive: boolean
 }
 
+// What the viewport shows, read by position: an array, or a list that makes
+// its lines when they're read.
+export interface ConsoleLineList {
+  at: (index: number) => RelayConsoleLine | undefined
+  readonly length: number
+}
+
 export interface ConsoleUiStore {
   clearSelection: () => void
   getFilterSnapshot: () => ConsoleFilterSnapshot
@@ -34,7 +40,7 @@ export interface ConsoleUiStore {
   getSelectedText: () => string
   getTimeModeSnapshot: () => ConsoleTimeMode
   getWrapLinesSnapshot: () => boolean
-  setFilteredLines: (lines: Array<RelayConsoleLine>) => void
+  setFilteredLines: (lines: ConsoleLineList) => void
   setQuery: (query: string) => void
   setTimeMode: (mode: ConsoleTimeMode) => void
   subscribe: (listener: () => void) => () => void
@@ -45,12 +51,16 @@ export interface ConsoleUiStore {
 }
 
 export interface ConsoleStreamSnapshot {
+  // "unavailable" waits for the Relay or for access to come back; the others
+  // that aren't live are still trying, whatever `error` says about the last
+  // attempt.
   connection: "live" | "opening" | "reconnecting" | "unavailable"
   consoleData: RelayConsole | null
   error: string | null
+  // The Relay whose output comes through Hearth only because connecting to it
+  // directly failed.
+  fallbackRelayId: string | null
   loading: boolean
-  transport: RelayConsoleTransport | null
-  transportMessage: string | null
 }
 
 export interface ConsoleStreamStore {
@@ -70,9 +80,8 @@ export function createConsoleStreamStore(): ConsoleStreamStore {
     connection: "opening",
     consoleData: null,
     error: null,
+    fallbackRelayId: null,
     loading: true,
-    transport: null,
-    transportMessage: null,
   }
   const listeners = new Set<() => void>()
   return {
@@ -92,9 +101,8 @@ export function createConsoleStreamStore(): ConsoleStreamStore {
         snapshot.consoleData === nextSnapshot.consoleData &&
         snapshot.connection === nextSnapshot.connection &&
         snapshot.error === nextSnapshot.error &&
-        snapshot.loading === nextSnapshot.loading &&
-        snapshot.transport === nextSnapshot.transport &&
-        snapshot.transportMessage === nextSnapshot.transportMessage
+        snapshot.fallbackRelayId === nextSnapshot.fallbackRelayId &&
+        snapshot.loading === nextSnapshot.loading
       ) {
         return
       }
@@ -117,7 +125,7 @@ export function createConsoleUiStore({
   let timeMode = initialTimeMode
   let wrapLines = true
   let selected = new Set<string>()
-  let filteredLines: Array<RelayConsoleLine> = []
+  let filteredLines: ConsoleLineList = []
   let lastSelected: number | null = null
   let filterSnapshot: ConsoleFilterSnapshot = {
     levels,
@@ -147,11 +155,28 @@ export function createConsoleUiStore({
     getRedactSensitiveSnapshot: () => redactSensitive,
     getSelectedSnapshot: () => selected,
     getSelectedText: () => {
-      const lines: Array<string> = []
-      for (const line of filteredLines) {
-        if (selected.has(line.id)) lines.push(line.text)
+      // The log can be very long, so look outward from the last line clicked,
+      // or back from the newest, until every selected line has turned up.
+      const from = lastSelected ?? filteredLines.length - 1
+      const found: Array<{ index: number; text: string }> = []
+      for (
+        let distance = 0;
+        distance < filteredLines.length && found.length < selected.size;
+        distance += 1
+      ) {
+        for (const index of distance === 0
+          ? [from]
+          : [from - distance, from + distance]) {
+          if (index < 0 || index >= filteredLines.length) continue
+          const line = filteredLines.at(index)
+          if (line && selected.has(line.id))
+            found.push({ index, text: line.text })
+        }
       }
-      return lines.join("\n")
+      return found
+        .sort((left, right) => left.index - right.index)
+        .map(({ text }) => text)
+        .join("\n")
     },
     getTimeModeSnapshot: () => timeMode,
     getWrapLinesSnapshot: () => wrapLines,
@@ -215,4 +240,3 @@ export function createConsoleUiStore({
     },
   }
 }
-

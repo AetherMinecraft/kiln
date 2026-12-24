@@ -1,5 +1,8 @@
-import { Outlet, createFileRoute, redirect } from "@tanstack/react-router"
+import { offerFullView } from "@/lib/route-access"
+import { createFileRoute, redirect } from "@tanstack/react-router"
 
+import { AppWorkspaceShell } from "@/components/app/app-workspace"
+import { workspaceLayout } from "@/components/workspace-layout"
 import { instanceInventoryQueryOptions } from "@/lib/instance-inventory"
 import { appDirectoryQueryOptions } from "@/lib/query-options"
 import { renderRead } from "@/lib/render-reads"
@@ -7,9 +10,10 @@ import { renderRead } from "@/lib/render-reads"
 export const Route = createFileRoute("/_app/app/$appId")({
   staleTime: Infinity,
   beforeLoad: async ({ context, params }) => {
-    const apps = await context.queryClient.ensureQueryData(
-      appDirectoryQueryOptions()
-    )
+    const apps = await context.queryClient.fetchQuery({
+      ...appDirectoryQueryOptions(),
+      staleTime: Infinity,
+    })
     // An app created moments ago may not be in the cached directory yet.
     const app =
       apps.find((candidate) => candidate.id === params.appId) ??
@@ -19,7 +23,10 @@ export const Route = createFileRoute("/_app/app/$appId")({
           staleTime: 0,
         })
       ).find((candidate) => candidate.id === params.appId)
-    if (!app) throw redirect({ to: "/infra/apps", replace: true })
+    if (!app) {
+      offerFullView(context.queryClient)
+      throw redirect({ to: "/infra/apps", replace: true })
+    }
     return { app: { id: app.id, relayId: app.relayId } }
   },
   loader: ({ context }) => {
@@ -36,5 +43,5 @@ export const Route = createFileRoute("/_app/app/$appId")({
       )
     )
   },
-  component: Outlet,
+  component: workspaceLayout(AppWorkspaceShell),
 })

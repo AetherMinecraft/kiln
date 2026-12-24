@@ -2,6 +2,7 @@ import * as React from "react"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
 import { Link } from "@tanstack/react-router"
 import {
+  CalendarClock,
   Check,
   CircleAlert,
   CircleOff,
@@ -14,6 +15,7 @@ import {
   History as RotateCcwClock,
   Trash2,
   TriangleAlert,
+  UserRound,
   X,
 } from "lucide-react"
 
@@ -42,11 +44,12 @@ import {
   backupLatestFailure,
   type BackupFailure,
 } from "@/lib/backup-failure-presentation"
+import { backupOriginLabel } from "@/lib/backup-origin"
 import {
   backupShowsArchivedLocalArtifact,
   backupTaskUploadProgressPercent,
 } from "@/lib/backup-progress-presentation"
-import { resetActiveBackupRunsToFirstPage } from "@/lib/backup-runs-cache"
+import { refreshChangedBackupRuns } from "@/lib/hearth-realtime"
 import {
   cancelBackup,
   copyBackupToDestination,
@@ -61,6 +64,7 @@ import type {
   BackupTargetIdentity,
 } from "@/components/backups/state"
 import { formatBytes } from "@/lib/format-bytes"
+import { tableTimingAttributes } from "@/lib/table-timing"
 
 type BackupAvailabilityTagView = {
   error: string | null
@@ -307,7 +311,11 @@ const ActiveBackupTaskState = React.memo(function ActiveBackupTaskState({
             <BackupCurrentPath path={backup.taskCurrentPath} />
           ) : null}
         </div>
-        <BackupElapsedTimer startedAt={backup.taskStartedAt} />
+        <BackupElapsedTimer
+          startedAt={
+            backup.taskStatus === "running" ? backup.taskStartedAt : null
+          }
+        />
       </div>
     </div>
   )
@@ -492,9 +500,19 @@ const CancelBackupButton = React.memo(function CancelBackupButton({
         type: "error",
       })
     },
-    onSuccess: async () => {
-      await resetActiveBackupRunsToFirstPage(queryClient)
-      showToast({ message: "Backup cancelled", type: "success" })
+    onSuccess: async ({ relayAccepted }) => {
+      await refreshChangedBackupRuns(queryClient, [backup.id])
+      showToast({
+        message: "Backup cancelled",
+        // It may have started there before the Relay went away.
+        ...(relayAccepted
+          ? {}
+          : {
+              description:
+                "Its Relay can't be reached now. If it has started, it stops when the Relay is back.",
+            }),
+        type: "success",
+      })
     },
   })
 
@@ -523,11 +541,13 @@ const CancelBackupButton = React.memo(function CancelBackupButton({
 })
 
 export const BackupNameEditor = React.memo(function BackupNameEditor({
+  firstRow,
   backupId,
   editable,
   nameStore,
   name,
 }: {
+  firstRow?: boolean
   backupId: string
   editable: boolean
   nameStore: BackupNameStore
@@ -561,7 +581,7 @@ export const BackupNameEditor = React.memo(function BackupNameEditor({
     },
     onSuccess: async (result: { name: string }) => {
       nameStore.set(backupId, result.name)
-      await resetActiveBackupRunsToFirstPage(queryClient)
+      await refreshChangedBackupRuns(queryClient, [backupId])
       setEditing(false)
       showToast({
         message: "Backup renamed",
@@ -645,6 +665,7 @@ export const BackupNameEditor = React.memo(function BackupNameEditor({
         <>
           <p
             className="min-w-0 truncate text-sm leading-6 font-semibold"
+            {...(firstRow && tableTimingAttributes)}
             title={currentName}
           >
             {currentName}
@@ -712,7 +733,7 @@ export const BackupAvailabilityTags = React.memo(
         })
       },
       onSuccess: async () => {
-        await resetActiveBackupRunsToFirstPage(queryClient)
+        await refreshChangedBackupRuns(queryClient, [backup.id])
         showToast({
           message: "Backup copy started",
           type: "success",
@@ -1034,9 +1055,27 @@ const BackupTargetAnchor = React.memo(function BackupTargetAnchor({
   }
 
   return (
-    <Link className={className} preload="intent" to="/kiln/info">
+    <Link className={className} preload="intent" to="/kiln/system">
       {children}
     </Link>
+  )
+})
+
+/** What started a backup: a schedule, a person, a restore or a deletion. */
+export const BackupOrigin = React.memo(function BackupOrigin({
+  reason,
+  startedBy,
+}: Pick<Backup, "reason" | "startedBy">) {
+  const label = backupOriginLabel({ reason, startedBy })
+  const Icon = reason === "scheduled" ? CalendarClock : UserRound
+  return (
+    <p
+      className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground"
+      title={label}
+    >
+      <Icon aria-hidden className="size-3 shrink-0" />
+      <span className="truncate">{label}</span>
+    </p>
   )
 })
 

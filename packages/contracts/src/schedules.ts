@@ -3,6 +3,12 @@ import { Result } from "effect"
 import { z } from "zod"
 
 import { appServiceNameSchema } from "./app-keys.js"
+import {
+  normalizeScheduleCron,
+  scheduleCronAliases,
+  type ScheduleCronAlias,
+} from "./schedule-cron.js"
+import { dockerCleanupSelectionSchema } from "./docker-cleanup.js"
 import { instanceIdSchema } from "./instance-id.js"
 import {
   backupConsistencySchema,
@@ -16,9 +22,102 @@ export const scheduleActionTypeSchema = z.enum([
   "backup",
   "power",
   "wait",
+  "deploy",
+  "check_updates",
+  "security_scan",
+  "docker_cleanup",
+  "sync",
+  "run_schedule",
+  "update_kiln",
 ])
 
 export type ScheduleActionType = z.infer<typeof scheduleActionTypeSchema>
+
+// An ordered sequence has one clock. A wait follows the other steps on
+// either clock. Only steps described by the Relay protocol may run offline.
+export const scheduleExecutors: Record<
+  ScheduleActionType,
+  "relay" | "hearth" | "either"
+> = {
+  deploy: "hearth",
+  check_updates: "hearth",
+  security_scan: "hearth",
+  docker_cleanup: "hearth",
+  sync: "hearth",
+  run_schedule: "hearth",
+  update_kiln: "hearth",
+  console_command: "relay",
+  backup: "relay",
+  power: "relay",
+  wait: "either",
+}
+
+export function scheduleRequiresAdmin(type: ScheduleActionType) {
+  return type === "sync" || type === "run_schedule" || type === "update_kiln"
+}
+
+export function runsInHearth(actions: readonly Pick<ScheduleAction, "type">[]) {
+  return actions.some((action) => scheduleExecutors[action.type] === "hearth")
+}
+
+export function scheduleExecutionIssue(
+  actions: readonly ScheduleAction[],
+  targets: readonly ScheduleTarget[]
+) {
+  const update = actions.findIndex((action) => action.type === "update_kiln")
+  if (update !== -1) {
+    if (update !== actions.length - 1)
+      return "Update Kiln must be the final step because Hearth may restart."
+    if (!targets.some((target) => target.kind === "relay"))
+      return "Select Kiln to update Hearth and every Relay together."
+  }
+  if (
+    actions.some((a) => a.type === "run_schedule") &&
+    !targets.some((t) => t.kind === "relay")
+  )
+    return "Select Kiln to run another schedule."
+  if (!runsInHearth(actions))
+    return targets.some((t) => t.kind === "node")
+      ? "Choose a Hearth action for Relay targets."
+      : targets.some((t) => t.kind === "all")
+        ? "Choose a Hearth action for All instances."
+        : null
+  if (
+    actions.some((a) => a.type === "sync") &&
+    !targets.some((t) => t.kind === "relay")
+  )
+    return "Select Kiln to run an existing GitHub sync."
+  for (const action of actions) {
+    if (action.type !== "security_scan") continue
+    const selected = targets.filter((t) =>
+      scheduleActionAppliesToTarget(action, t)
+    )
+    if (!selected.length && action.mode === "database")
+      return "Select Kiln to refresh the vulnerability database."
+    if (!selected.length && action.mode === "inventory")
+      return "Select Kiln or a Relay to refresh software inventory."
+    if (selected.length > 1 && selected.some((t) => t.kind === "relay"))
+      return "Kiln scans every Relay and instance. Select it on its own."
+    const nodes = new Set(
+      selected.filter((t) => t.kind === "node").map((t) => t.relayId)
+    )
+    if (selected.some((t) => t.kind !== "node" && nodes.has(t.relayId)))
+      return "A Relay scan already includes its instances."
+  }
+  if (targets.filter((target) => target.kind === "relay").length > 1)
+    return "Select Kiln only once. Its actions cover Hearth and every Relay."
+  if (actions.some((action) => scheduleExecutors[action.type] === "relay"))
+    return "Keep Relay steps (Command, Backup and Power) in a separate schedule so they can run offline."
+  if (
+    actions.some(
+      (action) =>
+        action.type !== "wait" &&
+        !targets.some((target) => scheduleActionAppliesToTarget(action, target))
+    )
+  )
+    return "Choose a compatible target for each action."
+  return null
+}
 
 const scheduleActionIdSchema = z.uuid()
 /**
@@ -119,6 +218,46 @@ export const scheduleWaitActionSchema = z
   .strict()
 
 export const scheduleActionSchema = z.discriminatedUnion("type", [
+  z.strictObject({
+    id: scheduleActionIdSchema,
+    type: z.literal("update_kiln"),
+    targetKeys: scheduleActionTargetKeysSchema,
+  }),
+  z.strictObject({
+    id: scheduleActionIdSchema,
+    type: z.literal("run_schedule"),
+    targetKeys: scheduleActionTargetKeysSchema,
+    referenceId: z.uuid(),
+  }),
+  z.strictObject({
+    id: scheduleActionIdSchema,
+    type: z.literal("sync"),
+    targetKeys: scheduleActionTargetKeysSchema,
+    referenceId: z.uuid(),
+  }),
+  z.strictObject({
+    id: scheduleActionIdSchema,
+    type: z.literal("docker_cleanup"),
+    selection: dockerCleanupSelectionSchema.optional(),
+    targetKeys: scheduleActionTargetKeysSchema,
+  }),
+  z.strictObject({
+    id: scheduleActionIdSchema,
+    type: z.literal("security_scan"),
+    // Existing steps request a scan against the current vulnerability data.
+    mode: z.enum(["scan", "inventory", "database"]).optional(),
+    targetKeys: scheduleActionTargetKeysSchema,
+  }),
+  z.strictObject({
+    id: scheduleActionIdSchema,
+    type: z.literal("check_updates"),
+    targetKeys: scheduleActionTargetKeysSchema,
+  }),
+  z.strictObject({
+    id: scheduleActionIdSchema,
+    type: z.literal("deploy"),
+    targetKeys: scheduleActionTargetKeysSchema,
+  }),
   scheduleConsoleCommandActionSchema,
   scheduleBackupActionSchema,
   schedulePowerActionSchema,
@@ -129,7 +268,12 @@ export type ScheduleAction = z.infer<typeof scheduleActionSchema>
 
 // A `relay` target is Kiln itself, backed up on that Relay. A `volume` is
 // a Kiln volume on its Relay, which only a backup step reaches.
+// A node selects the Relay itself for host operations. `all` is every game
+// server, database and App on every Relay, as they are when a step runs; its
+// `relayId` is Kiln's host's, as Kiln's own target's is.
 export const scheduleTargetKindSchema = z.enum([
+  "all",
+  "node",
   "instance",
   "database",
   "app",
@@ -148,19 +292,7 @@ export const scheduleTargetSchema = z
 
 export type ScheduleTarget = z.infer<typeof scheduleTargetSchema>
 
-export const scheduleCronAliases = {
-  daily: "0 0 * * *",
-  hourly: "0 * * * *",
-  monthly: "0 0 1 * *",
-  weekly: "0 0 * * 0",
-} as const
-
-export type ScheduleCronAlias = keyof typeof scheduleCronAliases
-
-export function normalizeScheduleCron(value: string): string {
-  const normalized = value.trim().toLowerCase()
-  return scheduleCronAliases[normalized as ScheduleCronAlias] ?? value.trim()
-}
+export { normalizeScheduleCron, scheduleCronAliases, type ScheduleCronAlias }
 
 // Schedules are stored and run in UTC, whatever the Relay's own time zone.
 // Hearth shows their times in each viewer's browser time zone.
@@ -189,6 +321,51 @@ export function nextScheduleOccurrence(
   })
     .next()
     .toDate()
+}
+
+// One minute, hour or weekday field of numbers or day names, as values,
+// ranges, steps and lists. Not `H`, which picks a different time each time
+// the expression is read.
+const weeklyCronField =
+  /^(?:\*|\d+|[a-z]{3})(?:-(?:\d+|[a-z]{3}))?(?:\/\d+)?(?:,(?:\*|\d+|[a-z]{3})(?:-(?:\d+|[a-z]{3}))?(?:\/\d+)?)*$/iu
+
+/**
+ * Whether a cron expression runs no more often than every `minGapMs` and at
+ * least every `maxGapMs`, judged over the next few weeks. Only expressions
+ * that repeat every week qualify, with any day of the month in any month, so
+ * those weeks show every gap there will ever be. A first run further off
+ * than `maxGapMs` counts as a gap, so a yearly expression can't pass as a
+ * daily one.
+ */
+export function scheduleRunsWithin(
+  expression: string,
+  after: Date | number,
+  bounds: { readonly minGapMs: number; readonly maxGapMs: number }
+): boolean {
+  if (!validateScheduleCron(expression)) return false
+  const [minute, hour, day, month, weekday] =
+    normalizeScheduleCron(expression).split(/\s+/u)
+  if (
+    day !== "*" ||
+    month !== "*" ||
+    ![minute, hour, weekday].every((field) => weeklyCronField.test(field!))
+  )
+    return false
+  const start = new Date(after).getTime()
+  const until = start + Math.max(38 * 86_400_000, 2 * bounds.maxGapMs)
+  const occurrences = CronExpressionParser.parse(
+    normalizeScheduleCron(expression),
+    { currentDate: new Date(start), tz: "UTC" }
+  )
+  let previous = occurrences.next().getTime()
+  if (previous - start > bounds.maxGapMs) return false
+  while (previous < until) {
+    const next = occurrences.next().getTime()
+    const gap = next - previous
+    if (gap < bounds.minGapMs || gap > bounds.maxGapMs) return false
+    previous = next
+  }
+  return true
 }
 
 export const scheduleInputSchema = z.object({
@@ -391,6 +568,14 @@ export type RelayScheduleAction = z.infer<typeof relayScheduleActionSchema>
 
 export const relayScheduleProjectionSchema = scheduleDefinitionSchema
   .safeExtend({
+    targets: z
+      .array(
+        scheduleTargetSchema.extend({
+          kind: scheduleTargetKindSchema.exclude(["node", "all"]),
+        })
+      )
+      .min(1)
+      .max(2000),
     actions: z.array(relayScheduleActionSchema).min(1).max(32),
     /**
      * Which version of what Hearth sends for this schedule and Relay: it
@@ -516,6 +701,59 @@ export const relayScheduleOverviewSchema = z
   })
   .strict()
 
+/**
+ * How a schedule fails, from its newest run that says: enough to tell someone,
+ * and small however much its commands printed.
+ */
+export const scheduleFailureSchema = z.strictObject({
+  error: z.string().max(280).nullable(),
+  finishedAt: z.number().int().nonnegative(),
+  revision: z.number().int().positive(),
+  /** The first target it failed on, if it was on any, and how many it was. */
+  target: z.string().max(120).nullable(),
+  targets: z.number().int().nonnegative(),
+})
+
+export type ScheduleFailure = z.infer<typeof scheduleFailureSchema>
+
+/** How each schedule a Relay runs does, of those with a run that says. */
+export const relayScheduleOutcomesSchema = z.strictObject({
+  outcomes: z.array(
+    z.strictObject({
+      failure: scheduleFailureSchema.nullable(),
+      scheduleId: z.uuid(),
+    })
+  ),
+})
+
+const attemptFailed = ({ status }: ScheduleActionAttempt) =>
+  status === "failed" ||
+  status === "interrupted" ||
+  status === "skipped_missing" ||
+  status === "unknown"
+
+/** What there is to tell of a run that failed, wholly or in part. */
+export function scheduleFailure(run: ScheduleRun): ScheduleFailure {
+  const targets = run.targetRuns.filter(
+    ({ status }) => status === "failed" || status === "interrupted"
+  )
+  const [first] = targets
+  const error =
+    first?.error ??
+    first?.attempts.find(attemptFailed)?.error ??
+    run.sequenceAttempts.find(attemptFailed)?.error ??
+    (run.status === "interrupted"
+      ? "It was interrupted before it finished"
+      : null)
+  return {
+    error: error?.split("\n")[0]?.trim().slice(0, 280) || null,
+    finishedAt: run.finishedAt,
+    revision: run.revision,
+    target: first?.target.name ?? null,
+    targets: targets.length,
+  }
+}
+
 export function scheduleStableId(...parts: ReadonlyArray<string | number>) {
   const value = parts.map(String).join("\u001f")
   return [0x811c9dc5, 0x9e3779b9, 0x85ebca6b, 0xc2b2ae35]
@@ -578,6 +816,11 @@ export function scheduledBackupArtifactId(backupId: string) {
 export const scheduledBucketBackupRequestSchema = z
   .object({
     actionId: scheduleActionIdSchema,
+    /**
+     * When the step was due, by the Relay's clock. The same backup already
+     * waiting, or started since, is answered in place of a new one.
+     */
+    dueAt: z.number().int().nonnegative(),
     members: z
       .array(
         z
@@ -598,6 +841,8 @@ export const scheduledBucketBackupRequestSchema = z
     // A time a `Date` holds, which names the backup.
     scheduledAt: z.number().int().nonnegative().max(8_640_000_000_000_000),
     scheduleId: z.uuid(),
+    /** One it was given to share can't stand for the step's: share none. */
+    shareNone: z.literal(true).optional(),
     /**
      * Asked together, as one batch: volumes, and what stops with them.
      * Hearth names the batch.
@@ -622,6 +867,8 @@ export const scheduledBucketBackupReplySchema = z.discriminatedUnion("taken", [
           z
             .object({
               backupId: z.uuid(),
+              /** Something else asked for it, and it serves this step too. */
+              shared: z.boolean(),
               targetId: z.string().min(1).max(120),
               targetKind: z.enum(["instance", "database", "relay", "volume"]),
               taskId: z.uuid(),
@@ -672,10 +919,31 @@ export function resolveScheduleBackupName(
 export function scheduleActionSupportsTarget(
   action: {
     action?: "kill" | "restart" | "start" | "stop"
+    mode?: string
     type: ScheduleActionType
   },
   target: Pick<ScheduleTarget, "kind">
 ): boolean {
+  if (target.kind === "all")
+    return action.type === "check_updates" || action.type === "wait"
+  if (action.type === "deploy")
+    return (
+      target.kind === "instance" ||
+      target.kind === "app" ||
+      target.kind === "database"
+    )
+  if (action.type === "security_scan") {
+    if (action.mode === "database") return target.kind === "relay"
+    if (action.mode === "inventory")
+      return target.kind === "relay" || target.kind === "node"
+    return target.kind !== "volume"
+  }
+  if (target.kind === "node") return action.type === "docker_cleanup"
+  if (action.type === "docker_cleanup") return false
+  if (action.type === "check_updates") return target.kind !== "volume"
+  if (action.type === "sync") return target.kind === "relay"
+  if (action.type === "run_schedule") return target.kind === "relay"
+  if (action.type === "update_kiln") return target.kind === "relay"
   if (action.type === "wait") return true
   // A game server's goes to its console; a database's runs in its
   // container's shell, and an App's in one of its services'. Kiln and a
@@ -690,6 +958,31 @@ export function scheduleTargetKey(
   target: Pick<ScheduleTarget, "id" | "kind" | "relayId">
 ) {
   return `${target.relayId}:${target.kind}:${target.id}`
+}
+
+/**
+ * A step once the targets whose keys `removed` matches are gone: one that
+ * named some of them names the rest, and one that named only them keeps an
+ * empty list rather than running on every target. A command forgets the
+ * services it ran in on them.
+ */
+export function scheduleActionWithoutTargets(
+  action: ScheduleAction,
+  removed: (key: string) => boolean
+): ScheduleAction {
+  const scoped =
+    action.type === "wait" || action.targetKeys === undefined
+      ? action
+      : {
+          ...action,
+          targetKeys: action.targetKeys.filter((key) => !removed(key)),
+        }
+  if (scoped.type !== "console_command" || !scoped.services) return scoped
+  const services = Object.fromEntries(
+    Object.entries(scoped.services).filter(([key]) => !removed(key))
+  )
+  const { services: _all, ...rest } = scoped
+  return Object.keys(services).length > 0 ? { ...rest, services } : rest
 }
 
 /**
@@ -718,6 +1011,7 @@ export function scheduleActionNeedsNamedTarget(
 export function scheduleActionAppliesToTarget(
   action: {
     authorizedTargets?: 2
+    mode?: string
     targetKeys?: ReadonlyArray<string>
     action?: "kill" | "restart" | "start" | "stop"
     type: ScheduleActionType

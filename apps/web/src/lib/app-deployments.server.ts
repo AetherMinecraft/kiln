@@ -39,6 +39,7 @@ import {
   claimImageUpdateEffect,
   loadInstanceUpdateEffect,
 } from "@/effect/instance-updates"
+import { Database } from "@/effect/database"
 import { DatabaseError, ExternalServiceError } from "@/effect/errors"
 import {
   findGitHubBranchActorEffect,
@@ -60,6 +61,7 @@ import {
   settleNotificationsEffect,
 } from "@/effect/notifications"
 import { promiseEffect } from "@/effect/promise"
+import { openAppRegistryLoginsEffect } from "@/effect/registry-logins"
 import {
   findResourceDeletionEffect,
   unfinishedDeletionStatuses,
@@ -73,14 +75,19 @@ import {
 } from "@/operations/durable"
 import { currentActingUser } from "@/operations/acting-user"
 import { developmentBypassUserId } from "@/lib/development-bypass"
-import { loadOperation } from "@/operations/records"
+import { loadOperation, waitingOperation } from "@/operations/records"
 import { RelayCommandError, relayCommand } from "@/operations/relay-command"
 import { appDeploymentLocks } from "@/lib/app-lanes"
 import { appDatabaseConnectionsHandedOverEffect } from "@/lib/app-database-connections.server"
 import { databasesProvisioningEffect } from "@/lib/provisioning.server"
+import { polledGitHubSources } from "@/lib/github-webhooks.server"
 import type { NotificationContent } from "@/lib/notifications"
 import { publishRealtimeChange } from "@/lib/realtime-source.server"
-import { relayConnected, relayRpc } from "@/lib/relay-connection"
+import {
+  relayConnected,
+  relayHoldsDeployments,
+  relayRpc,
+} from "@/lib/relay-connection"
 import {
   listPersistedRelaysEffect,
   type PersistedRelay,
@@ -108,6 +115,8 @@ const followIntervalLater = Duration.seconds(10)
 const provisionWindows = 2
 
 export interface AppDeploymentRequest {
+  /** Its Relay restarted during this deployment, which is made once more. */
+  again?: boolean
   appId: string
   /** An update that is a newer revision of its Brick, already saved. */
   brick?: boolean
@@ -241,7 +250,7 @@ const prepareAppDeploymentEffect = Effect.fn("Apps.deploy.prepare")(function* (
   // An image update deploys the digest on offer. A revision of its Brick
   // deploys the configuration the revision just made, as any deploy does.
   const imageDigest =
-    request.trigger === "update" && !request.brick
+    request.trigger === "update" && !request.brick && !request.again
       ? yield* imageUpdateDigest(app.config, request, id)
       : request.imageDigest
   if (imageDigest === null) return null
@@ -251,7 +260,8 @@ const prepareAppDeploymentEffect = Effect.fn("Apps.deploy.prepare")(function* (
       : undefined
   if (github === null) return null
   // A commit deployed again, as a rollback, holds until a new one lands.
-  // One skipped before deploys once a trusted account pushes it again.
+  // One skipped before deploys once a trusted account pushes it again, and
+  // one its Relay's restart cut off deploys whichever ask comes to it next.
   const head =
     github && automatic
       ? (yield* latestAppDeploymentsEffect(request.appId)).head
@@ -259,7 +269,8 @@ const prepareAppDeploymentEffect = Effect.fn("Apps.deploy.prepare")(function* (
   if (
     github &&
     head?.commitSha === github.commit.sha &&
-    (head.status !== "skipped" || github.skipped)
+    (head.status !== "skipped" || github.skipped) &&
+    head.status !== "unknown"
   ) {
     return null
   }
@@ -890,7 +901,7 @@ const checkAppDeploymentEffect = Effect.fn("Apps.deployment.check")(function* (
   }
   const finished = yield* finishAppDeploymentEffect(record.id, {
     error: app
-      ? "Kiln lost track of this deployment; its app's logs show what happened"
+      ? "Its Relay restarted before this deployment finished"
       : "The app is no longer on its Relay",
     finishedAt: new Date(yield* Clock.currentTimeMillis).toISOString(),
     rolling: null,
@@ -1010,6 +1021,11 @@ const DeployInput = Schema.Struct({
   /** Builds without the cache, whatever joins it: it's how, not what. */
   noCache: Schema.optionalKey(Schema.Boolean),
   /**
+   * The same ask, made once more because its Relay restarted during the
+   * deployment. An image update's names the digest it was deploying.
+   */
+  again: Schema.optionalKey(Schema.Boolean),
+  /**
    * Whether the App followed its Kiln file when this was asked, which
    * decides what the deployment holds: the file is applied under its
    * `#config` and `#dns`.
@@ -1032,7 +1048,9 @@ const requester = (
  * from then until its Relay says the deployment ended, so the next waits
  * its turn behind it. Every ask, whatever made it, queues one under the
  * app, and what's asked while one waits joins it: the newest ask's trigger
- * and target win, a poll changing nothing, and a person's ask stays theirs.
+ * and target win, a deployment made again changing nothing and a poll only
+ * keeping an older push from being what deploys, and a person's ask stays
+ * theirs.
  * The token that checks out a GitHub app's commit is made as it's sent,
  * and a reply lost to a restart is read back rather than sent again: the
  * Relay's current deployment of the app is this one, since only this
@@ -1040,30 +1058,44 @@ const requester = (
  */
 export const deployAppKind = "app.deploy"
 
+// A poll that finds another commit than the push or poll waiting can't tell
+// which is newer, so what waits deploys its branch's newest when its turn
+// comes: keeping its own would leave a push GitHub never delivered missed.
+// That may be its first try, whatever the one waiting was.
+const joinedByPoll = (waiting: DeployInput, asked: DeployInput) => {
+  const { again: _again, commit, ...rest } = waiting
+  return (waiting.trigger === "push" || waiting.trigger === "poll") &&
+    commit?.value !== asked.commit?.value
+    ? rest
+    : waiting
+}
+
 export const deployAppOperation = durableOperation({
   join: (waiting, asked): DeployInput =>
-    asked.trigger === "poll"
+    asked.again
       ? waiting
-      : {
-          appId: asked.appId,
-          relayId: asked.relayId,
-          trigger: asked.trigger,
-          ...(asked.commit && { commit: asked.commit }),
-          ...(asked.image && { image: asked.image }),
-          // A person's ask stays theirs, with how they asked.
-          ...requester(asked.requestedBy ? asked : waiting),
-          ...((waiting.awaitProvisioning || asked.awaitProvisioning) && {
-            awaitProvisioning: true,
-          }),
-          // A revision of its Brick is in its configuration by the time
-          // it's asked for, and stays to deploy whatever joins: an update
-          // that ends up the newest ask deploys that configuration, pulling
-          // its image as it stands, not the image offered for the one before.
-          ...((waiting.brick || asked.brick) && { brick: true }),
-          ...((waiting.noCache || asked.noCache) && { noCache: true }),
-          // What joins holds what the one waiting does.
-          ...(waiting.follows && { follows: true }),
-        },
+      : asked.trigger === "poll"
+        ? joinedByPoll(waiting, asked)
+        : {
+            appId: asked.appId,
+            relayId: asked.relayId,
+            trigger: asked.trigger,
+            ...(asked.commit && { commit: asked.commit }),
+            ...(asked.image && { image: asked.image }),
+            // A person's ask stays theirs, with how they asked.
+            ...requester(asked.requestedBy ? asked : waiting),
+            ...((waiting.awaitProvisioning || asked.awaitProvisioning) && {
+              awaitProvisioning: true,
+            }),
+            // A revision of its Brick is in its configuration by the time
+            // it's asked for, and stays to deploy whatever joins: an update
+            // that ends up the newest ask deploys that configuration, pulling
+            // its image as it stands, not the image offered for the one before.
+            ...((waiting.brick || asked.brick) && { brick: true }),
+            ...((waiting.noCache || asked.noCache) && { noCache: true }),
+            // What joins holds what the one waiting does.
+            ...(waiting.follows && { follows: true }),
+          },
   // What's asked holds what the deployment waiting does, whether or not
   // the App follows its Kiln file by now.
   asWaiting: (waiting, { follows: _asked, ...asked }): DeployInput => ({
@@ -1075,20 +1107,25 @@ export const deployAppOperation = durableOperation({
   kind: deployAppKind,
   locks: (input) =>
     appDeploymentLocks(input.relayId, input.appId, input.follows === true),
-  // Starts once its Relay is there to deploy it, has the databases it
-  // keeps for the app (handed over as its own operation, started here if
-  // it's not), runs no deployment from before deployments queued, which
-  // nothing holds: the minute sweep settles that, and has no database of
-  // the app still provisioning, whose network its containers couldn't join.
-  // Until then it waits, holding nothing, so what's asked meanwhile joins
-  // it, it can be cancelled, and a deletion of the app isn't kept waiting.
+  // Starts once its Relay is there to deploy it and not about to restart,
+  // has the databases it keeps for the app (handed over as its own
+  // operation, started here if it's not), runs no deployment from before
+  // deployments queued, which nothing holds: the minute sweep settles that,
+  // and has no database of the app still provisioning, whose network its
+  // containers couldn't join. Until then it waits, holding nothing, so
+  // what's asked meanwhile joins it, it can be cancelled, and a deletion of
+  // the app isn't kept waiting.
   // One whose Relay is gone starts, to find nothing to deploy.
   ready: (input) =>
     Effect.gen(function* () {
       const relays = yield* listPersistedRelaysEffect()
       const relay = relays.find((item) => item.id === input.relayId)
       if (relay === undefined) return true
-      if (!relay.enabled || !relayConnected(relay.id)) {
+      if (
+        !relay.enabled ||
+        !relayConnected(relay.id) ||
+        relayHoldsDeployments(relay.id)
+      ) {
         return false
       }
       if (!(yield* appDatabaseConnectionsHandedOverEffect(relay))) return false
@@ -1290,6 +1327,7 @@ const askedDeployment = (input: DeployInput) =>
     // joined their ask is Kiln's own.
     const userId = allowed || !automatic ? input.requestedBy : null
     const base = {
+      ...(input.again && { again: true }),
       appId: input.appId,
       ...(input.noCache && { noCache: true }),
       relayId: input.relayId,
@@ -1318,6 +1356,8 @@ const askedDeployment = (input: DeployInput) =>
         : {
             ...base,
             ...(input.brick && { brick: true }),
+            // An update made again deploys the digest it had claimed.
+            ...(input.image && { imageDigest: input.image.value }),
             trigger: input.trigger,
           }
     // Kiln's own asks of an app that deploys from elsewhere now.
@@ -1337,7 +1377,7 @@ const askedDeployment = (input: DeployInput) =>
         ? new Error(
             "Whoever asked for this deployment may no longer deploy the app"
           )
-        : input.trigger === "redeploy"
+        : input.trigger === "redeploy" || input.image
           ? yield* redeployGone(input, app.config)
           : undefined
     return { refused, request }
@@ -1424,8 +1464,66 @@ const deployPlanned = (input: DeployInput, plan: DeployPlan) =>
       })
       if (ended) break
     }
+    yield* Activity.make({
+      name: "again",
+      execute: deployAgain(input, plan),
+    })
     yield* afterDeployment(record, (step) => step)
   })
+
+// Names the commit a GitHub app's deployment was of, since its branch may
+// have a newer one by now that nobody asked for: a push's or poll's as they
+// name theirs, anyone else's as a redeploy of it.
+const sameCommit = (
+  input: DeployInput,
+  { record, token }: DeployPlan
+): Pick<DeployInput, "commit"> & Partial<Pick<DeployInput, "trigger">> => {
+  if (!token || !record.commitSha || !record.repository) return {}
+  if (
+    input.requestedBy === null &&
+    (input.trigger === "push" || input.trigger === "poll")
+  ) {
+    return {
+      commit: {
+        ...(input.commit?.value === record.commitSha &&
+          input.commit.actor && { actor: input.commit.actor }),
+        source: `${token.repositoryId}/${record.branch}`,
+        value: record.commitSha,
+      },
+    }
+  }
+  return {
+    commit: { source: record.repository, value: record.commitSha },
+    trigger: "redeploy",
+  }
+}
+
+/**
+ * Queues a deployment its Relay's restart cut off to be made again, behind
+ * this one, unless something newer waits already. Only once: one that takes
+ * its Relay down each time would otherwise never stop.
+ */
+const deployAgain = (
+  input: DeployInput,
+  plan: DeployPlan
+): Effect.Effect<void, never, Database> =>
+  Effect.gen(function* () {
+    if (input.again) return
+    const ended = yield* loadAppDeploymentEffect(plan.record.id)
+    if (ended?.status !== "unknown") return
+    const { follows: _follows, ...asked } = input
+    yield* queueDeployment({
+      ...asked,
+      ...sameCommit(input, plan),
+      // What an update deploys is claimed by the first try, so it's named.
+      ...(input.trigger === "update" &&
+        plan.image !== null &&
+        plan.record.imageDigest !== null && {
+          image: { source: plan.image, value: plan.record.imageDigest },
+        }),
+      again: true,
+    })
+  }).pipe(Effect.retry({ schedule: whileMySqlIsAway }), Effect.orDie)
 
 /**
  * Deploys an App as part of durable work that holds it whole, as a move of
@@ -1636,14 +1734,28 @@ const deployRequest = ({ appId, ...deploy }: DeployPlan["payload"]) => ({
   kind: "app" as const,
 })
 
-// The payload as it's sent: the app's saved configuration, read now, and a
-// token made now to check out its commit.
+// The app's configuration and the registry logins it pulls its images with,
+// as one save left them, so an old image is never sent with a new login. The
+// logins are read as it's sent and kept nowhere else.
+const configWithLogins = Effect.fnUntraced(
+  function* ({ appId, relayId }: { appId: string; relayId: string }) {
+    const database = yield* Database
+    return yield* database.transaction("app_deploy_config", () =>
+      Effect.gen(function* () {
+        const app = yield* loadAppConfigEffect(relayId, appId)
+        const opened = yield* openAppRegistryLoginsEffect(relayId, [appId])
+        return { app, logins: opened.get(appId) ?? [] }
+      })
+    )
+  },
+  Effect.mapError((cause) => sendError("app_config")(cause))
+)
+
+// The payload as it's sent: the app's saved configuration, read now, a
+// token made now to check out its commit, and its registry logins.
 const asSent = (plan: DeployPlan) =>
   Effect.gen(function* () {
-    const app = yield* loadAppConfigEffect(
-      plan.record.relayId,
-      plan.record.appId
-    ).pipe(Effect.mapError(sendError("app_config")))
+    const { app, logins } = yield* configWithLogins(plan.record)
     if (!app) {
       return yield* sendError("app_config")(new Error("App not found"))
     }
@@ -1702,8 +1814,17 @@ const asSent = (plan: DeployPlan) =>
         Effect.mapError(sendError("storage_gateway"))
       )
     }
+    const { deploymentValues } = yield* Effect.promise(
+      () => import("@/server/shared-values.server")
+    )
+    // One that can't be read says which: without it the app's image would
+    // only be reported as missing.
+    const registryLogins = yield* Effect.all(
+      logins.map(({ login }) => login)
+    ).pipe(Effect.mapError(sendError("registry_login")))
     const payload = {
       ...plan.payload,
+      ...(registryLogins.length > 0 ? { registryLogins } : {}),
       ...(app.storageGateway ? { storageGateway: true as const } : {}),
       // The Brick its configuration was made from, which the Relay keeps
       // on what it deploys, to say which revision runs.
@@ -1711,7 +1832,12 @@ const asSent = (plan: DeployPlan) =>
         brick: { revision: app.brick.revision, source: app.brick.source },
       }),
       ...(app.peers ? { peers: app.peers } : {}),
-      config: app.config,
+      config: yield* deploymentValues(
+        plan.record.relayId,
+        plan.record.appId,
+        app.config,
+        { ...plan.record, brick: app.brick }
+      ).pipe(Effect.mapError(sendError("app_config"))),
     }
     if (plan.token === null || payload.github === undefined) return payload
     const token = yield* checkoutToken(plan.token).pipe(
@@ -1798,49 +1924,52 @@ export const askAppDeploymentEffect = Effect.fn("Apps.deploy.ask")(
      */
     subject?: string | undefined
   }) {
-    const queue = (follows: boolean) =>
-      queueDurableOperation(
-        deployAppOperation,
-        {
-          appId: ask.appId,
-          relayId: ask.relayId,
-          trigger: ask.trigger,
-          ...(ask.commit && {
-            commit: {
-              ...(ask.commit.actor && { actor: ask.commit.actor }),
-              source: ask.commit.source,
-              value: ask.commit.sha,
-            },
-          }),
-          ...(ask.image && {
-            image: { source: ask.image.source, value: ask.image.digest },
-          }),
-          requestedBy: ask.userId ?? null,
-          ...(ask.userId &&
-            ask.subject &&
-            ask.subject !== ask.userId && { requestedAs: ask.subject }),
-          ...(ask.awaitProvisioning && { awaitProvisioning: true }),
-          ...(ask.brick && { brick: true }),
-          ...(ask.noCache && { noCache: true }),
-          ...(follows && { follows: true }),
+    return yield* queueDeployment({
+      appId: ask.appId,
+      relayId: ask.relayId,
+      trigger: ask.trigger,
+      ...(ask.commit && {
+        commit: {
+          ...(ask.commit.actor && { actor: ask.commit.actor }),
+          source: ask.commit.source,
+          value: ask.commit.sha,
         },
-        { key: appDeployKey(ask.relayId, ask.appId) }
-      )
-    // One that follows its Kiln file holds its configuration and DNS too,
-    // to apply the file under. An App that can't be read holds neither.
-    const follows = yield* loadAppKilnFileEffect(ask.relayId, ask.appId).pipe(
-      Effect.map((kilnFile) => kilnFile !== null),
-      Effect.catch(() => Effect.succeed(false))
-    )
-    // What joins a deployment waiting holds what that one does
-    // (`asWaiting`): one asked before the App began or stopped following
-    // is joined as it was asked, and says so when its turn comes if it
-    // holds too little.
-    const id = yield* queue(follows)
-    publishAppDeploymentChange(ask.relayId)
-    return id
+      }),
+      ...(ask.image && {
+        image: { source: ask.image.source, value: ask.image.digest },
+      }),
+      requestedBy: ask.userId ?? null,
+      ...(ask.userId &&
+        ask.subject &&
+        ask.subject !== ask.userId && { requestedAs: ask.subject }),
+      ...(ask.awaitProvisioning && { awaitProvisioning: true }),
+      ...(ask.brick && { brick: true }),
+      ...(ask.noCache && { noCache: true }),
+    })
   }
 )
+
+const queueDeployment = Effect.fnUntraced(function* (
+  asked: Omit<DeployInput, "follows">
+) {
+  // One that follows its Kiln file holds its configuration and DNS too,
+  // to apply the file under. An App that can't be read holds neither.
+  const follows = yield* loadAppKilnFileEffect(asked.relayId, asked.appId).pipe(
+    Effect.map((kilnFile) => kilnFile !== null),
+    Effect.catch(() => Effect.succeed(false))
+  )
+  // What joins a deployment waiting holds what that one does
+  // (`asWaiting`): one asked before the App began or stopped following
+  // is joined as it was asked, and says so when its turn comes if it
+  // holds too little.
+  const id = yield* queueDurableOperation(
+    deployAppOperation,
+    { ...asked, ...(follows && { follows: true }) },
+    { key: appDeployKey(asked.relayId, asked.appId) }
+  )
+  publishAppDeploymentChange(asked.relayId)
+  return id
+})
 
 /** What an app's deployments queue under, one waiting at a time. */
 export const appDeployKey = (relayId: string, appId: string) =>
@@ -1850,8 +1979,9 @@ export const appDeployKey = (relayId: string, appId: string) =>
  * Every minute: settles a deployment recorded as running that nothing
  * follows, as one from before deployments ran in lanes or a game server's
  * that a Hearth restart cut off, and checks the
- * branches of apps whose source GitHub can't push to, asking those whose
- * branch moved past what they last deployed.
+ * branches of apps whose source GitHub can't push to, and of every app as
+ * Hearth starts, asking those whose branch moved past what they last
+ * deployed.
  */
 export function startAppDeploymentPolling(): void {
   globalThis.kilnAppDeploymentPoller ??= forkAppWorker(
@@ -1867,7 +1997,7 @@ export function startAppDeploymentPolling(): void {
       // A game server's deployment a Hearth restart cut off.
       yield* settleStaleServerDeploymentsEffect().pipe(Effect.ignore)
       const sources = yield* loadAutoDeployGitHubSourcesEffect({
-        polled: true,
+        polled: polledGitHubSources(),
       })
       for (const source of sources) yield* pollApp(source)
     }).pipe(
@@ -1902,7 +2032,15 @@ const pollApp = (source: AppGitHubSource) =>
     // Before a first deployment, the commit already present at creation
     // isn't a push. A new commit, even before the first poll, still is.
     if (last === null && source.baselineCommit === head) return
-    if (last?.commitSha === head) return
+    // What's live is the newest, unless a push the branch has since moved back
+    // from still waits, which this has deploy nothing.
+    if (last?.commitSha === head) {
+      const waiting = yield* waitingOperation(
+        deployAppKind,
+        appDeployKey(source.relayId, source.appId)
+      )
+      if (waiting === null) return
+    }
     yield* askAppDeploymentEffect({
       appId: source.appId,
       commit: {

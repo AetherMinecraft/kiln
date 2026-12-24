@@ -1,12 +1,12 @@
 import * as React from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { Link } from "@tanstack/react-router"
+import { databaseTailscaleMember } from "@workspace/contracts/app-keys"
 import {
   databaseConnectionUrl,
   databaseEngineHasNamedDatabase,
-  type ResourceLimits,
-  databaseTailscaleMember,
-} from "@workspace/contracts"
+} from "@workspace/contracts/database-login"
+import type { ResourceLimits } from "@workspace/contracts/resource-limits"
 import {
   ArrowRight,
   Cable,
@@ -49,7 +49,6 @@ import {
   InfoSectionLink,
 } from "@/components/info-page"
 import { InstanceContainerSection } from "@/components/instance-container-section"
-import { InstanceFavoriteToggle } from "@/components/instance-favorite"
 import {
   InstanceProfile,
   InstanceProfileBrick,
@@ -100,6 +99,7 @@ export function DatabaseProfile({
   )
   return (
     <InstanceProfile
+      alias="inline"
       brick={
         <InstanceProfileBrick
           icon={
@@ -113,15 +113,8 @@ export function DatabaseProfile({
           {engineProductLabel(database)}
         </InstanceProfileBrick>
       }
-      favorite={
-        <InstanceFavoriteToggle
-          id={database.id}
-          kind="database"
-          name={database.name}
-          relayId={database.relayId}
-          variant="outline"
-        />
-      }
+      kind="database"
+      relayId={database.relayId}
       icon={<EditableIcon canEdit={canRename} editor={editor} />}
       id={database.id}
       idLabel="database ID"
@@ -372,18 +365,20 @@ export function DatabaseDataSection({
 // Opens a database's backups on the Backups page, where they're restored.
 // With none finished yet, it says so instead.
 export function RestoreBackupLink({
+  disabledReason,
   emptyMessage,
   relayId,
   search,
   target,
 }: {
+  disabledReason?: string
   emptyMessage: string
   relayId: string
   search: { kind: "database" | "relay"; relay: string; server: string }
   target: BackupTarget
 }) {
   const { data } = useQuery(backupUsageQueryOptions(relayId, target))
-  if (data && data.quantityAvailable > 0) {
+  if (!disabledReason && data && data.quantityAvailable > 0) {
     return (
       <InfoSectionLink to="/backups/runs" search={search}>
         Restore Backup
@@ -397,7 +392,7 @@ export function RestoreBackupLink({
     </Button>
   )
   // Still counting: disabled, with nothing to explain yet.
-  if (!data) return disabled
+  if (!data && !disabledReason) return disabled
   return (
     <Tooltip>
       {/* A disabled button gets no hover, so its wrapper takes it. */}
@@ -407,7 +402,7 @@ export function RestoreBackupLink({
         </span>
       </TooltipTrigger>
       <TooltipContent side="bottom" sideOffset={6}>
-        {emptyMessage}
+        {disabledReason ?? emptyMessage}
       </TooltipContent>
     </Tooltip>
   )

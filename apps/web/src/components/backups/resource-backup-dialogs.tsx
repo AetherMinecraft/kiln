@@ -31,7 +31,9 @@ import {
   useRestoreDestination,
   type RestoreDestination,
 } from "@/components/backups/restore-destination"
-import { resetActiveBackupRunsToFirstPage } from "@/lib/backup-runs-cache"
+import { useStartBackup } from "@/components/backups/start-backup"
+import { rereadShownBackupRuns } from "@/lib/backup-runs-cache"
+import { refreshChangedBackupRuns } from "@/lib/hearth-realtime"
 import {
   appDirectoryQueryOptions,
   backupStorageQueryOptions,
@@ -39,7 +41,6 @@ import {
   relayVolumesQueryOptions,
 } from "@/lib/query-options"
 import {
-  createBackupRun,
   resolveUnfinishedRestore,
   restoreResourceBackup,
 } from "@/server/backups"
@@ -62,6 +63,7 @@ export function ResourceBackupDialog({
   relayId,
   stoppedUnavailable,
   target,
+  targetName,
   title,
 }: {
   description: React.ReactNode
@@ -70,52 +72,43 @@ export function ResourceBackupDialog({
   relayId: string
   stoppedUnavailable: string | null
   target: { id: string; kind: "volume" }
+  targetName: string
   title: string
 }) {
   const queryClient = useQueryClient()
   const storage = useQuery(backupStorageQueryOptions())
-  const create = useMutation({
-    mutationFn: (
-      configuration: BackupConfiguration
-    ): Promise<{ relayAccepted: boolean }> =>
-      createBackupRun({
-        data: {
-          consistency: configuration.consistency,
-          mode: configuration.mode,
-          name: configuration.name,
-          storageIds: storageIds(configuration),
-          targets: [{ ...target, relayId }],
-        },
-      }),
-    onSuccess: async (result, configuration) => {
-      await Promise.all([
-        resetActiveBackupRunsToFirstPage(queryClient),
-        queryClient.invalidateQueries({ queryKey: ["backups", "app"] }),
-      ])
-      showToast({
-        message: result.relayAccepted
-          ? `${configuration.name} queued`
-          : `${configuration.name} saved and will resume when the Relay reconnects`,
-        type: result.relayAccepted ? "success" : "warning",
-      })
+  const { dialog, error, pending, start } = useStartBackup({
+    onStarted: () => {
+      void queryClient.invalidateQueries({ queryKey: ["backups", "app"] })
       onOpenChange(false)
     },
+    targetName: () => targetName,
   })
   return (
     <BackupConfigurationDialog
       consistencyChoiceFor={() => ({ stoppedUnavailable })}
       description={description}
-      error={create.error?.message}
+      error={error}
       onOpenChange={onOpenChange}
-      onSubmit={(configuration) => create.mutate(configuration)}
+      onSubmit={(configuration) =>
+        start({
+          consistency: configuration.consistency,
+          mode: configuration.mode,
+          name: configuration.name,
+          storageIds: storageIds(configuration),
+          targets: [{ ...target, relayId }],
+        })
+      }
       open={open}
-      pending={create.isPending}
+      pending={pending}
       showTargets={false}
       storage={storage.data ?? []}
-      submitLabel={create.isPending ? "Starting backup…" : "Back up"}
+      submitLabel={pending ? "Starting backup…" : "Back up"}
       targets={[]}
       title={title}
-    />
+    >
+      {dialog}
+    </BackupConfigurationDialog>
   )
 }
 
@@ -208,7 +201,10 @@ export function ResourceRestoreDialog({
       }),
     onSuccess: async (result) => {
       await Promise.all([
-        resetActiveBackupRunsToFirstPage(queryClient),
+        refreshChangedBackupRuns(queryClient, [
+          backup.id,
+          ...(result.safetyBackupId ? [result.safetyBackupId] : []),
+        ]),
         queryClient.invalidateQueries({ queryKey: ["backups", "app"] }),
       ])
       showToast({
@@ -350,7 +346,7 @@ export const UnfinishedRestoreNotice = React.memo(
             queryKey: queryKeys.backups.unfinished,
           }),
           queryClient.invalidateQueries({ queryKey: ["backups", "app"] }),
-          resetActiveBackupRunsToFirstPage(queryClient),
+          rereadShownBackupRuns(queryClient),
         ])
         showToast({
           message:

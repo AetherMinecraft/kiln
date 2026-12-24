@@ -13,6 +13,19 @@ Kiln makes carries a comment naming the game server or app it belongs to.
 Records are DNS-only unless a web route turns on Cloudflare's proxy (below);
 a game server's address always is, since players connect to it directly.
 
+After moving a zone to another Cloudflare account, edit the existing
+connection and paste the new token. If exactly one active zone has the
+same name and the old ID is gone, Kiln keeps the vanity selection and
+default. Choose **Reconnect** to move the existing addresses to that zone.
+Kiln finds copied records by their comments and recreates missing records.
+Reconnecting also lets Kiln resume managing an uncommented copy that
+uniquely matches the record it managed, including its target and proxy
+setting. A different web record still needs **Allow Kiln to manage** (below).
+For a game server, review a conflicting record in Cloudflare and remove it
+only if it's obsolete, then sync DNS. Kiln leaves the old account's records
+alone. If a rename or removal was already in progress, check the new zone
+for unmarked copies of the old name. Kiln won't delete those automatically.
+
 ## On an instance's Network page
 
 Every instance's Network page is one **Routes** table, every way the
@@ -79,6 +92,10 @@ both callers get them. Only an App's Kiln file saves the whole list
 (`webRoutes.save`), beside its owner's routes. They take
 `instance.network.write` of whoever changes them, whatever kind of
 instance they belong to.
+
+`webRoutes.compress` is the exception to one at a time: the Network card's
+switch sets every route an instance serves alike (see
+[Compression](#compression)).
 
 Removing a route on the page offers Undo, which adds it back with its ID:
 an App's primary address that named it names it again, and it goes back
@@ -232,6 +249,30 @@ and turn off **Redirect HTTP to HTTPS** only on the affected web route
 (`httpsRedirect: false` in a [Kiln file](kiln-file.md)). Keep the certificate
 challenge reachable. Check both HTTP and HTTPS through the proxy afterwards.
 
+## Compression
+
+A Relay's own Traefik compresses what web routes and Hearth serve, with
+gzip. Each route says whether it wants that (`compress`, on unless turned
+off), and Traefik takes a change without a restart. The Network card's switch
+has no setting of its own: it turns every route the instance serves on or
+off, except a redirect and one its Kiln file sets.
+
+- Only types that shrink are compressed: pages, styles, scripts, JSON, XML,
+  SVG and uncompressed fonts. Images, video, archives, event streams, JSON
+  lines, WebSockets and part of a file (a range request) pass through as they
+  are, and so does anything the App already compressed.
+- Traefik doesn't look for `Cache-Control: no-transform`: turn it off for a
+  route that relies on that.
+- It takes Traefik v3.6 or later, named in the image's tag. An older Traefik
+  refuses its whole file over a setting it doesn't know, so Kiln writes none
+  for one, or for a tag such as `latest`, and hides the switches.
+- Behind Coolify or another proxy, that proxy decides, and Kiln hides the
+  switches too.
+- Turning it off doesn't stop Cloudflare compressing what goes through its
+  own proxy.
+- Turn it off for a route whose responses mix a secret with text a visitor
+  chooses: their compressed size can give the secret away.
+
 ## Certificates
 
 A Relay running bundled Traefik checks new names before asking Let's
@@ -316,7 +357,7 @@ is assigned. Unmarking a domain stops new addresses under it without
 touching existing ones.
 
 A connection with vanity domains can reserve names on them with
-case-insensitive regular expressions, so nobody else takes `admin` or `www`.
+case-insensitive regular expressions, so nobody else takes `admin`, `profiles` or `www`.
 A `{{bad-words}}` line reserves profanity, from the English list in the
 [`obscenity`](https://github.com/jo3-l/obscenity) package Kiln ships with,
 however it's disguised (`sh1t`, `f-u-c-k`). Reserved names bind everyone but
@@ -411,7 +452,7 @@ both a name under a domain. What differs is the domain's provider:
 | -------------------------------- | ------------------------------------------------------------------------- | ------------------------------------------------------------------------ | ------------------ |
 | A DNS service (Cloudflare today) | Kiln, through the service's API                                           | the Relay (web routes, through its proxy) or a game server's public port | across every Relay |
 | Managed elsewhere                | the domain's owner, by hand                                               | the Relay or a public port, like a DNS service's                         | across every Relay |
-| A tunnel                         | Kiln, in its gateways' CoreDNS, with split DNS sending the domain to them | the member's own address on its gateway, every port, no proxy            | within the tunnel  |
+| A tunnel                         | Kiln, in its gateways' CoreDNS, with split DNS sending the domain to them | every port directly, or [private HTTPS](private-https.md) for Apps       | within the tunnel  |
 
 - One `domain` table replaces `domain_zone` and `tunnel_domain`. A row has
   the domain, its provider, the connection (with its zone) or tunnel behind
@@ -499,7 +540,7 @@ change.
    stopgap goes. Done.
 6. One Domains list: an instance's Network page lists its public and tunnel
    names together, marked by where they live. Done: a tunnel name is a row
-   of the Routes table, reached on every port, and a game server's or an
+   of the Routes table, reached directly or over private HTTPS, and a game server's or an
    App's can be its primary there. Add route's Tunnel form connects and
    names them.
 
@@ -515,5 +556,5 @@ SELECT t.domain FROM kiln_tunnel_domain t JOIN kiln_domain_zone d USING (domain)
 Renaming the tunnel's TLD or removing the vanity domain, then starting Hearth
 again, finishes it; the migration picks up where it stopped.
 
-Not in this: HTTPS for tunnel names, Hearth owning web routes, DNS
+Still to come are Hearth owning web routes, DNS
 following a Relay's proxy mode, and tunnel domains shared per tailnet.

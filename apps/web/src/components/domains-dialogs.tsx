@@ -29,6 +29,11 @@ import {
 } from "@workspace/ui/components/dialog"
 import { Input } from "@workspace/ui/components/input"
 import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@workspace/ui/components/popover"
+import {
   Select,
   SelectContent,
   SelectItem,
@@ -44,6 +49,7 @@ import {
   TooltipTrigger,
 } from "@workspace/ui/components/tooltip"
 
+import { DomainAccountRows } from "@/components/domain-account-rows"
 import type { WebHostnameResourceRef } from "@/components/web-hostname-dns"
 import {
   domainHostname,
@@ -52,7 +58,10 @@ import {
   type VanityDomainChoice,
 } from "@/components/domains-shared"
 import {
+  type CloudflareZone,
+  connectionZones,
   defaultDomainBlacklistPatterns,
+  zoneReplacements,
   domainInZone,
   domainNameSchema,
   validateBlacklistPatterns,
@@ -71,7 +80,6 @@ import {
   removeInstanceDomain,
   saveDomainConnection,
   updateInstanceDomain,
-  type DiscoveredCloudflareZone,
   type ManagedDomainOverview,
   type ResourceWebHostnames,
   type WebHostnameOverview,
@@ -371,6 +379,7 @@ export function DeleteDomainDialog({
 
 /** A Cloudflare zone in the connection's list. */
 interface DomainChoice {
+  account: CloudflareZone["account"]
   /** The suffix Kiln names addresses under: the zone itself. */
   domain: string
   /** A vanity domain, but the current token can't reach its zone. */
@@ -381,10 +390,12 @@ interface DomainChoice {
   zoneName: string
 }
 
+const choiceHasWarning = (choice: DomainChoice) => choice.missing
+
 type TokenCheck =
   | { status: "idle" }
   | { status: "checking" }
-  | { count: number; status: "ready" }
+  | { zones: ReadonlyArray<CloudflareZone>; status: "ready" }
   | { message: string; status: "error" }
 
 /**
@@ -420,8 +431,12 @@ export function DomainConnectionDialog({
     const vanity = new Map(
       connection?.domains.map((domain) => [domain.zoneId, domain]) ?? []
     )
+    const previous = new Map(
+      connection?.previousZones.map((zone) => [zone.id, zone.account])
+    )
     return mergeDiscoveredZones(
       [...vanity.values()].map((domain) => ({
+        account: previous.get(domain.zoneId),
         domain: domain.domain,
         missing: false,
         selected: domain.enabled,
@@ -431,8 +446,8 @@ export function DomainConnectionDialog({
       connection?.zones ?? []
     )
   })
-  const [defaultZoneId, setDefaultZoneId] = React.useState(
-    () => connection?.domains.find((domain) => domain.isDefault)?.zoneId ?? ""
+  const [preferredDomain, setDefaultDomain] = React.useState(
+    () => connection?.domains.find((domain) => domain.isDefault)?.domain ?? ""
   )
   const [tokenCheck, setTokenCheck] = React.useState<TokenCheck>({
     status: "idle",
@@ -477,7 +492,7 @@ export function DomainConnectionDialog({
             setTokenCheck({ message: errorMessage(cause), status: "error" }),
           onSuccess: ({ zones }) => {
             setChoices((current) => mergeDiscoveredZones(current, zones))
-            setTokenCheck({ count: zones.length, status: "ready" })
+            setTokenCheck({ zones, status: "ready" })
           },
         })
       )
@@ -487,6 +502,15 @@ export function DomainConnectionDialog({
     }
   }, [apiToken, connection?.id, saved, scan])
 
+  const transfers = React.useMemo(() => {
+    if (!connection || tokenCheck.status !== "ready") return []
+    const moved = zoneReplacements(
+      connectionZones(connection),
+      tokenCheck.zones
+    )
+    const ids = new Set(moved.values())
+    return tokenCheck.zones.filter((zone) => ids.has(zone.id))
+  }, [connection, tokenCheck])
   const selected = choices.filter((choice) => choice.selected)
   // The first chosen domain stands in until one is picked, unless the owner
   // already has a default on another connection, which saving would move.
@@ -497,7 +521,7 @@ export function DomainConnectionDialog({
       other.domains.some((domain) => domain.isDefault)
   )
   const effectiveDefault =
-    selected.find((choice) => choice.zoneId === defaultZoneId) ??
+    selected.find((choice) => choice.domain === preferredDomain) ??
     (defaultElsewhere ? undefined : selected[0])
   const settle = async (message: string) => {
     await Promise.all([
@@ -564,6 +588,7 @@ export function DomainConnectionDialog({
         blacklistPatterns: reserved.success,
         defaultDomain,
         domains,
+        reconnectZoneIds: transfers.map(({ id }) => id),
         id: connection?.id,
         name: name.trim(),
         platform,
@@ -573,11 +598,14 @@ export function DomainConnectionDialog({
 
   const tokenLength = apiToken.trim().length
   const tokenInvalid = tokenLength < 20 && (!saved || tokenLength > 0)
+  const addressColumn = platform ? kilnProvidedColumn : vanityColumn
 
   return (
     <Dialog open onOpenChange={pending ? undefined : onOpenChange}>
       <DialogContent
-        className={mode === "permissions" ? "sm:max-w-3xl" : "sm:max-w-xl"}
+        className={`overscroll-none max-sm:max-h-[calc(100dvh-1rem)] max-sm:max-w-[calc(100%-1rem)] max-sm:gap-3 max-sm:p-3 ${
+          mode === "permissions" ? "sm:max-w-3xl" : "flex flex-col sm:max-w-2xl"
+        }`}
       >
         <DialogHeader>
           {mode === "settings" ? (
@@ -614,7 +642,7 @@ export function DomainConnectionDialog({
         </DialogHeader>
 
         {mode === "settings" ? (
-          <div className="space-y-4">
+          <div className="flex min-h-0 flex-col gap-3 sm:gap-4">
             <div className="grid gap-3 sm:grid-cols-[minmax(0,0.8fr)_minmax(0,1.2fr)]">
               <div className="space-y-1.5">
                 <div className="flex h-5 items-center">
@@ -660,7 +688,10 @@ export function DomainConnectionDialog({
                     required={!saved}
                     type="password"
                     value={apiToken}
-                    onChange={(event) => setApiToken(event.currentTarget.value)}
+                    onChange={(event) => {
+                      setTokenCheck({ status: "idle" })
+                      setApiToken(event.currentTarget.value)
+                    }}
                   />
                   <Tooltip>
                     <TooltipTrigger asChild>
@@ -682,11 +713,39 @@ export function DomainConnectionDialog({
               </div>
             </div>
 
-            <div className="space-y-1.5">
+            <div className="flex min-h-32 flex-col gap-1.5">
               <div className="flex h-6 items-center justify-between gap-3">
-                <p className="type-control-sm" id="connection-zones">
-                  Domains
-                </p>
+                <div className="flex items-center">
+                  <p className="type-control-sm" id="connection-zones">
+                    Domains
+                  </p>
+                  <Popover>
+                    <PopoverTrigger asChild>
+                      <Button
+                        aria-label="About domain columns"
+                        className="sm:hidden"
+                        size="icon-xs"
+                        type="button"
+                        variant="ghost"
+                      >
+                        <CircleHelp />
+                      </Button>
+                    </PopoverTrigger>
+                    <PopoverContent
+                      aria-label="About domain columns"
+                      className="type-meta max-w-[calc(100vw-2rem)] space-y-2 sm:hidden"
+                      collisionPadding={12}
+                      side="top"
+                    >
+                      {[addressColumn, defaultColumn].map(({ label, hint }) => (
+                        <div key={label}>
+                          <p className="type-label">{label}</p>
+                          <p className="text-muted-foreground">{hint}</p>
+                        </div>
+                      ))}
+                    </PopoverContent>
+                  </Popover>
+                </div>
                 <div className="flex min-w-0 items-center gap-2">
                   {tokenCheck.status === "error" && choices.length > 0 ? (
                     <span className="type-meta flex min-w-0 items-center gap-1 text-destructive">
@@ -722,46 +781,43 @@ export function DomainConnectionDialog({
                   </Tooltip>
                 </div>
               </div>
-              <div className="max-h-60 overflow-y-auto rounded-md border border-border/75 bg-background/35">
+              {/* Keep the absolute radio inputs inside this scroll area so
+                  offscreen rows don't extend the dialog past its footer. */}
+              <div className="relative max-h-[55dvh] overflow-y-auto overscroll-none border-y border-border/75 bg-background/35 max-sm:-mx-3 sm:rounded-md sm:border">
                 <table
                   aria-labelledby="connection-zones"
                   className="w-full table-fixed border-collapse"
                 >
-                  <thead className="sticky top-0 z-10 bg-[color-mix(in_oklab,var(--surface-overlay)_92%,transparent)] backdrop-blur">
-                    <tr className="type-technical-label text-left text-muted-foreground">
-                      <th className="px-3 py-2 font-normal">Domain</th>
+                  <thead className="sticky top-0 z-10 bg-(--surface-overlay)">
+                    <tr className="type-technical-label text-left text-muted-foreground max-sm:font-sans max-sm:tracking-normal max-sm:normal-case">
+                      <th className="px-2 py-2 font-normal sm:px-3">Domain</th>
                       <th
-                        className={`${platform ? "w-36" : "w-24"} px-2 py-2 font-normal whitespace-nowrap`}
+                        className={`px-1 py-2 font-normal sm:px-2 ${platform ? "w-16 sm:w-36" : "w-14 sm:w-24"}`}
                       >
-                        {platform ? (
-                          <ColumnHint hint="Anyone can get an address here">
-                            Kiln provided
-                          </ColumnHint>
-                        ) : (
-                          <ColumnHint hint="New game servers and apps get an address here, like amber-forge.example.com.">
-                            Vanity
-                          </ColumnHint>
-                        )}
+                        <ColumnHint {...addressColumn} />
                       </th>
-                      <th className="w-24 px-3 py-2 font-normal">
-                        <ColumnHint hint="The vanity domain new addresses use first.">
-                          Default
-                        </ColumnHint>
+                      <th className="w-14 px-1 py-2 font-normal sm:w-24 sm:px-3">
+                        <ColumnHint {...defaultColumn} />
                       </th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-border/60 border-t border-border/60">
-                    {choices.length > 0 ? (
-                      choices.map((choice) => (
+                  {choices.length > 0 ? (
+                    <DomainAccountRows
+                      columns={3}
+                      hasWarning={choiceHasWarning}
+                      rows={choices}
+                      renderRow={(choice) => (
                         <DomainZoneRow
                           key={choice.zoneId}
                           choice={choice}
                           isDefault={choice === effectiveDefault}
                           onChange={updateChoice}
-                          onMakeDefault={setDefaultZoneId}
+                          onMakeDefault={setDefaultDomain}
                         />
-                      ))
-                    ) : (
+                      )}
+                    />
+                  ) : (
+                    <tbody>
                       <tr>
                         <td
                           className="type-meta px-3 py-6 text-center text-muted-foreground"
@@ -778,8 +834,8 @@ export function DomainConnectionDialog({
                           )}
                         </td>
                       </tr>
-                    )}
-                  </tbody>
+                    </tbody>
+                  )}
                 </table>
               </div>
             </div>
@@ -816,7 +872,7 @@ export function DomainConnectionDialog({
                 Reserved names
                 <Textarea
                   aria-label="Reserved name patterns"
-                  className="min-h-20 font-mono text-xs"
+                  className="max-h-32 min-h-20 overscroll-contain font-mono text-xs"
                   placeholder={"{{bad-words}}\n^(admin|api|www)$"}
                   value={blacklistPatterns}
                   onChange={(event) =>
@@ -826,10 +882,19 @@ export function DomainConnectionDialog({
               </label>
             ) : null}
 
+            {transfers.length > 0 ? (
+              <p className="type-meta wrap-anywhere text-muted-foreground">
+                {transfers.length === 1
+                  ? transfers[0]?.name
+                  : `${transfers.length} zones`}{" "}
+                moved. Reconnect lets Kiln manage identical copies of its DNS
+                records even if their Kiln comments are missing.
+              </p>
+            ) : null}
             {save.error ? <ConfigurationError error={save.error} /> : null}
             {remove.error ? <ConfigurationError error={remove.error} /> : null}
 
-            <DialogFooter className="sm:justify-between">
+            <DialogFooter className="max-sm:-mx-3 max-sm:-mb-3 max-sm:p-3">
               {saved ? (
                 <Button
                   className="text-destructive hover:bg-destructive/10 hover:text-destructive"
@@ -847,10 +912,8 @@ export function DomainConnectionDialog({
                   )}
                   {confirmDelete ? "Confirm disconnect" : "Disconnect"}
                 </Button>
-              ) : (
-                <span />
-              )}
-              <div className="flex flex-col-reverse gap-2 sm:flex-row">
+              ) : null}
+              <div className="grid grid-cols-2 gap-2 sm:ml-auto sm:flex">
                 <Button
                   disabled={pending}
                   type="button"
@@ -860,7 +923,12 @@ export function DomainConnectionDialog({
                   Cancel
                 </Button>
                 <Button
-                  disabled={pending || tokenInvalid || !name.trim()}
+                  disabled={
+                    pending ||
+                    tokenInvalid ||
+                    !name.trim() ||
+                    (saved && tokenLength > 0 && tokenCheck.status !== "ready")
+                  }
                   type="button"
                   onClick={submit}
                 >
@@ -869,7 +937,7 @@ export function DomainConnectionDialog({
                   ) : (
                     <Check />
                   )}
-                  {saved ? "Save" : "Connect"}
+                  {transfers.length ? "Reconnect" : saved ? "Save" : "Connect"}
                 </Button>
               </div>
             </DialogFooter>
@@ -889,23 +957,30 @@ const ownerOptions = [
   { label: "Kiln", platform: true },
 ] as const
 
-/** A column header whose meaning shows on hover. */
-function ColumnHint({
-  children,
-  hint,
-}: {
-  children: React.ReactNode
-  hint: string
-}) {
+const vanityColumn = {
+  label: "Vanity",
+  hint: "New game servers and apps get an address here, like amber-forge.example.com.",
+}
+const kilnProvidedColumn = {
+  label: "Kiln provided",
+  hint: "Anyone can get an address here.",
+}
+const defaultColumn = {
+  label: "Default",
+  hint: "The vanity domain new addresses use first.",
+}
+
+function ColumnHint({ label, hint }: { label: string; hint: string }) {
   return (
     <Tooltip>
+      <span className="sm:hidden">{label}</span>
       <TooltipTrigger asChild>
         <span
-          className="inline-flex cursor-help items-center gap-1"
+          className="hidden cursor-help items-center gap-1 sm:inline-flex"
           tabIndex={0}
         >
-          {children}
-          <CircleHelp aria-hidden className="size-3 opacity-60" />
+          {label}
+          <CircleHelp aria-hidden className="size-3 shrink-0 opacity-60" />
         </span>
       </TooltipTrigger>
       <TooltipContent className="max-w-60" side="top">
@@ -924,15 +999,16 @@ const DomainZoneRow = React.memo(function DomainZoneRow({
   choice: DomainChoice
   isDefault: boolean
   onChange: (zoneId: string, change: Partial<DomainChoice>) => void
-  onMakeDefault: (zoneId: string) => void
+  onMakeDefault: (domain: string) => void
 }) {
-  // Fixed-height rows with block-level controls, so toggling one never
-  // shifts the baseline and the dialog's height.
+  // Block-level controls keep the row steady when a selection changes.
   return (
     <tr className="h-10">
-      <td className="px-3">
+      <td className="px-2 max-sm:py-1 sm:px-3">
         <div className="flex min-w-0 items-center gap-1.5">
-          <span className="type-code min-w-0 truncate">{choice.domain}</span>
+          <span className="type-code min-w-0 wrap-anywhere max-sm:text-xs sm:truncate">
+            {choice.domain}
+          </span>
           {choice.missing ? (
             <Tooltip>
               <TooltipTrigger asChild>
@@ -948,7 +1024,7 @@ const DomainZoneRow = React.memo(function DomainZoneRow({
           ) : null}
         </div>
       </td>
-      <td className="px-2">
+      <td className="px-1 sm:px-2">
         <div className="flex items-center">
           <Switch
             aria-label={`Use ${choice.domain} for vanity addresses`}
@@ -961,7 +1037,7 @@ const DomainZoneRow = React.memo(function DomainZoneRow({
       </td>
       <td className="px-3">
         <label
-          className={`flex size-6 items-center justify-center ${choice.selected ? "cursor-pointer" : "cursor-not-allowed opacity-30"}`}
+          className={`flex size-6 items-center justify-center max-sm:mx-auto ${choice.selected ? "cursor-pointer" : "cursor-not-allowed opacity-30"}`}
         >
           <input
             aria-label={`Make ${choice.domain} the default`}
@@ -970,7 +1046,7 @@ const DomainZoneRow = React.memo(function DomainZoneRow({
             disabled={!choice.selected}
             name="default-domain"
             type="radio"
-            onChange={() => onMakeDefault(choice.zoneId)}
+            onChange={() => onMakeDefault(choice.domain)}
           />
           <span
             className={`flex size-4 items-center justify-center rounded-full border peer-focus-visible:ring-2 peer-focus-visible:ring-ring/40 ${
@@ -993,16 +1069,32 @@ const DomainZoneRow = React.memo(function DomainZoneRow({
  */
 function mergeDiscoveredZones(
   current: ReadonlyArray<DomainChoice>,
-  zones: ReadonlyArray<DiscoveredCloudflareZone>
+  zones: ReadonlyArray<CloudflareZone>
 ): Array<DomainChoice> {
-  const byZone = new Map(current.map((choice) => [choice.zoneId, choice]))
+  const replacements = zoneReplacements(
+    current.map(({ zoneId, zoneName }) => ({ id: zoneId, name: zoneName })),
+    zones
+  )
+  const byZone = new Map<string, DomainChoice>()
+  for (const choice of current) {
+    const zoneId = replacements.get(choice.zoneId) ?? choice.zoneId
+    if (choice.selected || !byZone.has(zoneId)) {
+      byZone.set(zoneId, { ...choice, zoneId })
+    }
+  }
   const reachable = new Set(zones.map((zone) => zone.id))
   return [
     ...zones.map((zone): DomainChoice => {
       const existing = byZone.get(zone.id)
       return existing
-        ? { ...existing, missing: false, zoneName: zone.name }
+        ? {
+            ...existing,
+            account: zone.account,
+            missing: false,
+            zoneName: zone.name,
+          }
         : {
+            account: zone.account,
             domain: zone.name,
             missing: false,
             selected: false,
@@ -1010,7 +1102,7 @@ function mergeDiscoveredZones(
             zoneName: zone.name,
           }
     }),
-    ...current
+    ...[...byZone.values()]
       .filter((choice) => choice.selected && !reachable.has(choice.zoneId))
       .map((choice) => ({ ...choice, missing: true })),
   ]
@@ -1227,24 +1319,29 @@ function CloudflarePermissionPolicy({ domain }: { domain: string }) {
           name="DNS"
         />
         <CloudflarePermissionRow
+          description="Grants read access to Zone DNS Settings"
+          name="DNS Settings"
+        />
+        <CloudflarePermissionRow
           description="Grants read access to zone management"
           name="Zone"
           read
         />
         <CloudflarePermissionRow
           description="Grants read access to zone custom assets"
-          name="Zone Custom Asset"
+          name="Zone Custom Assets"
         />
         <CloudflarePermissionRow
-          description="Grants access to Zone DNS Settings"
-          name="Zone DNS Settings"
-        />
-        <CloudflarePermissionRow
-          description="Grants access to zone settings"
+          description="Grants read access to zone settings"
           name="Zone Settings"
         />
+        <CloudflarePermissionRow
+          description="Grants read-only access to Zone Versioning"
+          name="Zone Versioning"
+        />
       </VisualPermissionGroup>
-      <VisualPermissionGroup label="App Security" total={25} />
+      <VisualPermissionGroup label="App Security" total={28} />
+      <VisualPermissionGroup label="Rules & Configuration" total={20} />
     </div>
   )
 }
@@ -1264,7 +1361,7 @@ function VisualPermissionGroup({
 
   return (
     <div className="border-b border-black/10 last:border-b-0 dark:border-white/10">
-      <div className="flex items-center gap-2 bg-black/[0.015] px-3 py-2.5 dark:bg-white/[0.015]">
+      <div className="flex items-center gap-2 px-3 py-2">
         {expanded ? (
           <ChevronDown className="size-3.5 shrink-0 text-black/75 dark:text-white/75" />
         ) : (
@@ -1279,7 +1376,13 @@ function VisualPermissionGroup({
         >
           {label}
         </span>
-        <span className="type-meta ml-auto font-mono text-stone-600 dark:text-stone-300">
+        <span
+          className={`type-meta ml-auto rounded-[5px] border px-2 py-1 tabular-nums ${
+            selected
+              ? "border-dashed border-blue-600 bg-blue-500/10 text-blue-700 dark:text-blue-400"
+              : "border-black/15 text-stone-600 dark:border-white/15 dark:text-stone-300"
+          }`}
+        >
           {selected}/{total}
         </span>
       </div>
@@ -1300,14 +1403,12 @@ function CloudflarePermissionRow({
   read?: boolean
 }) {
   return (
-    <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 border-t border-dashed border-black/10 px-3 py-2.5 sm:grid-cols-[minmax(8rem,0.8fr)_minmax(10rem,1.25fr)_auto] sm:items-center dark:border-white/10">
-      <p className="type-label col-start-1 row-start-1 truncate text-stone-900 dark:text-stone-100">
-        {name}
-      </p>
-      <p className="type-meta col-start-1 row-start-2 mt-0.5 truncate text-stone-600 sm:col-start-2 sm:row-start-1 sm:mt-0 dark:text-stone-300">
+    <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1 border-t border-dashed border-black/15 px-3 py-2 sm:grid-cols-[1fr_1.25fr_auto] sm:pl-9 dark:border-white/15">
+      <p className="type-meta text-stone-900 dark:text-stone-100">{name}</p>
+      <p className="type-meta col-span-2 row-start-2 text-neutral-600 sm:col-span-1 sm:col-start-2 sm:row-start-1 dark:text-neutral-400">
         {description}
       </p>
-      <div className="col-start-2 row-span-2 row-start-1 flex items-center rounded-md border border-black/12 bg-black/[0.035] p-1 sm:col-start-3 sm:row-span-1 dark:border-white/12 dark:bg-black/25">
+      <div className="col-start-2 row-start-1 flex items-center gap-2.5 rounded-[6px] border border-black/12 bg-black/[0.035] px-2 py-1.5 sm:col-start-3 dark:border-white/15 dark:bg-white/[0.035]">
         <PermissionAccess active={read} label="Read" />
         <PermissionAccess active={edit} label="Edit" />
       </div>
@@ -1323,18 +1424,12 @@ function PermissionAccess({
   label: string
 }) {
   return (
-    <span
-      className={
-        active
-          ? "type-label flex items-center gap-1.5 rounded px-1.5 py-1 text-stone-900 dark:text-stone-100"
-          : "type-meta flex items-center gap-1.5 rounded px-1.5 py-1 text-stone-600 dark:text-stone-300"
-      }
-    >
+    <span className="type-meta flex items-center gap-1.5">
       <span
         className={
           active
-            ? "grid size-3.5 place-items-center rounded-[3px] border border-black bg-black text-white dark:border-white dark:bg-white dark:text-black"
-            : "size-3.5 rounded-[3px] border border-black/20 bg-black/[0.025] dark:border-white/15 dark:bg-black/20"
+            ? "grid size-4 place-items-center rounded-[4px] bg-black text-white dark:bg-white dark:text-black"
+            : "size-4 rounded-[4px] border border-black/20 bg-white dark:border-white/10 dark:bg-[#101010]"
         }
       >
         {active ? <Check className="size-2.5" strokeWidth={3} /> : null}

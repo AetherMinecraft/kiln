@@ -1,4 +1,5 @@
-import { scopeTypeSchema } from "@workspace/contracts"
+import { scopeTypeSchema } from "@workspace/contracts/instance-kind"
+import { kilnOutageKindSchema } from "@workspace/contracts/kiln-watch"
 import { z } from "zod"
 
 const releaseUrlSchema = z.url({ protocol: /^https$/ })
@@ -26,6 +27,16 @@ const severitySchema = z.enum([
   "low",
   "negligible",
 ])
+
+// An alert's notification: which one, since when, and when it ended, in the
+// one that says it did.
+const alertFields = {
+  alertId: z.string(),
+  // What is wrong, in a line, where the title doesn't say it all.
+  detail: z.string().nullable(),
+  openedAt: z.number(),
+  resolvedAt: z.number().nullable(),
+}
 
 /**
  * What a notification says, stored as the row's `kind` plus JSON `data`.
@@ -96,6 +107,8 @@ export const notificationContentSchema = z.discriminatedUnion("kind", [
   // recipe. Taking it, or not, is on the instance's page.
   z.object({
     brickName: z.string(),
+    // Older rows lack lineage and cannot safely merge on display name.
+    revisionKey: z.string().optional(),
     kind: z.literal("instance.brick-update"),
     resource: notificationResourceSchema,
     revision: z.number().int().positive(),
@@ -138,10 +151,116 @@ export const notificationContentSchema = z.discriminatedUnion("kind", [
     sourceDeleted: z.boolean().optional(),
     sourceDeleting: z.boolean().optional(),
   }),
+  // An instance fails its health check, or is down and nobody stopped it.
+  z.object({
+    ...alertFields,
+    kind: z.literal("instance.unhealthy"),
+    resource: notificationResourceSchema,
+    state: z.enum(["down", "unhealthy"]),
+  }),
+  // An instance's newest deployment failed. An App's is told of by
+  // `app.deployed` instead.
+  z.object({
+    ...alertFields,
+    kind: z.literal("instance.deploy-failed"),
+    resource: notificationResourceSchema,
+  }),
+  // An instance's newest backup, or one of its copies, failed.
+  z.object({
+    ...alertFields,
+    kind: z.literal("instance.backup-failed"),
+    resource: notificationResourceSchema,
+  }),
+  // An App's visitors can't reach it, as other Relays see it.
+  z.object({
+    ...alertFields,
+    kind: z.literal("instance.unreachable"),
+    resource: notificationResourceSchema,
+    url: z.string(),
+  }),
+  // Hearth can't reach a Relay, so nothing on it can be managed.
+  z.object({
+    ...alertFields,
+    kind: z.literal("relay.offline"),
+    resource: notificationResourceSchema,
+  }),
+  // A Relay's host has little disk space or memory left.
+  z.object({
+    ...alertFields,
+    kind: z.literal("relay.disk-low"),
+    resource: notificationResourceSchema,
+  }),
+  z.object({
+    ...alertFields,
+    kind: z.literal("relay.memory-low"),
+    resource: notificationResourceSchema,
+  }),
+  // A schedule's newest run failed, or part of it did. `kiln` marks one of
+  // Kiln's own, or of no instance, only Kiln, Relays or shared volumes.
+  z.object({
+    ...alertFields,
+    kiln: z.boolean(),
+    kind: z.literal("schedule.failed"),
+    name: z.string(),
+    scheduleId: z.string(),
+  }),
+  // Hearth stopped working, or people can't reach it, as a Relay saw it. Told
+  // by that Relay while it lasts (docs/kiln-watch.md), and by Hearth after.
+  z.object({
+    ...alertFields,
+    kind: z.literal("kiln.unreachable"),
+    seenBy: z.string(),
+    state: kilnOutageKindSchema,
+  }),
+  // The newest update of a Relay failed, or of Hearth, which names none.
+  z.object({
+    ...alertFields,
+    kind: z.literal("kiln.update-failed"),
+    resource: notificationResourceSchema.optional(),
+    version: z.string(),
+  }),
+  // The newest backup of Kiln itself failed, or of a volume no one App owns.
+  z.object({
+    ...alertFields,
+    kind: z.literal("kiln.backup-failed"),
+    name: z.string(),
+    target: z.enum(["kiln", "volume"]),
+  }),
+  // A Relay's old backups can't be deleted.
+  z.object({
+    ...alertFields,
+    kind: z.literal("kiln.backup-cleanup-failed"),
+    resource: notificationResourceSchema,
+  }),
 ])
 
 export type NotificationContent = z.infer<typeof notificationContentSchema>
 export type NotificationKind = NotificationContent["kind"]
+
+/** The notifications that tell of an alert (`lib/alerts.ts`). */
+export type AlertContent = Extract<NotificationContent, { alertId: string }>
+export type AlertKind = AlertContent["kind"]
+
+export function isAlertContent(
+  content: NotificationContent
+): content is AlertContent {
+  return "alertId" in content
+}
+
+/**
+ * The tag of whatever says Kiln is down or works again, so that what several
+ * Relays say, and Hearth after them, is one notification on a device.
+ */
+export const kilnOutageTag = "kiln-unreachable"
+
+/** The schedules these are about, which decide who may see them. */
+export function scheduleIdsOf(
+  contents: ReadonlyArray<NotificationContent>
+): Array<string> {
+  return contents.flatMap((content) =>
+    content.kind === "schedule.failed" ? [content.scheduleId] : []
+  )
+}
 
 // Before reports, Kiln told of vulnerabilities in one notification per
 // resource. Ones still stored read as a report of their resource.

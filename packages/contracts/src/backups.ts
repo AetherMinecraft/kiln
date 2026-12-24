@@ -1,6 +1,7 @@
 import { z } from "zod"
 
 import { backupRecoveryPasswordsSchema } from "./backup-passwords.js"
+import { backupTargetKindSchema, backupTargetSchema } from "./backup-targets.js"
 import { instanceIdSchema } from "./instance-id.js"
 
 import { relayTailscaleSubdomainSchema } from "./tailscale.js"
@@ -61,15 +62,6 @@ const backupFilenameSchema = z
       !hasUnsafeControlCharacter(value),
     { message: "Backup filenames must be a single safe path segment" }
   )
-
-// `volume` is a volume Kiln manages, named by its ID. An App is no target:
-// it is backed up as the volumes it uses.
-export const backupTargetKindSchema = z.enum([
-  "instance",
-  "database",
-  "platform",
-  "volume",
-])
 
 // `tar_archive` is a volume as Docker reads it, gzipped,
 // with each file's owner, mode, and extended attributes, and its symlinks.
@@ -220,14 +212,6 @@ export function backupFailureCodeFromMessage(
 
 // A string rather than the enum, so codes a newer Relay sends still parse.
 const backupFailureCodeWireSchema = z.string().min(1).max(64)
-
-export const backupTargetSchema = z
-  .object({
-    // Long enough for an App's Compose volume, `<App ID>/<key>`.
-    id: z.string().min(1).max(200),
-    kind: backupTargetKindSchema,
-  })
-  .strict()
 
 /**
  * A restore of a volume whose swap began and didn't finish, fencing its
@@ -462,6 +446,9 @@ const backupCreateTaskInputObjectSchema = z
         batchId: z.uuid().optional(),
         // The repository an incremental scheduled backup goes to.
         repositoryId: z.uuid().optional(),
+        // The schedule that took it. A Relay keeps the backups it made, and
+        // those from before it said so are still read.
+        scheduleId: z.uuid().optional(),
         storageId: instanceIdSchema.nullable(),
       })
       .strict()
@@ -958,9 +945,10 @@ const backupArchiveServerConfigurationSchema = z
           .array(
             z
               .object({
-                hostname: z.string().trim().toLowerCase().min(1).max(253),
                 // Written only when they differ from the defaults, so
                 // Relays that predate them can still read the manifest.
+                compress: z.literal(false).optional(),
+                hostname: z.string().trim().toLowerCase().min(1).max(253),
                 httpsRedirect: z.literal(false).optional(),
                 id: z.union([z.string().regex(/^[a-f0-9]{8}$/u), z.uuid()]),
                 name: z.string().trim().min(1).max(32),
@@ -1246,8 +1234,6 @@ export type BackupRestoreTaskInput = z.infer<
   typeof backupRestoreTaskInputSchema
 >
 export type BackupStatus = z.infer<typeof backupStatusSchema>
-export type BackupTarget = z.infer<typeof backupTargetSchema>
-export type BackupTargetKind = z.infer<typeof backupTargetKindSchema>
 export type BackupTaskInput = z.infer<typeof backupTaskInputSchema>
 export type BackupTaskReportInput = z.infer<typeof backupTaskReportInputSchema>
 export type BackupTaskKind = z.infer<typeof backupTaskKindSchema>

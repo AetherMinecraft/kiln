@@ -1,4 +1,5 @@
 import {
+  brickTemplateReferences,
   groupConnectionEnvironment,
   memberInstanceName,
   type DatabaseEngine,
@@ -26,8 +27,25 @@ import { groupDatabaseConnection } from "@/server/group-bricks.server"
 // each change to them takes of whoever makes it, and the variables its App
 // gets for reaching each, filled from the database as it is now.
 
+export function databaseFields(
+  connect: KilnFile["connect"],
+  bound: Record<string, string>
+) {
+  const fields = new Map<string, Set<string>>()
+  for (const [key, entries] of Object.entries(connect)) {
+    const id = bound[key]
+    if (!id) continue
+    const names = fields.get(id) ?? new Set<string>()
+    for (const template of Object.values(entries))
+      for (const name of brickTemplateReferences(template)) names.add(name)
+    fields.set(id, names)
+  }
+  return Object.fromEntries([...fields].map(([id, keys]) => [id, [...keys]]))
+}
+
 /** A database the file names, resolved to Kiln's own Brick for it. */
 export interface KilnDatabaseBrick {
+  tags: string[]
   engine: DatabaseEngine
   /** Its source, as a database made from it keeps it. */
   source: string
@@ -41,7 +59,7 @@ export const kilnDatabaseBricksEffect = Effect.fn("KilnFile.databases.bricks")(
   function* (file: Pick<KilnFile, "databases">, path: string) {
     const bricks: Record<string, KilnDatabaseBrick> = {}
     for (const [key, database] of Object.entries(file.databases)) {
-      const { engine, source } = yield* promiseEffect(() =>
+      const { engine, source, definition } = yield* promiseEffect(() =>
         requiredDatabaseBrick(database.brick)
       ).pipe(
         // A catalog that couldn't be read is said as it is.
@@ -55,7 +73,7 @@ export const kilnDatabaseBricksEffect = Effect.fn("KilnFile.databases.bricks")(
             )
         )
       )
-      bricks[key] = { engine, source }
+      bricks[key] = { engine, source, tags: definition.tags ?? [] }
     }
     return bricks
   }
@@ -106,7 +124,13 @@ export const kilnDatabaseNameEffect = Effect.fn("KilnFile.databases.name")(
 /** What making a database the file names asks of `createDatabase`. */
 export const kilnDatabaseCreateInput = (
   database: KilnDatabase,
-  made: { brick: string; id: string; name: string; relayId: string }
+  made: {
+    alias: string
+    brick: string
+    id: string
+    name: string
+    relayId: string
+  }
 ): CreateDatabaseInput => ({
   ...made,
   ...(database.databaseName === undefined

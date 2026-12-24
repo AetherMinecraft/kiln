@@ -2,8 +2,8 @@
 
 A schedule runs an ordered list of steps on a cron timetable, on any number
 of game servers, databases, and Apps, on Kiln volumes, which it backs up,
-and on Kiln itself for its own backups. People make and edit them under **Automations → Schedules**;
-**Calendar** shows when they'll run and **History** what they did. Hearth
+and on Kiln itself for its own backups. People make and edit them under **Automations → Schedules**.
+Each row shows the next run and **History** shows past results. Hearth
 keeps each schedule and sends every Relay the part that runs there; the
 Relay runs it on its own clock, so schedules keep running while Hearth is
 away.
@@ -51,6 +51,11 @@ Steps, each run on every target it supports:
   bundle. See [Backups](backups.md#scheduled-backups) for how
   scheduled backups are admitted, named, and cataloged.
 - **Wait**: pauses the whole sequence, from milliseconds to days.
+
+**All instances** is one target for every game server, database and App on
+every Relay, as they are when the step runs, so it names no instance and
+takes in ones made later. Only platform administrators can choose it, and
+only **Check for updates** runs on it.
 
 A step on a target it doesn't support, such as a command on Kiln, power on
 a volume, or an incremental backup of a database, is recorded as
@@ -163,9 +168,26 @@ Start can't undo a Stop someone made during its Wait. A step is also
 `not_run` while the Relay is paused, when the target is being deleted, or
 when Hearth refused the backup as it would a manual one.
 
-A target is reserved for the whole occurrence, Waits included. When it's
-still running another occurrence, of this schedule or any other, it's
-recorded as `skipped_overlap` for this one and the other targets run.
+A schedule that sends commands or changes power reserves its targets for the
+whole occurrence, Waits included. When a target is still running another such
+occurrence, of this schedule or any other, it's recorded as `skipped_overlap`
+for this one and the other targets run. A schedule of only backups and Waits
+changes nothing on its targets, so it skips one only while its own last
+occurrence is still running there; the backups take their turns in the queue.
+
+When two schedules ask for the same backup, one is made and both report how it
+went ([Backups that overlap](backups.md#backups-that-overlap)). A step waits
+for one already queued, or already running if it started once the step was
+due: when the occurrence was scheduled, or when the step before it ended, if
+that wasn't a backup. So a schedule that stops a game server before backing it
+up never reports a backup begun while it was running. If someone cancels a
+backup two schedules wait for, the one that queued it reports it cancelled and
+the other makes its own. One that runs out of time fails both.
+
+Backups taken together while Apps are stopped agree only with each other, so a
+step shares all of them or none, for all its targets. It takes them as shared
+only once every one has ended, and makes a whole batch of its own if any was
+cancelled.
 
 A failed step stops that target's later steps, which are recorded as
 `not_run`. With **Continue on failure** on, they run anyway, and the target
@@ -231,3 +253,154 @@ one is.
 - Relay SQLite: `relay_schedules`, what Hearth last sent;
   `relay_schedule_tombstones`; and `relay_schedule_runs`, the 1,000 most
   recently finished runs.
+
+## Live tag targets
+
+Hearth stores the selector in `schedule_tag` and its current matches in
+`schedule_target`. A direct selection wins over a derived one. Removing a
+tag recomputes the union for the changed instances. Live local backups, starts, stops, restarts and waits can follow tags. Adding a target checks that the
+owner is still an active administrator.
+
+Membership, the concrete target set, revision and pending deliveries commit
+together. A Relay still receives an ordinary projection or a removal. An
+empty selection waits in Hearth, including after the last target is deleted.
+A disconnected Relay applies its last projection until it reconnects.
+
+### Kiln's tag schedules
+
+Every installation, new or one that updates, starts with four tags, each
+with an ordinary schedule that follows it. Nothing is tagged, so each waits
+for its first match: tagging an instance is all it takes.
+
+| Tag              | Schedule       | Does              | When               |
+| ---------------- | -------------- | ----------------- | ------------------ |
+| `backup:hourly`  | Hourly backups | Live local backup | Every hour at :30  |
+| `backup:daily`   | Daily backups  | Live local backup | Daily, 02:00 UTC   |
+| `backup:weekly`  | Weekly backups | Live local backup | Sundays, 04:00 UTC |
+| `restart:weekly` | Weekly restart | Restart           | Sundays, 05:00 UTC |
+
+Migration 130 marks the installation, and the backup maintenance sweep adds
+them once there's an active administrator to own them, which a schedule
+following a tag needs. A tag whose name is already taken is left as it is,
+with no schedule added for it. The mark is then cleared, so renaming,
+changing or deleting any of them sticks. The three backup schedules start with incremental local backups.
+Their tags supply [retention defaults](backups.md#tag-retention) of 30 backups,
+100 GiB and 30 days. The restart tag has no backup policy.
+
+## Choosing an execution site
+
+Each schedule has one clock. Relay actions keep running independently while
+Hearth is away. Actions that need platform credentials or coordinate several
+Relays run on Hearth. Wait follows either clock. A single list cannot mix
+Relay actions with Hearth actions. Both the editor and the save operation
+check this restriction. A change of clock withdraws the old projections.
+
+Hearth keeps its next occurrence on the schedule row. It advances the clock
+and inserts a running history entry in one transaction, also checking for
+an overlapping run. A late occurrence (one minute or more) or an overlap is
+marked missed. An interrupted run is never replayed on startup. Each step
+checks the stored revision, the owner's current account and grants before
+entering its operation. Run now also checks the caller's permissions.
+Hearth waits for busy resources as it does for other scheduled work. A
+Hearth restart interrupts any wait, including a wait for a child schedule.
+Adding a schedule leaves existing automatic checks and timers in place.
+
+**Deploy** uses the current settings for each selected App, game server or
+database. It queues an App deployment or redeploys the instance in place.
+It requires the same deploy permission as a manual deployment.
+
+**Check for updates** checks the release feed once for Kiln (Hearth and
+all Relays together) or checks the selected instances. It does not install a
+Kiln release. Instance update policies, including automatic updates, still
+apply.
+
+**Security scan** requests a scan using the existing security scanner. Select
+an instance, a Relay and its images, or Kiln to scan everything. The scanner
+respects its pause setting. Schedule history records the request, with
+findings in Security. Choose **Configure Security Scan** to refresh a Relay's
+host software inventory, refresh inventories across Kiln, or check for
+a new vulnerability database. Only administrators can target Kiln or
+refresh its vulnerability database. New inventories are matched as usual,
+and a new database triggers another match of all inventories.
+
+**Docker cleanup** waits for each selected Relay to apply its automatic
+cleanup policy. It keeps the grace period and cache limits, leaves manual
+destructive options off, and does not replace the Relay’s own timer.
+Choose **Configure Docker Cleanup** to limit a pass to unused managed
+images, old App deployments or build cache, and optionally require a
+minimum disk usage. Cache trimming still requires the Relay's permission
+and disk pressure. Custom passes leave stopped containers alone.
+
+**Sync** uses an existing GitHub sync and its saved destination. Select Kiln
+and choose a sync in the action row. Administrators can queue it on a timer
+in addition to its existing triggers. The Sync page tracks the transfer.
+
+**Run schedule** starts an existing schedule and waits for the exact runs it
+started, including on multiple Relays. It requires an administrator and the
+Kiln target. A missed, overlapping, partial or failed child fails this step.
+The editor rejects circular references. Use this step to coordinate a
+Relay-owned schedule from a Hearth schedule. If a Relay disconnects after
+starting a run, Hearth retries status checks for up to five minutes without
+starting the child again.
+
+**Update Kiln** must be the last step. If another schedule calls it, that
+call must also be last, all the way up the chain. It requires a platform
+administrator, a supported release build, and an eligible installation.
+It checks enabled Relays, pins the newest release on the channel Kiln
+follows (`:latest` or `:latest-nightly`), and submits a durable update.
+Success means the updater accepted the work. Check Updates for rollout
+progress.
+If Hearth is being replaced, its new process must report the pinned version
+before the remaining Relays can update. Each Relay first
+[lets its deployments finish](versioning-and-updates.md#waiting-for-deployments).
+The plan expires after an hour.
+
+## Kiln automations
+
+Kiln runs some of its own maintenance as ordinary schedules, marked **Kiln
+automation** in Automations → Schedules. Each uses the same actions and
+targets you can choose, runs through the same clock and keeps the same
+history. The Kiln button beside the search hides them from the list, in
+that browser, until it's pressed again. Hearth creates them once the Relay
+on Kiln's host is connected, or
+when Hearth runs apart from every Relay, on the first enabled Relay. It puts
+back what they do and target if that changes, for example when their Relay
+is deleted.
+
+Deleting a Relay deletes the schedules that target only its instances and
+no tag. A schedule that keeps other targets stops naming the deleted ones in
+its steps. **All instances** isn't any one Relay's: it's kept where Kiln's
+automations are, and moves with them, or to another enabled Relay when its
+Relay is deleted.
+
+Administrators open one in the schedule editor like any other. Only its
+timing can change, within the bounds shown under it, and it must repeat
+every week: no month, day of the month or `H`. It can be turned off and on
+again. It can't be deleted, but it can be run now, duplicated into an
+ordinary schedule, or run by another schedule's **Run schedule** step.
+Hearth puts back what it does and targets, but leaves it off when someone
+turned it off. A Kiln automation acts as
+Hearth rather than as any one administrator, so it keeps running when people
+leave. After downtime, its one overdue occurrence runs late instead of being
+missed, except for Update Kiln, which waits for its next time so an update
+never lands outside the window people chose. Hearth keeps its latest 50
+runs, apart from the latest 1,000 runs of everyone else's schedules.
+
+| Automation                     | Does                                   | Default          | Bounds              |
+| ------------------------------ | -------------------------------------- | ---------------- | ------------------- |
+| Kiln release checks            | Check for updates on Kiln              | Every 15 minutes | 15 minutes to a day |
+| Update Kiln                    | Update Kiln on Kiln                    | Daily, 00:30 UTC | A day to a week     |
+| Instance update checks         | Check for updates on All instances     | Every hour       | An hour to a day    |
+| Security inventory             | Refresh software inventory on Kiln     | Daily, 02:30 UTC | 6 hours to a day    |
+| Vulnerability database refresh | Refresh vulnerability database on Kiln | Every 6 hours    | An hour to a day    |
+
+**Kiln release checks** refreshes the release feed and tells
+administrators of a newer stable release. **Update Kiln** installs a newer
+release on the channel Kiln follows on Hearth and every Relay; see
+[Versioning and updates](versioning-and-updates.md).
+**Instance update checks** asks every Relay Hearth reaches about each
+instance that checks for updates, waiting for one still connecting after
+Hearth starts; see [Instance updates](instance-updates.md#checks).
+The security automations ask the scanner for a new host inventory on every
+Relay and for new vulnerability data; see [Security](security.md). While
+scans are paused they do nothing.

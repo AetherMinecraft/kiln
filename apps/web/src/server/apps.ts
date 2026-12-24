@@ -1,25 +1,19 @@
+import { environmentEditsSchema } from "@/lib/shared-values"
 import { createServerFn } from "@tanstack/react-start"
 import {
   appIdSchema,
-  appNameSchema,
-  appRepositoryPathSchema,
-  brickSourceSchema,
-  brickVariableValuesSchema,
   databaseIdSchema,
-  MAXIMUM_APP_FILE_LENGTH,
-  githubBranchNameSchema,
-  githubRepositoryNameSchema,
-  newDatabaseNamesShape,
-  relayDatabaseNameSchema,
   relayIdSchema,
 } from "@workspace/contracts"
 import type { RelayApp } from "@workspace/contracts"
 import { z } from "zod"
 
 import { detachAppBrickEffect } from "@/effect/managed-apps"
+import { appValueLinks } from "@/effect/value-links"
 import { runAppEffect } from "@/effect/runtime"
 import { appMountChangesSchema } from "@/lib/app-mount-changes"
 import type { AccessPermission } from "@/lib/permissions"
+import { appRegistryLoginIdsSchema } from "@/lib/registry-logins"
 import {
   appConfigPatchSchema,
   authorizedAppFor,
@@ -33,6 +27,7 @@ import {
 import { requireEligibleResourceUser } from "@/server/auth"
 import { resourceOperation } from "@/server/resource-operation.server"
 import { createAppFor, failureMessage } from "@/server/app-create.server"
+import { createAppInputSchema } from "@/server/app-inputs.server"
 import { connectDatabase } from "@/server/database-connections.server"
 import { runOperationPromise } from "@/operations/operation"
 
@@ -40,52 +35,13 @@ const appInputSchema = z.strictObject({
   appId: appIdSchema,
   relayId: relayIdSchema,
 })
-export const createAppInputSchema = z.strictObject({
-  // The App Brick it is installed from, and its answers.
-  brick: brickSourceSchema,
-  deploy: z.boolean().optional(),
-  // A database to connect it to from the start, a new one or one on its
-  // Relay, whose credentials go in its environment.
-  database: z
-    .discriminatedUnion("kind", [
-      z.strictObject({
-        ...newDatabaseNamesShape,
-        brick: brickSourceSchema,
-        kind: z.literal("new"),
-        variables: brickVariableValuesSchema.optional(),
-        // The App's own when left out.
-        name: relayDatabaseNameSchema.optional(),
-      }),
-      z.strictObject({ id: databaseIdSchema, kind: z.literal("existing") }),
-    ])
-    .optional(),
-  idempotencyKey: z.uuid(),
-  name: appNameSchema,
-  relayId: relayIdSchema,
-  // Where the file its Brick builds is: a repository branch, or the file.
-  source: z
-    .discriminatedUnion("kind", [
-      z.strictObject({
-        autoDeploy: z.boolean().optional(),
-        branch: githubBranchNameSchema.optional(),
-        connectionId: z.uuid().optional(),
-        kind: z.literal("repository"),
-        path: appRepositoryPathSchema.optional(),
-        repository: githubRepositoryNameSchema,
-      }),
-      z.strictObject({
-        content: z.string().min(1).max(MAXIMUM_APP_FILE_LENGTH),
-        kind: z.literal("file"),
-      }),
-    ])
-    .optional(),
-  variables: brickVariableValuesSchema.optional(),
-})
 // What a page may change of an App's configuration. Its ports change one at
 // a time, as every kind's do (`saveInstancePort` and the rest), so a list of
 // them is refused here.
 const appConfigInputSchema = appInputSchema.extend({
+  environmentEdits: environmentEditsSchema.optional(),
   config: appConfigPatchSchema.omit({ ports: true }),
+  registryLogins: appRegistryLoginIdsSchema.optional(),
 })
 const appMountsInputSchema = appInputSchema.extend({
   changes: appMountChangesSchema,
@@ -113,9 +69,35 @@ export const getAppDirectory = createServerFn({ method: "GET" }).handler(
 // secrets, so only people who can change the app see them.
 export const getAppConfig = createServerFn({ method: "GET" })
   .validator(appInputSchema)
-  .handler(async ({ data }) =>
-    getAppConfigHandler(await requireEligibleResourceUser(), data)
-  )
+  .handler(async ({ data }) => {
+    const saved = await getAppConfigHandler(
+      await requireEligibleResourceUser(),
+      data
+    )
+    const links = saved.environmentHidden
+      ? []
+      : await runAppEffect("apps.config.links", appValueLinks(data.appId))
+    // One source field can have multiple separately frozen snapshots.
+    const counts = new Map<string, number>()
+    for (const l of links) {
+      const field = l.reference_alias + "." + l.field
+      counts.set(field, (counts.get(field) ?? 0) + 1)
+    }
+    return {
+      ...saved,
+      environmentLinks: links.map((l) => ({
+        name: l.name,
+        installed: Boolean(l.installed),
+        sourceId: l.source_id,
+        revision: Number(l.updated_at),
+        field: l.field,
+        alias:
+          counts.get(l.reference_alias + "." + l.field) === 1
+            ? l.reference_alias
+            : null,
+      })),
+    }
+  })
 
 // Who created the app, for its Info rail. Their email only for those who can
 // read the Relay's people.

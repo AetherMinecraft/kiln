@@ -2,7 +2,7 @@ import * as React from "react"
 import { useMutation } from "@tanstack/react-query"
 import { useNavigate } from "@tanstack/react-router"
 import { CircleAlert, LoaderCircle, Network, Trash2 } from "lucide-react"
-import { MAXIMUM_INSTANCE_NAME_LENGTH } from "@workspace/contracts"
+import { MAXIMUM_INSTANCE_NAME_LENGTH } from "@workspace/contracts/instance-limits"
 
 import { Button } from "@workspace/ui/components/button"
 import {
@@ -39,6 +39,7 @@ import {
 } from "@/components/tunnel/tunnel-data"
 import { TunnelTldsSection } from "@/components/tunnel/tunnel-settings"
 import { useTunnelWorkspace } from "@/components/tunnel/tunnel-workspace-context"
+import { TunnelTrustRail } from "./tunnel-trust"
 import { removeTunnel, saveTunnel } from "@/server/tunnels"
 
 // What a tunnel is, on the Info page every instance has: its profile, its
@@ -56,7 +57,8 @@ export function TunnelInfoPage() {
             {tunnel.brickSource ?? "Tailscale"}
           </InstanceProfileBrick>
         }
-        favorite={null}
+        kind="tunnel"
+        relayId={tunnel.id}
         icon={
           <span className="relative grid size-16 shrink-0 place-items-center rounded-xl border border-border/70 bg-background/60 text-muted-foreground [&_svg]:size-7">
             <TunnelKindIcon />
@@ -93,19 +95,22 @@ const TunnelInfoRail = React.memo(function TunnelInfoRail({
   const connected = tunnel.bindings.length
   const gateways = tunnel.gateways.length
   return (
-    <InfoRailGroup card>
-      <InfoRailLink
-        to="/tunnel/$tunnelId/connected"
-        params={{ tunnelId: tunnel.id }}
-        leading={<Network />}
-        detail={connected}
-      >
-        Connected
-      </InfoRailLink>
-      <InfoRailRow leading={<TunnelKindIcon />} detail={gateways}>
-        {gateways === 1 ? "Gateway" : "Gateways"}
-      </InfoRailRow>
-    </InfoRailGroup>
+    <>
+      <InfoRailGroup card>
+        <InfoRailLink
+          to="/tunnel/$tunnelId/connected"
+          params={{ tunnelId: tunnel.id }}
+          leading={<Network />}
+          detail={connected}
+        >
+          Connected
+        </InfoRailLink>
+        <InfoRailRow leading={<TunnelKindIcon />} detail={gateways}>
+          {gateways === 1 ? "Gateway" : "Gateways"}
+        </InfoRailRow>
+      </InfoRailGroup>
+      <TunnelTrustRail tunnel={tunnel} />
+    </>
   )
 })
 

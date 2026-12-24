@@ -1,5 +1,14 @@
+import { useTags } from "@/components/tags"
+import { useLiveSuspenseQuery } from "@/lib/db"
+import { resourceMembers } from "@/lib/tags"
+import { supportsTagTargets } from "@/lib/schedule-tags"
+import {
+  kilnAutomation,
+  systemDeleteRefusal,
+  systemTimingBounds,
+  systemTimingIssue,
+} from "@/lib/system-schedules"
 import * as React from "react"
-import { useLiveSuspenseQuery } from "@tanstack/react-db"
 import {
   useMutation,
   useMutationState,
@@ -12,27 +21,25 @@ import {
   ArrowDown,
   ArrowUp,
   Check,
+  ChevronDown,
   CirclePause,
   CirclePlay,
   CircleCheck,
   CircleHelp,
   CircleX,
-  Code2,
   Copy,
   EllipsisVertical,
   FolderSync,
   GripVertical,
   History,
+  Layers,
   ListTodo,
   LoaderCircle,
   Pencil,
   Play,
   Plus,
-  Power,
   RefreshCw,
   Server,
-  SlidersHorizontal,
-  Timer,
   Trash2,
   TriangleAlert,
   X,
@@ -46,13 +53,13 @@ import type {
   ScheduleAction,
   ScheduleTarget,
 } from "@workspace/contracts/schedules"
-import {
-  instanceKind,
-  scopeType,
-  type InstanceInventory,
-} from "@workspace/contracts"
+import type { InstanceInventory } from "@workspace/contracts/instance-inventory"
+import { instanceKind } from "@workspace/contracts/instance-kind"
 import {
   normalizeScheduleCron,
+  scheduleRequiresAdmin,
+  scheduleActionTypeSchema,
+  scheduleExecutionIssue,
   scheduleActionAppliesToTarget,
   scheduleActionNeedsNamedTarget,
   scheduleActionsForSave,
@@ -108,9 +115,12 @@ import {
   DataTableWorkspace,
 } from "@/components/data-table-workspace"
 import {
-  InstanceKindCounts,
-  type InstanceKindCountValues,
-} from "@/components/instance-kind-counts"
+  TargetCountsPopover,
+  useTagTargets,
+  countTargets,
+  type InstanceTarget,
+  type TagTarget,
+} from "@/components/target-counts-popover"
 import { CopyIdentifierMenuItem } from "@/components/copy-identifier-menu-item"
 import { IdentityName } from "@/components/identity-name"
 import type { IdentityStatusPresentation } from "@/components/identity-name"
@@ -127,15 +137,37 @@ import {
 import { statusColumnWidth } from "@/components/instance-name-presentation"
 import { RelativeTime } from "@/components/relative-time"
 import { StatusIndicator } from "@/components/status-indicator"
-import { BackupIcon } from "@/components/backup-icon"
+import {
+  ActionIcon,
+  actionDetails,
+  HideKilnAutomationsButton,
+  scheduleNextRun,
+  scheduleRunMatchesScope,
+  useScopedSchedules,
+  type Schedule,
+} from "@/components/schedule-presentation"
 import {
   DrawerPopover,
   DrawerPopoverContent,
   DrawerPopoverTrigger,
 } from "@/components/drawer-popover"
 import { InstancePickerContent } from "@/components/instance-picker"
-import { TargetPicker, targetPickerItem } from "@/components/target-picker"
+import { PickerPlaceholder } from "@/components/instance-picker-field"
+import {
+  TargetPicker,
+  targetPickerItem,
+  type LiveTags,
+} from "@/components/target-picker"
 import { ScheduleBackupStep } from "@/components/schedule-backup-step"
+import { ScheduleConfigureButton } from "@/components/schedule-configure-button"
+import {
+  ScheduleCleanupStep,
+  dockerCleanupSummary,
+} from "@/components/schedule-cleanup-step"
+import {
+  ScheduleSecurityStep,
+  securityScanSummary,
+} from "@/components/schedule-security-step"
 import {
   schedulePickerTarget,
   scheduleTargetNames,
@@ -143,6 +175,8 @@ import {
   type ScheduleOption,
 } from "@/components/schedule-targets"
 import {
+  automationScope,
+  scheduleTargetKindLabel,
   useScheduleScope,
   type ScheduleScope,
 } from "@/components/schedule-scope"
@@ -156,10 +190,7 @@ import {
   type DataTableSearchStore,
 } from "@/lib/data-table-search"
 import type { DataTableSource } from "@/lib/data-table-source"
-import type {
-  AnyInstancePickerItem,
-  InstancePickerKind,
-} from "@/lib/instance-picker-filters"
+import type { AnyInstancePickerItem } from "@/lib/instance-picker-filters"
 import { notALoginField } from "@/lib/not-a-login-field"
 import {
   appVolumes as readAppVolumes,
@@ -186,6 +217,7 @@ import {
 import {
   accessCapabilitiesQueryOptions,
   backupStorageQueryOptions,
+  githubSyncOverviewQueryOptions,
   githubSyncRunsQueryOptions,
   queryKeys,
   relaySnapshotQueryOptions,
@@ -202,17 +234,14 @@ import { getRelaySnapshot } from "@/server/relay"
 import {
   createSchedule,
   deleteSchedule,
-  getSchedules,
   runScheduleNow,
   updateSchedule,
 } from "@/server/schedules"
 
-type Schedule = Awaited<ReturnType<typeof getSchedules>>[number]
 type RelaySnapshot = Awaited<ReturnType<typeof getRelaySnapshot>>
 type BackupStorage = Awaited<ReturnType<typeof getBackupStorage>>[number]
 type EditorMode = { kind: "create" } | { kind: "edit"; schedule: Schedule }
 type ScheduleRun = Schedule["runs"][number]
-type ScheduleRunWithRelay = ScheduleRun & { relayId: string }
 type ScheduleActionDraft = ScheduleAction | { id: string; type: null }
 
 const relativeFormatter = new Intl.RelativeTimeFormat("en-US", {
@@ -247,7 +276,14 @@ export const SchedulesPage = React.memo(function SchedulesPage() {
     notifyOnChangeProps: ["data"],
   })
   const navigate = useNavigate({ from: "/automations/schedules" })
-  const selectedScope = useScheduleScope()
+  const {
+    selectedScope,
+    kilnHidden,
+    setKilnHidden,
+    hasKilnAutomations,
+    kilnHidesScoped,
+    scopedSchedules,
+  } = useScopedSchedules(schedules)
   const [searchStore] = React.useState(() => createDataTableSearchStore())
   const [editor, setEditor] = React.useState<EditorMode | null>(null)
   const [deleting, setDeleting] = React.useState<Schedule | null>(null)
@@ -265,19 +301,11 @@ export const SchedulesPage = React.memo(function SchedulesPage() {
       ),
     [instances, kiln, scheduleOptions, schedules]
   )
-  const canCreate = options.some((option) => option.canCreate)
+  const canCreate =
+    isPlatformAdmin || options.some((option) => option.canCreate)
   const optionMap = React.useMemo(
     () => new Map(options.map((option) => [scheduleTargetKey(option), option])),
     [options]
-  )
-  const scopedSchedules = React.useMemo(
-    () =>
-      selectedScope
-        ? schedules.filter((schedule) =>
-            scheduleMatchesScope(schedule, selectedScope)
-          )
-        : schedules,
-    [schedules, selectedScope]
   )
   const openEdit = React.useCallback(
     (schedule: Schedule) => setEditor({ kind: "edit", schedule }),
@@ -303,13 +331,13 @@ export const SchedulesPage = React.memo(function SchedulesPage() {
     [navigate]
   )
   const viewRun = React.useCallback(
-    (schedule: Schedule, run: ScheduleRunWithRelay) => {
+    (schedule: Schedule, run: ScheduleRun) => {
       void navigate({
         to: "/automations/history",
         search: (previous) => ({
           ...previous,
           run: run.id,
-          runRelay: run.relayId,
+          runRelay: run.relayId ?? undefined,
           schedule: schedule.id,
         }),
       })
@@ -323,13 +351,16 @@ export const SchedulesPage = React.memo(function SchedulesPage() {
         toolbar={
           <ScheduleToolbar
             canCreate={canCreate}
+            kilnHidden={hasKilnAutomations ? kilnHidden : null}
             searchStore={searchStore}
             onCreate={openCreate}
+            onKilnHiddenChange={setKilnHidden}
           />
         }
       >
         <ScheduleTable
           canCreate={canCreate}
+          kilnHidden={kilnHidesScoped}
           optionMap={optionMap}
           schedules={scopedSchedules}
           scope={selectedScope}
@@ -361,12 +392,17 @@ export const SchedulesPage = React.memo(function SchedulesPage() {
 
 const ScheduleToolbar = React.memo(function ScheduleToolbar({
   canCreate,
+  kilnHidden,
   searchStore,
   onCreate,
+  onKilnHiddenChange,
 }: {
   canCreate: boolean
+  /** Null when there are no Kiln automations to hide. */
+  kilnHidden: boolean | null
   searchStore: DataTableSearchStore
   onCreate: () => void
+  onKilnHiddenChange: (hidden: boolean) => void
 }) {
   const search = React.useMemo(
     () => ({
@@ -387,6 +423,14 @@ const ScheduleToolbar = React.memo(function ScheduleToolbar({
             <span className="hidden sm:inline">Create schedule</span>
           </Button>
         ) : null
+      }
+      controls={
+        kilnHidden === null ? undefined : (
+          <HideKilnAutomationsButton
+            hidden={kilnHidden}
+            onHiddenChange={onKilnHiddenChange}
+          />
+        )
       }
       leading={<ScheduleSyncButton />}
       search={search}
@@ -432,20 +476,18 @@ interface ScheduleTableItem {
   canDuplicate: boolean
   canEdit: boolean
   canRun: boolean
-  lastRun: ScheduleRunWithRelay | null
+  lastRun: ScheduleRun | null
+  nextRun: Date | null
   schedule: Schedule
-  targetCounts: InstanceKindCountValues
-  targets: ReadonlyArray<HistoryTarget>
+  targetCounts: ReturnType<typeof countTargets>
+  targets: ReadonlyArray<InstanceTarget | TagTarget>
   targetsAvailable: boolean
 }
 
 const scheduleColumnHelper = createDataTableColumnHelper<ScheduleTableItem>()
-const scheduleSearchFields = [
-  (item: ScheduleTableItem) => scheduleSearchText(item.schedule),
-] as const
-
 const ScheduleTable = React.memo(function ScheduleTable({
   canCreate,
+  kilnHidden,
   optionMap,
   schedules,
   scope,
@@ -457,6 +499,8 @@ const ScheduleTable = React.memo(function ScheduleTable({
   onViewRun,
 }: {
   canCreate: boolean
+  /** Whether Kiln automations are left out of `schedules`. */
+  kilnHidden: boolean
   optionMap: ReadonlyMap<string, ScheduleOption>
   schedules: Array<Schedule>
   scope: ScheduleScope | null
@@ -465,7 +509,7 @@ const ScheduleTable = React.memo(function ScheduleTable({
   onDelete: (schedule: Schedule) => void
   onEdit: (schedule: Schedule) => void
   onViewHistory: (schedule: Schedule) => void
-  onViewRun: (schedule: Schedule, run: ScheduleRunWithRelay) => void
+  onViewRun: (schedule: Schedule, run: ScheduleRun) => void
 }) {
   // Items keep their identity while their schedule, the scope, and access
   // stay the same, so an update to one schedule re-renders only its row.
@@ -473,17 +517,34 @@ const ScheduleTable = React.memo(function ScheduleTable({
     () => new WeakMap<Schedule, ScheduleTableItem>(),
     [optionMap, scope]
   )
+  const tags = useTagTargets()
+  const tagTargets = React.useMemo(
+    () => new Map(tags.map((tag) => [tag.id, tag])),
+    [tags]
+  )
+  const taggedItems = React.useMemo(
+    () => new WeakMap<Schedule, ScheduleTableItem>(),
+    [itemCache, tagTargets]
+  )
+  const scheduleSearchFields = React.useMemo(() => {
+    return [
+      (item: ScheduleTableItem) => scheduleSearchText(item.schedule),
+      (item: ScheduleTableItem) =>
+        item.schedule.tagIds.map((id) => tagTargets.get(id)?.name).join(" "),
+    ]
+  }, [tagTargets])
   const source = React.useMemo((): DataTableSource<ScheduleTableItem> => {
     const rows = schedules.map((schedule) => {
-      let item = itemCache.get(schedule)
+      const cache = schedule.tagIds.length ? taggedItems : itemCache
+      let item = cache.get(schedule)
       if (!item) {
-        item = scheduleTableItem(schedule, optionMap, scope)
-        itemCache.set(schedule, item)
+        item = scheduleTableItem(schedule, optionMap, scope, tagTargets)
+        cache.set(schedule, item)
       }
       return item
     })
     return { body: { kind: "ready" }, refreshing: false, rows }
-  }, [itemCache, optionMap, schedules, scope])
+  }, [itemCache, optionMap, schedules, scope, tagTargets, taggedItems])
   // The columns read everything that changes from the row, so they're built
   // once and cells never remount, which would drop a pending action.
   const definition = React.useMemo(
@@ -534,7 +595,7 @@ const ScheduleTable = React.memo(function ScheduleTable({
             header: "Targets",
             sortFn: sortFn_basic,
             cell: ({ row }) => (
-              <HistoryTargets
+              <TargetCountsPopover
                 counts={row.original.targetCounts}
                 name={row.original.schedule.name}
                 relayName=""
@@ -544,13 +605,16 @@ const ScheduleTable = React.memo(function ScheduleTable({
             meta: dataTableColumnMeta({ hideBelow: "xl", width: "11rem" }),
           }),
           scheduleColumnHelper.accessor(
-            ({ schedule }) => scheduleNextRun(schedule)?.getTime() ?? Infinity,
+            ({ nextRun }) => nextRun?.getTime() ?? Infinity,
             {
               id: "timing",
               header: "Timing",
               sortFn: sortFn_basic,
               cell: ({ row }) => (
-                <ScheduleTiming schedule={row.original.schedule} />
+                <ScheduleTiming
+                  schedule={row.original.schedule}
+                  nextRun={row.original.nextRun}
+                />
               ),
               meta: dataTableColumnMeta({
                 hideBelow: "md",
@@ -599,7 +663,7 @@ const ScheduleTable = React.memo(function ScheduleTable({
         search: { fields: scheduleSearchFields },
         virtualization: true,
       }),
-    [onDelete, onEdit, onViewHistory, onViewRun]
+    [onDelete, onEdit, onViewHistory, onViewRun, scheduleSearchFields]
   )
   const emptyState = React.useCallback(
     ({ searchActive }: { searchActive: boolean }) => (
@@ -615,9 +679,11 @@ const ScheduleTable = React.memo(function ScheduleTable({
           <span className="block max-w-sm">
             {searchActive
               ? "Try a schedule name, cron expression, action, or target."
-              : scope
-                ? "Choose another scope or create a schedule for it."
-                : "Create Relay-owned automation that keeps running when Hearth is offline."}
+              : kilnHidden
+                ? "Kiln automations are hidden. Show them with the Kiln button."
+                : scope
+                  ? "Choose another scope or create a schedule for it."
+                  : "Choose what to run, where to run it and when."}
           </span>
         }
         icon={
@@ -628,11 +694,13 @@ const ScheduleTable = React.memo(function ScheduleTable({
             ? "No schedules match your search"
             : scope
               ? "No schedules in this scope"
-              : "No schedules yet"
+              : kilnHidden
+                ? "No other schedules"
+                : "No schedules yet"
         }
       />
     ),
-    [canCreate, onCreate, scope]
+    [canCreate, kilnHidden, onCreate, scope]
   )
 
   return (
@@ -648,24 +716,35 @@ const ScheduleTable = React.memo(function ScheduleTable({
 function scheduleTableItem(
   schedule: Schedule,
   optionMap: ReadonlyMap<string, ScheduleOption>,
-  scope: ScheduleScope | null
+  scope: ScheduleScope | null,
+  tags: ReadonlyMap<string, TagTarget>
 ): ScheduleTableItem {
-  const targets = schedule.targets.map((target) =>
-    scheduleHistoryTarget(
-      target,
-      optionMap.get(scheduleTargetKey(target))?.relayName
-    )
+  const targets: (InstanceTarget | TagTarget)[] = schedule.targets.map(
+    (target) =>
+      scheduleHistoryTarget(
+        target,
+        optionMap.get(scheduleTargetKey(target))?.relayName
+      )
   )
+  for (const id of schedule.tagIds) {
+    const tag = tags.get(id)
+    if (tag) targets.push(tag)
+  }
   return {
-    canDelete: schedule.targets.every(
-      (target) => optionMap.get(scheduleTargetKey(target))?.canDelete
-    ),
+    canDelete:
+      !kilnAutomation(schedule) &&
+      schedule.targets.every(
+        (target) => optionMap.get(scheduleTargetKey(target))?.canDelete
+      ),
     canDuplicate: canOperateSchedule(schedule, optionMap, "canCreate"),
     canEdit: canOperateSchedule(schedule, optionMap, "canUpdate"),
-    canRun: canOperateSchedule(schedule, optionMap, "canExecute"),
+    canRun:
+      schedule.targets.length > 0 &&
+      canOperateSchedule(schedule, optionMap, "canExecute"),
     lastRun: scheduleLastRun(schedule, scope),
+    nextRun: scheduleNextRun(schedule, scope),
     schedule,
-    targetCounts: historyTargetCounts(targets),
+    targetCounts: countTargets(targets),
     targets,
     targetsAvailable: schedule.targets.every(
       (target) => optionMap.get(scheduleTargetKey(target))?.available
@@ -682,10 +761,19 @@ const ScheduleName = React.memo(function ScheduleName({
   schedule: Schedule
   onEdit: (schedule: Schedule) => void
 }) {
+  const { tags } = useTags()
+  const labels = tags
+    .filter((t) => schedule.tagIds.includes(t.id))
+    .map((t) => t.name)
   const card = (
     <IdentityName
       icon={<ListTodo className="size-4" aria-hidden="true" />}
-      meta={scheduleActionSummary(schedule)}
+      meta={[
+        ...(kilnAutomation(schedule) ? ["Kiln automation"] : []),
+        scheduleActionSummary(schedule),
+        ...labels,
+        ...(!schedule.targets.length ? ["Waiting for matches"] : []),
+      ].join(" · ")}
       name={schedule.name}
       nameClassName={
         canEdit
@@ -792,6 +880,7 @@ const ScheduleActions = React.memo(function ScheduleActions({
         },
       }),
     onSuccess: (created) => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.instanceTags })
       upsertScheduleCache(queryClient, created)
       showToast({ message: "Schedule duplicated", type: "success" })
     },
@@ -802,6 +891,7 @@ const ScheduleActions = React.memo(function ScheduleActions({
       }),
   })
 
+  const kiln = kilnAutomation(schedule)
   const running = pendingActions.includes("run")
   const updatingEnabled = pendingActions.includes("enabled")
   const duplicating = pendingActions.includes("duplicate")
@@ -855,6 +945,25 @@ const ScheduleActions = React.memo(function ScheduleActions({
           </TooltipTrigger>
           <TooltipContent side="bottom" sideOffset={6}>
             Delete schedule
+          </TooltipContent>
+        </Tooltip>
+      ) : kiln && canEdit ? (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            {/* Focusable, so the reason reaches keyboard users too. */}
+            <Button
+              type="button"
+              size="icon-sm"
+              variant="ghost"
+              className="cursor-not-allowed text-muted-foreground/50 hover:bg-transparent hover:text-muted-foreground/50"
+              aria-disabled
+              aria-label={`${schedule.name} can’t be deleted`}
+            >
+              <Trash2 />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent side="bottom" sideOffset={6}>
+            {systemDeleteRefusal}
           </TooltipContent>
         </Tooltip>
       ) : null}
@@ -923,8 +1032,10 @@ function scheduleActionKey(
 /** The cron as words, with the next run under it. */
 const ScheduleTiming = React.memo(function ScheduleTiming({
   schedule,
+  nextRun,
 }: {
   schedule: Schedule
+  nextRun: Date | null
 }) {
   const timeZone = useBrowserTimeZone()
   const label = React.useMemo(() => {
@@ -936,7 +1047,6 @@ const ScheduleTiming = React.memo(function ScheduleTiming({
         }
       : null
   }, [schedule.cron, timeZone])
-  const nextRun = scheduleNextRun(schedule)
   return (
     <span className="flex min-w-0 flex-col items-start">
       <Tooltip>
@@ -1002,9 +1112,9 @@ const ScheduleLastRun = React.memo(function ScheduleLastRun({
   schedule,
   onView,
 }: {
-  run: ScheduleRunWithRelay | null
+  run: ScheduleRun | null
   schedule: Schedule
-  onView: (schedule: Schedule, run: ScheduleRunWithRelay) => void
+  onView: (schedule: Schedule, run: ScheduleRun) => void
 }) {
   if (!run) {
     return <span className="type-meta text-muted-foreground">Never</span>
@@ -1063,7 +1173,7 @@ const latestRunResultDotClassName = {
   Success: "bg-emerald-500 dark:bg-emerald-400",
 } as const satisfies Record<ReturnType<typeof latestRunResult>, string>
 
-function latestRunResult(run: ScheduleRunWithRelay) {
+function latestRunResult(run: ScheduleRun) {
   if (run.status === "interrupted") return "Interrupted" as const
   const attempts = [
     ...run.sequenceAttempts,
@@ -1104,8 +1214,7 @@ export const ScheduleHistoryPage = React.memo(function ScheduleHistoryPage() {
     ...githubSyncRunsQueryOptions(),
     notifyOnChangeProps: ["data"],
   })
-  // A schedule run carries only its Relay's ID; every Relay with a target
-  // has its name in the target options.
+  // Hearth can run a single schedule across targets on different Relays.
   const { data: relayNames } = useSuspenseQuery({
     ...scheduleOptionsQueryOptions(),
     notifyOnChangeProps: ["data"],
@@ -1161,7 +1270,7 @@ export const ScheduleHistoryPage = React.memo(function ScheduleHistoryPage() {
         search: (previous) => ({
           ...previous,
           run: entry.run.id,
-          runRelay: entry.run.relayId,
+          runRelay: entry.run.relayId ?? undefined,
         }),
       })
     },
@@ -1220,17 +1329,12 @@ function scheduleHistoryRuns(
   for (const schedule of schedules) {
     if (scheduleId && schedule.id !== scheduleId) continue
     for (const run of schedule.runs) {
-      if (
-        scope &&
-        !run.targetRuns.some((targetRun) =>
-          scheduleTargetMatchesScope(targetRun.target, scope)
-        )
-      ) {
-        continue
-      }
+      if (!scheduleRunMatchesScope(run, scope)) continue
       runs.push({
         ...run,
-        definitionActions: schedule.actions,
+        // A step may keep its ID when its configuration changes.
+        definitionActions:
+          run.revision === schedule.revision ? schedule.actions : [],
         scheduleName: schedule.name,
       })
     }
@@ -1238,26 +1342,14 @@ function scheduleHistoryRuns(
   return runs.sort((left, right) => right.scheduledAt - left.scheduledAt)
 }
 
-/** A schedule or sync target, by the kind the instance picker uses. */
-interface HistoryTarget {
-  id: string
-  kind: InstancePickerKind | "volume"
-  name: string
-  /** A schedule's Relay target: Kiln, backed up on that Relay. */
-  platform?: boolean
-  relayId: string
-  /** Falls back to the Relay that ran it. */
-  relayName?: string
-}
-
 interface HistoryEntryBase {
   durationMs: number
   name: string
-  relayId: string
+  relayId: string | null
   relayName: string
   startedAt: number
-  targetCounts: InstanceKindCountValues
-  targets: ReadonlyArray<HistoryTarget>
+  targetCounts: ReturnType<typeof countTargets>
+  targets: ReadonlyArray<InstanceTarget>
 }
 
 /** Schedule runs and sync runs, newest first. */
@@ -1276,8 +1368,15 @@ function automationHistoryEntries(
       run.scheduleName,
       run,
       run.relayId,
-      relayNames.get(run.relayId) ?? run.relayId,
-      run.targetRuns.map(({ target }) => scheduleHistoryTarget(target))
+      run.relayId === null
+        ? "Hearth"
+        : (relayNames.get(run.relayId) ?? run.relayId),
+      run.targetRuns.map(({ target }) =>
+        scheduleHistoryTarget(
+          target,
+          relayNames.get(target.relayId) ?? target.relayId
+        )
+      )
     ),
     kind: "schedule",
     run,
@@ -1310,9 +1409,9 @@ function automationHistoryEntries(
 function historyEntryBase(
   name: string,
   run: { finishedAt: number; startedAt: number },
-  relayId: string,
+  relayId: string | null,
   relayName: string,
-  targets: ReadonlyArray<HistoryTarget>
+  targets: ReadonlyArray<InstanceTarget>
 ): HistoryEntryBase {
   return {
     durationMs: Math.max(0, run.finishedAt - run.startedAt),
@@ -1320,32 +1419,22 @@ function historyEntryBase(
     relayId,
     relayName,
     startedAt: run.startedAt,
-    targetCounts: historyTargetCounts(targets),
+    targetCounts: countTargets(targets),
     targets,
   }
-}
-
-function historyTargetCounts(
-  targets: ReadonlyArray<HistoryTarget>
-): InstanceKindCountValues {
-  const counts = { apps: 0, databases: 0, instances: 0, relays: 0, volumes: 0 }
-  for (const target of targets) {
-    if (target.kind === "server") counts.instances += 1
-    else if (target.kind === "app") counts.apps += 1
-    else if (target.kind === "database") counts.databases += 1
-    else if (target.kind === "volume") counts.volumes += 1
-    else counts.relays += 1
-  }
-  return counts
 }
 
 function scheduleHistoryTarget(
   target: ScheduleTarget,
   relayName?: string
-): HistoryTarget {
+): InstanceTarget {
+  if (target.kind === "all") return { ...target, kind: "all", relayName }
   return {
     id: target.kind === "relay" ? target.relayId : target.id,
-    kind: target.kind === "volume" ? target.kind : instanceKind(target.kind),
+    kind:
+      target.kind === "volume"
+        ? target.kind
+        : instanceKind(target.kind === "node" ? "relay" : target.kind),
     name: target.kind === "relay" ? "Kiln" : target.name,
     platform: target.kind === "relay",
     relayId: target.relayId,
@@ -1376,20 +1465,6 @@ const syncTriggerLabel = {
   poll: "New commit",
   push: "Push",
 } as const satisfies Record<GitHubSyncRunView["trigger"], string>
-
-// Leaving history keeps the scope picker's choice and drops the run.
-function automationScope(previous: {
-  kind?: "app" | "database" | "relay" | "server"
-  relay?: string
-  target?: string
-}) {
-  // Backups' search can scope to an App, which automations don't.
-  return {
-    kind: previous.kind === "app" ? undefined : previous.kind,
-    relay: previous.relay,
-    target: previous.target,
-  }
-}
 
 const HistoryToolbar = React.memo(function HistoryToolbar({
   filteredScheduleName,
@@ -1500,7 +1575,7 @@ const ScheduleHistoryTable = React.memo(function ScheduleHistoryTable({
             header: "Targets",
             sortFn: sortFn_basic,
             cell: ({ row }) => (
-              <HistoryTargets
+              <TargetCountsPopover
                 counts={row.original.targetCounts}
                 name={row.original.name}
                 relayName={row.original.relayName}
@@ -1538,10 +1613,10 @@ const ScheduleHistoryTable = React.memo(function ScheduleHistoryTable({
           }),
           historyColumnHelper.accessor("relayName", {
             id: "relay",
-            header: "Relay",
+            header: "Runner",
             sortFn: "text",
             cell: ({ row }) => (
-              <HistoryRelay
+              <HistoryRunner
                 relayId={row.original.relayId}
                 relayName={row.original.relayName}
               />
@@ -1672,13 +1747,14 @@ const HistoryAutomation = React.memo(function HistoryAutomation({
   )
 })
 
-const HistoryRelay = React.memo(function HistoryRelay({
+const HistoryRunner = React.memo(function HistoryRunner({
   relayId,
   relayName,
 }: {
-  relayId: string
+  relayId: string | null
   relayName: string
 }) {
+  if (relayId === null) return <span className="type-meta">{relayName}</span>
   return (
     <Link
       to="/relay/$relayId"
@@ -1724,7 +1800,9 @@ const HistoryActions = React.memo(function HistoryActions({
         ) : (
           <CopyIdentifierMenuItem label="Sync ID" value={entry.run.syncId} />
         )}
-        <CopyIdentifierMenuItem label="Relay ID" value={entry.relayId} />
+        {entry.relayId !== null && (
+          <CopyIdentifierMenuItem label="Relay ID" value={entry.relayId} />
+        )}
       </DropdownMenuContent>
     </DropdownMenu>
   )
@@ -1748,193 +1826,6 @@ const HistoryStarted = React.memo(function HistoryStarted({
     </span>
   )
 })
-
-const HistoryTargets = React.memo(function HistoryTargets({
-  counts,
-  name,
-  relayName,
-  targets,
-}: {
-  counts: InstanceKindCountValues
-  name: string
-  relayName: string
-  targets: ReadonlyArray<HistoryTarget>
-}) {
-  const [open, setOpen] = React.useState(false)
-  const close = React.useCallback(() => setOpen(false), [])
-  return (
-    <DrawerPopover open={open} onOpenChange={setOpen}>
-      <DrawerPopoverTrigger asChild>
-        <button
-          type="button"
-          aria-label={`${targets.length} ${targets.length === 1 ? "target" : "targets"} for ${name}`}
-          className="type-meta relative z-10 -mx-1.5 flex h-8 min-w-0 items-center gap-3 rounded-md px-1.5 text-muted-foreground transition-colors outline-none hover:bg-muted/55 focus-visible:ring-2 focus-visible:ring-ring/40 data-[state=open]:bg-muted/55"
-        >
-          <InstanceKindCounts counts={counts} />
-        </button>
-      </DrawerPopoverTrigger>
-      <DrawerPopoverContent
-        title="Targets"
-        aria-label="Targets"
-        align="start"
-        sideOffset={6}
-        className="w-72 max-w-[calc(100vw-1rem)] overflow-hidden p-0"
-      >
-        <HistoryTargetPicker
-          relayName={relayName}
-          targets={targets}
-          onNavigate={close}
-        />
-      </DrawerPopoverContent>
-    </DrawerPopover>
-  )
-})
-
-const noSelectedTargets: ReadonlySet<string> = new Set()
-
-// A run's targets all sit on the Relay that ran it.
-const HistoryTargetPicker = React.memo(function HistoryTargetPicker({
-  relayName,
-  targets,
-  onNavigate,
-}: {
-  relayName: string
-  targets: ReadonlyArray<HistoryTarget>
-  onNavigate: () => void
-}) {
-  const navigate = useNavigate()
-  const { data: servers } = useQuery({
-    ...relaySnapshotQueryOptions(),
-    select: selectHistoryTargetServers,
-  })
-  const items = React.useMemo(
-    () =>
-      targets.map((target) =>
-        historyTargetPickerItem(target, servers, relayName)
-      ),
-    [relayName, servers, targets]
-  )
-  const select = React.useCallback(
-    (item: AnyInstancePickerItem) => {
-      onNavigate()
-      void navigate({ href: historyTargetHref(item.identity) })
-    },
-    [navigate, onNavigate]
-  )
-  return (
-    <InstancePickerContent
-      ariaLabel="Targets"
-      emptyMessage="No targets"
-      favoritesFilter={false}
-      includeKindGroups={false}
-      items={items}
-      selectedKeys={noSelectedTargets}
-      onSelect={select}
-    />
-  )
-})
-
-function historyTargetPickerItem(
-  target: HistoryTarget,
-  servers: ReadonlyMap<string, HistoryTargetServer> | undefined,
-  runRelayName: string
-): AnyInstancePickerItem {
-  if (target.kind === "volume") {
-    return targetPickerItem({
-      id: target.id,
-      key: `${target.kind}:${target.relayId}:${target.id}`,
-      kind: "volume",
-      name: target.name,
-      relayId: target.relayId,
-      relayName: target.relayName ?? runRelayName,
-    })
-  }
-  const server =
-    target.kind === "server"
-      ? servers?.get(`${target.relayId}:${target.id}`)
-      : undefined
-  const relayName = server?.relayName ?? target.relayName ?? runRelayName
-  const kindLabel =
-    target.kind === "server"
-      ? "Game Server"
-      : target.kind === "database"
-        ? "Database"
-        : target.kind === "app"
-          ? "App"
-          : target.platform
-            ? "Kiln"
-            : "Relay"
-  return {
-    identity:
-      target.kind === "server"
-        ? {
-            brickId: server?.brickId,
-            id: target.id,
-            implementation: server?.implementation,
-            kind: "server",
-            relayId: target.relayId,
-          }
-        : target.kind === "relay"
-          ? {
-              id: target.relayId,
-              kind: "relay",
-              platform: target.platform,
-              relayId: target.relayId,
-              source: "fleet",
-            }
-          : { id: target.id, kind: target.kind, relayId: target.relayId },
-    key: `${target.kind}:${target.relayId}:${target.id}`,
-    meta: target.platform
-      ? `On ${relayName}`
-      : target.kind === "relay"
-        ? "Relay"
-        : `${server?.implementation ?? kindLabel} · ${relayName}`,
-    name: server?.name ?? target.name,
-    searchText: `${kindLabel} ${relayName} ${target.id}`,
-  }
-}
-
-// Each workspace route takes the instance's ID. A volume has no page of its
-// own: its Relay's Volumes lists it.
-function historyTargetHref(identity: AnyInstancePickerItem["identity"]) {
-  if (identity.kind === "volume") {
-    return `/relay/${encodeURIComponent(identity.relayId)}/volumes`
-  }
-  if (identity.kind === "group") return "/automations/history"
-  if (identity.kind === "server") {
-    return `/server/${encodeURIComponent(identity.id)}`
-  }
-  if (identity.kind === "database") {
-    return `/db/${encodeURIComponent(identity.id)}`
-  }
-  if (identity.kind === "app") return `/app/${encodeURIComponent(identity.id)}`
-  if (identity.kind === "tunnel") {
-    return `/tunnel/${encodeURIComponent(identity.id)}`
-  }
-  if (identity.platform) return "/kiln/info"
-  return `/relay/${encodeURIComponent(identity.relayId)}`
-}
-
-interface HistoryTargetServer {
-  brickId?: string
-  implementation: string
-  name: string
-  relayName: string
-}
-
-function selectHistoryTargetServers(snapshot: RelaySnapshot) {
-  return new Map<string, HistoryTargetServer>(
-    snapshot.instances.map((instance) => [
-      `${instance.relayId}:${instance.id}`,
-      {
-        brickId: instance.brickId,
-        implementation: instance.implementation,
-        name: instance.name,
-        relayName: instance.relayName,
-      },
-    ])
-  )
-}
 
 function selectHistoryRelayNames(options: Array<ScheduleOption>) {
   return new Map(options.map((option) => [option.relayId, option.relayName]))
@@ -1998,7 +1889,11 @@ const ScheduleRunDialog = React.memo(function ScheduleRunDialog({
                       : durationLabel(run.finishedAt - run.startedAt)
                   }
                 />
-                <RunMetadataItem label="Relay" value={run.relayId} mono />
+                <RunMetadataItem
+                  label="Runner"
+                  value={run.relayId ?? "Hearth"}
+                  mono={run.relayId !== null}
+                />
               </section>
 
               <section className="border-b px-5 py-4">
@@ -2064,7 +1959,7 @@ const ScheduleRunDialog = React.memo(function ScheduleRunDialog({
                   <div>
                     <h3 className="text-xs font-semibold">Target activity</h3>
                     <p className="type-meta mt-0.5 text-muted-foreground">
-                      Actions are shown in the order the Relay attempted them.
+                      Actions appear in the order they ran on each target.
                     </p>
                   </div>
                   <Badge variant="outline" className="type-meta font-mono">
@@ -2164,15 +2059,14 @@ function TargetRunAudit({
           className="size-3.5 shrink-0 text-muted-foreground"
         />
         <div className="min-w-0 flex-1">
-          <p className="truncate text-xs font-semibold">{run.target.name}</p>
-          <p className="type-meta truncate font-mono text-muted-foreground">
-            {run.target.kind === "app"
-              ? "App"
-              : run.target.kind === "relay"
-                ? "Kiln"
-                : run.target.kind}{" "}
-            · {run.target.id}
+          <p className="truncate text-xs font-semibold">
+            {run.target.kind === "relay" ? "Kiln" : run.target.name}
           </p>
+          {run.target.kind !== "relay" && (
+            <p className="type-meta truncate font-mono text-muted-foreground">
+              {scheduleTargetKindLabel(run.target.kind)} · {run.target.id}
+            </p>
+          )}
         </div>
         <span className="type-meta text-muted-foreground">
           {durationLabel(run.finishedAt - run.startedAt)}
@@ -2312,6 +2206,7 @@ function ScheduleEditorDialog({
 }) {
   const queryClient = useQueryClient()
   const existing = mode.kind === "edit" ? mode.schedule : null
+  const kiln = existing ? kilnAutomation(existing) : undefined
   const permissionKey = mode.kind === "create" ? "canCreate" : "canUpdate"
   // Volumes are their Relays' to list, asked for only while editing.
   const { data: volumeOptions } = useQuery({
@@ -2344,10 +2239,23 @@ function ScheduleEditorDialog({
   const [continueOnFailure, setContinueOnFailure] = React.useState(
     existing?.continueOnFailure ?? false
   )
+  const { tags } = useTags()
+  const [tagIds, setTagIds] = React.useState<string[]>(existing?.tagIds ?? [])
+  const taggedIds = React.useMemo(
+    () =>
+      new Set(
+        tags
+          .filter((t) => tagIds.includes(t.id))
+          .flatMap((t) => resourceMembers(t).map((m) => m.instanceId))
+      ),
+    [tags, tagIds]
+  )
+  const editedTargets = React.useRef(!!existing)
   const [selectedTargets, setSelectedTargets] = React.useState(() => {
-    if (existing) return new Set(existing.targets.map(scheduleTargetKey))
+    if (existing) return new Set(existing.directKeys)
     const selectable = editorOptions.filter((option) => option[permissionKey])
-    const onlyTarget = selectable.length === 1 ? selectable[0] : undefined
+    const onlyTarget =
+      selectable.length === 1 && !tags.length ? selectable[0] : undefined
     return new Set(onlyTarget ? [scheduleTargetKey(onlyTarget)] : [])
   })
   const [actions, setActions] = React.useState<Array<ScheduleActionDraft>>(
@@ -2357,12 +2265,21 @@ function ScheduleEditorDialog({
     () => cronDescription(cron, timeZone),
     [cron, timeZone]
   )
+  const timingNote = React.useMemo(() => {
+    if (!kiln) return null
+    const issue = cronSummary === null ? null : systemTimingIssue(kiln, cron)
+    return issue
+      ? { text: issue, invalid: true }
+      : { text: systemTimingBounds(kiln), invalid: false }
+  }, [kiln, cron, cronSummary])
   const selectedOptions = React.useMemo(
     () =>
-      editorOptions.filter((option) =>
-        selectedTargets.has(scheduleTargetKey(option))
+      editorOptions.filter(
+        (option) =>
+          selectedTargets.has(scheduleTargetKey(option)) ||
+          taggedIds.has(option.id)
       ),
-    [editorOptions, selectedTargets]
+    [editorOptions, selectedTargets, taggedIds]
   )
   const completeActions = React.useMemo(() => {
     const selectedTargetKeys = new Set(
@@ -2394,10 +2311,17 @@ function ScheduleEditorDialog({
   const actionSelectionValid = completeActions.every((action) =>
     scheduleActionPermitted(action, selectedOptions, permissionKey)
   )
+  const executionIssue = scheduleExecutionIssue(
+    completeActions,
+    selectedOptions
+  )
   const canSave =
+    !executionIssue &&
+    !timingNote?.invalid &&
     name.trim().length > 0 &&
     cronSummary !== null &&
-    selectedOptions.length > 0 &&
+    (selectedOptions.length > 0 || tagIds.length > 0) &&
+    (!tagIds.length || supportsTagTargets(completeActions)) &&
     selectedOptions.every((option) => option.available) &&
     selectedOptions.every((option) => option[permissionKey]) &&
     actions.length > 0 &&
@@ -2411,6 +2335,8 @@ function ScheduleEditorDialog({
   const mutation = useMutation({
     mutationFn: async () => {
       const data = {
+        tagIds,
+        directKeys: [...selectedTargets],
         actions: completeActions,
         continueOnFailure,
         cron,
@@ -2431,6 +2357,7 @@ function ScheduleEditorDialog({
         : createSchedule({ data })
     },
     onSuccess: (schedule) => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.instanceTags })
       upsertScheduleCache(queryClient, schedule)
       // A volume is among the schedule options only once a schedule names
       // it, and the options say what may be run or edited.
@@ -2483,6 +2410,7 @@ function ScheduleEditorDialog({
   }, [])
   const toggleTargets = React.useCallback(
     (keys: ReadonlyArray<string>, checked: boolean) => {
+      editedTargets.current = true
       setSelectedTargets((current) => {
         const next = new Set(current)
         for (const key of keys) {
@@ -2500,21 +2428,64 @@ function ScheduleEditorDialog({
       <DialogContent className="grid h-[min(90dvh,56rem)] max-h-none grid-rows-[auto_minmax(0,1fr)] gap-4 overflow-hidden sm:max-w-3xl">
         <DialogHeader>
           <DialogTitle>
-            {existing ? "Edit schedule" : "Create schedule"}
+            {kiln
+              ? "Edit Kiln automation"
+              : existing
+                ? "Edit schedule"
+                : "Create schedule"}
           </DialogTitle>
-          <DialogDescription className="sr-only">
-            Configure when this schedule runs, which targets it applies to, and
-            the actions it performs.
-          </DialogDescription>
+          {kiln ? (
+            <DialogDescription>
+              {kiln.description} Kiln runs it, so only when it runs can change,
+              and it can be turned off.
+            </DialogDescription>
+          ) : (
+            <DialogDescription className="sr-only">
+              Configure when this schedule runs, which targets it applies to,
+              and the actions it performs.
+            </DialogDescription>
+          )}
         </DialogHeader>
 
         <form
-          action={() => {
+          onSubmit={(event) => {
+            // A form action would reset the pickers before the save settles.
+            event.preventDefault()
             if (canSave && !mutation.isPending) mutation.mutate()
           }}
           className="grid min-h-0 grid-rows-[minmax(0,1fr)_auto] gap-5"
         >
           <ScheduleEditorFields
+            locked={Boolean(kiln)}
+            timingNote={timingNote}
+            liveTags={{
+              ids: tagIds,
+              onChange: (next) => {
+                if (next.length && !editedTargets.current)
+                  setSelectedTargets(new Set())
+                setTagIds(next)
+              },
+            }}
+            tags={
+              executionIssue ? (
+                <p role="alert" className="type-support text-destructive">
+                  {executionIssue}
+                </p>
+              ) : tagIds.length ? (
+                <p className="type-support max-h-14 overflow-auto text-muted-foreground">
+                  {!completeActions.length ||
+                  supportsTagTargets(completeActions)
+                    ? taggedIds.size
+                      ? "Matched by tag · " +
+                        selectedOptions
+                          .filter((o) => taggedIds.has(o.id))
+                          .map((o) => o.name)
+                          .join(", ")
+                      : "Waiting for tagged instances"
+                    : "Choose a live local backup, start, stop or restart step for all targets."}
+                </p>
+              ) : null
+            }
             actionSelectionValid={actionSelectionValid}
             actions={actions}
             appVolumes={appVolumes}
@@ -2586,6 +2557,10 @@ function ScheduleEditorDialog({
 }
 
 const ScheduleEditorFields = React.memo(function ScheduleEditorFields({
+  locked,
+  timingNote,
+  tags,
+  liveTags,
   actionSelectionValid,
   actions,
   appVolumes,
@@ -2609,6 +2584,10 @@ const ScheduleEditorFields = React.memo(function ScheduleEditorFields({
   onNameChange,
   onTargetToggle,
 }: {
+  locked: boolean
+  timingNote: { readonly text: string; readonly invalid: boolean } | null
+  tags: React.ReactNode
+  liveTags: LiveTags
   actionSelectionValid: boolean
   actions: ReadonlyArray<ScheduleActionDraft>
   appVolumes: AppVolumes
@@ -2637,79 +2616,88 @@ const ScheduleEditorFields = React.memo(function ScheduleEditorFields({
       <ScheduleDetailsFields
         cron={cron}
         cronSummary={cronSummary}
+        locked={locked}
         name={name}
+        timingNote={timingNote}
         onCronChange={onCronChange}
         onNameChange={onNameChange}
       />
-      <EditorSection
-        aside={
-          <span className="type-code text-muted-foreground">
-            {selectedOptionsCount} selected
-          </span>
-        }
-        title="Targets"
-      >
-        <ScheduleTargetSelector
-          options={options}
-          permissionKey={permissionKey}
-          selectedTargets={selectedTargets}
-          onToggle={onTargetToggle}
-        />
-        {selectedOptions.some((option) => !option.available) ? (
-          <p className="type-meta mt-2 text-destructive" role="alert">
-            Remove unavailable targets before saving this schedule.
-          </p>
-        ) : null}
-      </EditorSection>
-      <EditorSection
-        className="grid min-h-0 grid-rows-[auto_minmax(0,1fr)]"
-        contentClassName="grid min-h-0 grid-rows-[minmax(0,1fr)_auto]"
-        aside={
-          <div className="flex items-center gap-3">
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <label className="type-meta flex cursor-pointer items-center gap-2 text-muted-foreground">
-                  <Switch
-                    checked={continueOnFailure}
-                    onCheckedChange={onContinueOnFailureChange}
-                  />
-                  Continue on failure
-                </label>
-              </TooltipTrigger>
-              <TooltipContent>
-                Run the remaining actions even if one fails or times out
-              </TooltipContent>
-            </Tooltip>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={onActionAdd}
-            >
-              <Plus className="size-3.5" />
-              Add Action
-            </Button>
-          </div>
-        }
-        title="Actions"
-      >
-        <ScheduleActionsEditor
-          actions={actions}
-          appVolumes={appVolumes}
-          hideHeader
-          permissionKey={permissionKey}
-          selectedOptions={selectedOptions}
-          storage={storage}
-          onChange={onActionChange}
-          onMove={onActionMove}
-          onRemove={onActionRemove}
-          onReorder={onActionReorder}
-        />
-        <ScheduleActionValidationMessage
-          actions={actions}
-          valid={actionSelectionValid}
-        />
-      </EditorSection>
+      {/* What a Kiln automation does and targets is Kiln's. */}
+      <fieldset disabled={locked} className="contents">
+        <EditorSection
+          aside={
+            <span className="type-code text-muted-foreground">
+              {selectedOptionsCount} selected
+            </span>
+          }
+          title="Targets"
+        >
+          <ScheduleTargetSelector
+            liveTags={liveTags}
+            options={options}
+            permissionKey={permissionKey}
+            selectedTargets={selectedTargets}
+            onToggle={onTargetToggle}
+          />
+          {tags}
+          {selectedOptions.some((option) => !option.available) ? (
+            <p className="type-meta mt-2 text-destructive" role="alert">
+              Remove unavailable targets before saving this schedule.
+            </p>
+          ) : null}
+        </EditorSection>
+        <EditorSection
+          className="grid min-h-0 grid-rows-[auto_minmax(0,1fr)]"
+          contentClassName="grid min-h-0 grid-rows-[minmax(0,1fr)_auto]"
+          aside={
+            locked ? null : (
+              <div className="flex items-center gap-3">
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <label className="type-meta flex cursor-pointer items-center gap-2 text-muted-foreground">
+                      <Switch
+                        checked={continueOnFailure}
+                        onCheckedChange={onContinueOnFailureChange}
+                      />
+                      Continue on failure
+                    </label>
+                  </TooltipTrigger>
+                  <TooltipContent>
+                    Run the remaining actions even if one fails or times out
+                  </TooltipContent>
+                </Tooltip>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={onActionAdd}
+                >
+                  <Plus className="size-3.5" />
+                  Add Action
+                </Button>
+              </div>
+            )
+          }
+          title="Actions"
+        >
+          <ScheduleActionsEditor
+            actions={actions}
+            appVolumes={appVolumes}
+            hideHeader
+            permissionKey={permissionKey}
+            selectedOptions={selectedOptions}
+            storage={storage}
+            onChange={onActionChange}
+            onMove={onActionMove}
+            onRemove={onActionRemove}
+            onReorder={onActionReorder}
+          />
+          <ScheduleActionValidationMessage
+            actions={actions}
+            valid={actionSelectionValid}
+          />
+        </EditorSection>
+      </fieldset>
     </div>
   )
 })
@@ -2797,13 +2785,19 @@ function timeInputMinutes(value: string) {
 const ScheduleDetailsFields = React.memo(function ScheduleDetailsFields({
   cron,
   cronSummary,
+  locked,
   name,
+  timingNote,
   onCronChange,
   onNameChange,
 }: {
   cron: string
   cronSummary: string | null
+  /** Kiln's own automation, whose name stays Kiln's. */
+  locked: boolean
   name: string
+  /** A Kiln automation's timing bounds, or why the timing is outside them. */
+  timingNote: { readonly text: string; readonly invalid: boolean } | null
   onCronChange: React.Dispatch<React.SetStateAction<string>>
   onNameChange: React.Dispatch<React.SetStateAction<string>>
 }) {
@@ -2837,6 +2831,7 @@ const ScheduleDetailsFields = React.memo(function ScheduleDetailsFields({
             aria-label="Schedule name"
             {...notALoginField}
             name="schedule-name"
+            disabled={locked}
             value={name}
             maxLength={120}
             placeholder="Daily server backup"
@@ -2949,6 +2944,14 @@ const ScheduleDetailsFields = React.memo(function ScheduleDetailsFields({
             : (cronSummary ?? "Enter a valid five-part cron expression.")}
         </div>
       </div>
+      {timingNote ? (
+        <p
+          className={`type-meta ${timingNote.invalid ? "text-destructive" : "text-muted-foreground"}`}
+          role={timingNote.invalid ? "alert" : undefined}
+        >
+          {timingNote.text}
+        </p>
+      ) : null}
       {showsDaylightSaving && showsTime ? (
         <p className="type-meta text-muted-foreground">
           Schedules run on UTC, so this local time moves an hour when daylight
@@ -2963,11 +2966,13 @@ const ScheduleDetailsFields = React.memo(function ScheduleDetailsFields({
 // up as whatever volumes it uses when it runs, so a group's App is one of
 // its members here rather than standing for its volumes.
 const ScheduleTargetSelector = React.memo(function ScheduleTargetSelector({
+  liveTags,
   options,
   permissionKey,
   selectedTargets,
   onToggle,
 }: {
+  liveTags: LiveTags
   options: ReadonlyArray<ScheduleOption>
   permissionKey: "canCreate" | "canUpdate"
   selectedTargets: ReadonlySet<string>
@@ -2997,10 +3002,11 @@ const ScheduleTargetSelector = React.memo(function ScheduleTargetSelector({
   )
   return (
     <TargetPicker
+      liveTags={liveTags}
       ariaLabel="Targets"
       emptyMessage="No accessible schedule targets found."
       groups={groups}
-      placeholder="Choose game servers, Apps, databases, volumes, or Kiln"
+      placeholder="Choose instances, tags, Relays, volumes or Kiln"
       selectedKeys={selectedTargets}
       targets={targets}
       onToggle={onToggle}
@@ -3222,8 +3228,8 @@ const ActionEditor = React.memo(function ActionEditor({
         target[permissionKey] &&
         target.permittedActions.includes(action.type)
     )
-    // Without its own list, a step runs where the Relay runs it: every
-    // target but those it must name.
+    // Without its own list, a step runs on every eligible target except
+    // those it must name.
     const keys = new Set<string>(
       action.targetKeys ??
         eligible
@@ -3286,21 +3292,19 @@ const ActionEditor = React.memo(function ActionEditor({
   return (
     <div
       data-schedule-action-row
-      className={`${namedRestrictedTargets.length > 0 ? "space-y-2" : action.type === "wait" ? "h-20 sm:h-16" : "h-12 sm:h-16"} rounded-lg border bg-background/45 p-1 transition-[border-color,opacity] sm:p-2 ${dragging ? "border-primary/40 opacity-55" : ""}`}
+      className={`space-y-2 rounded-lg border bg-background/45 p-1 transition-[border-color,opacity] sm:p-2 ${dragging ? "border-primary/40 opacity-55" : ""}`}
       onDragOver={(event) => {
         event.preventDefault()
         onDragOver(action.id)
       }}
       onDrop={(event) => event.preventDefault()}
     >
-      <div
-        className={`grid items-center gap-0.5 sm:grid-cols-[2rem_9rem_minmax(0,1fr)_auto] sm:grid-rows-1 sm:gap-2 ${namedRestrictedTargets.length > 0 ? "h-10 sm:h-12" : "h-full"} ${action.type === "wait" ? "grid-cols-[1.25rem_minmax(0,1fr)_auto] grid-rows-2" : "grid-cols-[1.25rem_8rem_minmax(0,1fr)_auto]"}`}
-      >
+      <div className="grid min-h-10 grid-cols-[1.25rem_minmax(0,1fr)_auto] items-center gap-1 sm:min-h-11 sm:grid-cols-[2rem_12rem_minmax(0,1fr)_auto] sm:gap-2">
         <Tooltip>
           <TooltipTrigger asChild>
             <button
               aria-label={`Reorder action ${index + 1}. Use arrow keys or drag.`}
-              className={`-my-1 grid h-[calc(100%+0.5rem)] w-5 cursor-grab place-items-center rounded-md text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/40 active:cursor-grabbing sm:-my-2 sm:h-[calc(100%+1rem)] sm:w-8 ${action.type === "wait" ? "row-span-2 sm:row-span-1" : ""}`}
+              className="row-span-2 -my-1 grid h-[calc(100%+0.5rem)] w-5 cursor-grab place-items-center rounded-md text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/40 active:cursor-grabbing sm:row-span-1 sm:-my-2 sm:h-[calc(100%+1rem)] sm:w-8"
               draggable
               type="button"
               onDragEnd={onDragEnd}
@@ -3325,18 +3329,14 @@ const ActionEditor = React.memo(function ActionEditor({
           </TooltipTrigger>
           <TooltipContent side="left">Drag to reorder</TooltipContent>
         </Tooltip>
-        <div
-          className={`flex min-w-0 items-center ${action.type === "wait" ? "col-start-2 row-start-1 sm:col-start-auto sm:row-start-auto" : ""}`}
-        >
+        <div className="flex min-w-0 items-center">
           <ScheduleActionTypeSelect
             action={action}
             index={index}
             onChange={changeAction}
           />
         </div>
-        <div
-          className={`flex w-fit max-w-full min-w-0 items-center gap-1.5 justify-self-start ${action.type === "wait" ? "col-start-2 row-start-2 sm:col-start-auto sm:row-start-auto" : ""}`}
-        >
+        <div className="col-span-2 col-start-2 row-start-2 flex min-w-0 items-center gap-1.5 empty:hidden sm:col-auto sm:row-auto sm:empty:flex">
           {action.type === "console_command" ? (
             <CommandEditorField
               apps={commandApps}
@@ -3377,13 +3377,45 @@ const ActionEditor = React.memo(function ActionEditor({
                 <SelectItem value="kill">Kill</SelectItem>
               </SelectContent>
             </Select>
+          ) : action.type === "deploy" ? (
+            <span className="type-support truncate text-muted-foreground">
+              Deploy with current settings
+            </span>
+          ) : action.type === "check_updates" ? (
+            <span className="type-support truncate text-muted-foreground">
+              {updateCheckSummary(selectedActionTargets)}
+            </span>
+          ) : action.type === "security_scan" ? (
+            <ScheduleSecurityStep
+              action={action}
+              targets={selectedOptions}
+              onChange={changeAction}
+            />
+          ) : action.type === "docker_cleanup" ? (
+            <ScheduleCleanupStep action={action} onChange={changeAction} />
+          ) : action.type === "run_schedule" ? (
+            <ReferencedScheduleSelect
+              value={action.referenceId}
+              onChange={(referenceId) =>
+                changeAction({ ...action, referenceId })
+              }
+            />
+          ) : action.type === "sync" ? (
+            <SyncSelect
+              value={action.referenceId}
+              onChange={(referenceId) =>
+                changeAction({ ...action, referenceId })
+              }
+            />
+          ) : action.type === "update_kiln" ? (
+            <span className="type-support truncate text-muted-foreground">
+              Update Hearth and all Relays
+            </span>
           ) : action.type === "wait" ? (
             <WaitEditorFields action={action} onChange={onChange} />
           ) : null}
         </div>
-        <div
-          className={`flex shrink-0 items-center gap-0.5 ${action.type === "wait" ? "col-start-3 row-span-2 row-start-1 sm:col-start-auto sm:row-span-1 sm:row-start-auto" : ""}`}
-        >
+        <div className="flex shrink-0 items-center gap-0.5">
           {action.type !== null && action.type !== "wait" ? (
             <>
               <ActionCompatibilityWarning
@@ -3636,6 +3668,74 @@ function ActionCompatibilityWarning({
   )
 }
 
+function ReferencedScheduleSelect({
+  value,
+  onChange,
+}: {
+  value: string
+  onChange: (id: string) => void
+}) {
+  const { data } = useQuery(schedulesQueryOptions())
+  if (!data?.length)
+    return (
+      <span className="type-support text-muted-foreground">
+        Create a schedule to run first.
+      </span>
+    )
+  return (
+    <Select value={value} onValueChange={onChange}>
+      <SelectTrigger
+        aria-label="Schedule to run"
+        className="h-8 max-w-full min-w-0 [&_[data-slot=select-value]]:truncate"
+      >
+        <SelectValue placeholder="Choose a schedule" />
+      </SelectTrigger>
+      <SelectContent>
+        {data.map((schedule) => (
+          <SelectItem key={schedule.id} value={schedule.id}>
+            {schedule.name}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
+  )
+}
+function SyncSelect({
+  value,
+  onChange,
+}: {
+  value: string
+  onChange: (id: string) => void
+}) {
+  const { data, isPending } = useQuery(githubSyncOverviewQueryOptions())
+  const options = data?.syncs.filter((sync) => sync.canManage) ?? []
+  if (!options.length)
+    return (
+      <span className="type-support text-muted-foreground">
+        {isPending
+          ? "Loading syncs…"
+          : "Create a GitHub sync in Automations first."}
+      </span>
+    )
+  return (
+    <Select value={value} onValueChange={onChange}>
+      <SelectTrigger
+        aria-label="GitHub sync"
+        className="h-8 max-w-full min-w-0 [&_[data-slot=select-value]]:truncate"
+      >
+        <SelectValue placeholder="Choose a sync" />
+      </SelectTrigger>
+      <SelectContent>
+        {options.map((sync) => (
+          <SelectItem key={sync.id} value={sync.id}>
+            {sync.repository} · {sync.branch} → {sync.target.name}{" "}
+            {sync.targetPath}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
+  )
+}
 const ScheduleActionTypeSelect = React.memo(function ScheduleActionTypeSelect({
   action,
   index,
@@ -3645,51 +3745,60 @@ const ScheduleActionTypeSelect = React.memo(function ScheduleActionTypeSelect({
   index: number
   onChange: (action: ScheduleActionDraft) => void
 }) {
+  const { data: admin } = useQuery({
+    ...accessCapabilitiesQueryOptions(),
+    select: selectIsPlatformAdmin,
+  })
+  const [open, setOpen] = React.useState(false)
+  const label =
+    action.type === null ? "Select Action" : actionLabel(action.type)
   return (
-    <Select
-      value={action.type ?? ""}
-      onValueChange={(value) =>
-        onChange(
-          createScheduleAction(value as ScheduleAction["type"], action.id)
-        )
-      }
-    >
-      <SelectTrigger
-        aria-label={`Action ${index + 1} type`}
-        className="h-8 min-w-0 flex-1 justify-start text-sm font-medium [&_[data-slot=select-value]]:min-w-0 [&_[data-slot=select-value]]:flex-1 [&_[data-slot=select-value]]:truncate [&_[data-slot=select-value]]:text-left"
-      >
-        {action.type === null ? (
-          <SelectValue placeholder="Select Action" />
-        ) : (
-          <>
+    <DrawerPopover open={open} onOpenChange={setOpen}>
+      <DrawerPopoverTrigger asChild>
+        <Button
+          type="button"
+          variant="outline"
+          aria-label={`Action ${index + 1} type, ${label}`}
+          className="min-w-0 flex-1 justify-start gap-2 text-sm font-medium"
+        >
+          {action.type !== null && (
             <ActionIcon
               type={action.type}
-              className="size-4 shrink-0 text-primary-ink"
+              className="size-4 text-primary-ink"
             />
-            <SelectValue>{actionLabel(action.type)}</SelectValue>
-          </>
-        )}
-      </SelectTrigger>
-      <SelectContent>
-        <ScheduleActionTypeOption type="console_command" />
-        <ScheduleActionTypeOption type="backup" />
-        <ScheduleActionTypeOption type="power" />
-        <ScheduleActionTypeOption type="wait" />
-      </SelectContent>
-    </Select>
+          )}
+          <span
+            className={cn(
+              "flex-1 truncate text-left",
+              action.type === null && "text-muted-foreground"
+            )}
+          >
+            {label}
+          </span>
+          <ChevronDown className="size-4 text-muted-foreground" />
+        </Button>
+      </DrawerPopoverTrigger>
+      <DrawerPopoverContent
+        title="Choose an action"
+        align="start"
+        className="z-[70] flex h-84 max-h-(--radix-popover-content-available-height) w-[min(22rem,calc(100vw-2rem))] flex-col overflow-hidden p-0"
+      >
+        <InstancePickerContent
+          ariaLabel="Actions"
+          filterBar={false}
+          filters="none"
+          items={admin ? scheduleActionItems : standardScheduleActionItems}
+          selectedKeys={new Set(action.type === null ? [] : [action.type])}
+          onSelect={({ key }) => {
+            if (key !== action.type)
+              onChange(createScheduleAction(key, action.id))
+            setOpen(false)
+          }}
+        />
+      </DrawerPopoverContent>
+    </DrawerPopover>
   )
 })
-
-function ScheduleActionTypeOption({ type }: { type: ScheduleAction["type"] }) {
-  return (
-    <SelectItem value={type}>
-      <span className="flex items-center gap-2">
-        <ActionIcon type={type} className="size-4 text-muted-foreground" />
-        {actionLabel(type)}
-      </span>
-    </SelectItem>
-  )
-}
 
 const CommandEditorField = React.memo(function CommandEditorField({
   apps,
@@ -3722,27 +3831,29 @@ const CommandEditorField = React.memo(function CommandEditorField({
   const shells = targetKinds.some(
     (kind) => kind === "app" || kind === "database"
   )
+  const service =
+    apps.length === 1 && apps[0]
+      ? services?.[scheduleTargetKey(apps[0])]
+      : undefined
+  const runIn = [
+    ...(consoles ? ["Console"] : []),
+    ...(shells ? ["Shell"] : []),
+    ...(service ? [service] : []),
+  ]
+  const lines = value.trim().split("\n").length
+  const summary = unchosen
+    ? "Choose App services"
+    : !value.trim()
+      ? "Enter a command"
+      : [...runIn, lines === 1 ? "1 line" : `${lines} lines`].join(" · ")
   return (
     <>
-      <Button
-        aria-label="Configure Command"
-        className="size-8 max-w-full min-w-0 justify-center truncate px-0 sm:w-fit sm:justify-start sm:px-2.5"
-        type="button"
-        title={
-          unchosen
-            ? "Choose the service each App runs the command in"
-            : value || "Configure Command"
-        }
-        variant="outline"
+      <ScheduleConfigureButton
+        label="Configure Command"
+        summary={summary}
+        warning={unchosen}
         onClick={openEditor}
-      >
-        {unchosen ? (
-          <TriangleAlert className="size-4 shrink-0 text-amber-400" />
-        ) : (
-          <SlidersHorizontal className="size-4 shrink-0" />
-        )}
-        <span className="hidden truncate sm:inline">Configure Command</span>
-      </Button>
+      />
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent className="sm:max-w-xl">
           <DialogHeader>
@@ -3875,6 +3986,7 @@ function DeleteScheduleDialog({
         ? deleteSchedule({ data: { id: schedule.id } })
         : Promise.resolve(null),
     onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.instanceTags })
       if (schedule) removeScheduleFromCache(queryClient, schedule.id)
       showToast({ message: "Schedule deleted", type: "success" })
       onClose()
@@ -3894,8 +4006,8 @@ function DeleteScheduleDialog({
         <DialogHeader>
           <DialogTitle>Delete schedule?</DialogTitle>
           <DialogDescription>
-            {schedule?.name} will stop running on every Relay. Existing run
-            history is retained.
+            {schedule?.name} will stop running. Existing run history is
+            retained.
           </DialogDescription>
         </DialogHeader>
         <DialogFooter>
@@ -3986,33 +4098,45 @@ function TargetIcon({
       ? ServerKindIcon
       : kind === "volume"
         ? VolumeKindIcon
-        : instanceKindIcons[kind]
+        : kind === "all"
+          ? Layers
+          : instanceKindIcons[kind === "node" ? "relay" : kind]
   return <Icon className={className} aria-hidden="true" />
 }
 
-function ActionIcon({
-  type,
-  className,
-}: {
-  type: ScheduleAction["type"]
-  className?: string
-}) {
-  const Icon =
-    type === "console_command"
-      ? Code2
-      : type === "backup"
-        ? BackupIcon
-        : type === "wait"
-          ? Timer
-          : Power
-  return <Icon className={className} aria-hidden="true" />
-}
+const scheduleActionItems = scheduleActionTypeSchema.options.map((type) => {
+  const { label, description } = actionDetails[type]
+  return {
+    key: type,
+    identity: { kind: "action" as const, id: type },
+    name: label,
+    meta: description,
+    searchText:
+      type === "security_scan" ? "refresh vulnerability database" : undefined,
+    card: (
+      <PickerPlaceholder
+        icon={<ActionIcon type={type} className="size-4" />}
+        name={label}
+        meta={description}
+      />
+    ),
+  }
+})
+const standardScheduleActionItems = scheduleActionItems.filter(
+  ({ key }) => !scheduleRequiresAdmin(key)
+)
 
 function actionLabel(type: ScheduleAction["type"]) {
-  if (type === "console_command") return "Command"
-  if (type === "backup") return "Backup"
-  if (type === "wait") return "Wait"
-  return "Power"
+  return actionDetails[type].label
+}
+
+function updateCheckSummary(targets: ReadonlyArray<ScheduleTarget>) {
+  if (!targets.length) return "Select Kiln or instances"
+  if (!targets.some((target) => target.kind === "relay"))
+    return "Instance update policies"
+  return targets.length === 1
+    ? "Kiln releases"
+    : "Kiln releases · Instance policies"
 }
 
 function actionAuditSummary(
@@ -4023,7 +4147,9 @@ function actionAuditSummary(
   if (action.type === "console_command") return action.command
   if (action.type === "backup") return action.name
   if (action.type === "wait") return waitDurationLabel(action)
-  return action.action
+  if (action.type === "docker_cleanup") return dockerCleanupSummary(action)
+  if (action.type === "security_scan") return securityScanSummary(action)
+  return action.type === "power" ? action.action : actionLabel(action.type)
 }
 
 function runStatusLabel(status: string) {
@@ -4056,9 +4182,7 @@ function scheduleOptionsWithInstanceNames(
   })
 }
 
-// A Relay target backs Kiln up, which only the Relay on Kiln's host can do.
-// Others stay listed only where a schedule already names them, so it can be
-// fixed.
+// Preserve references to former hosts so schedules can still be edited.
 function kilnScheduleOptions(
   options: ReadonlyArray<ScheduleOption>,
   kiln: KilnBackupHost | null,
@@ -4071,12 +4195,25 @@ function kilnScheduleOptions(
       )
     )
   )
-  return options.filter(
-    (option) =>
-      option.kind !== "relay" ||
-      option.relayId === kiln?.relayId ||
-      named.has(option.relayId)
-  )
+  // The installation has one picker entry. A release check or a scan
+  // needs no local Docker access. Only backups need the co-located Relay.
+  const anchor =
+    kiln?.relayId ??
+    options.find((option) => option.kind === "relay" && option.available)
+      ?.relayId
+  return options.flatMap((option) => {
+    if (option.kind !== "relay" || option.relayId === kiln?.relayId)
+      return [option]
+    if (option.relayId !== anchor && !named.has(option.relayId)) return []
+    return [
+      {
+        ...option,
+        permittedActions: option.permittedActions.filter(
+          (type) => type !== "backup"
+        ),
+      },
+    ]
+  })
 }
 
 function selectIsPlatformAdmin(capabilities: { isPlatformAdmin: boolean }) {
@@ -4194,6 +4331,13 @@ function createScheduleAction(
   type: ScheduleAction["type"],
   id: string
 ): ScheduleAction {
+  if (type === "deploy") return { id, type }
+  if (type === "check_updates") return { id, type }
+  if (type === "security_scan") return { id, type }
+  if (type === "docker_cleanup") return { id, type }
+  if (type === "sync") return { id, type, referenceId: "" }
+  if (type === "run_schedule") return { id, type, referenceId: "" }
+  if (type === "update_kiln") return { id, type }
   if (type === "console_command") return { command: "", id, type }
   if (type === "backup") {
     return {
@@ -4330,6 +4474,8 @@ function isCompleteScheduleAction(
 }
 
 function scheduleActionIsConfigured(action: ScheduleAction) {
+  if (action.type === "sync" || action.type === "run_schedule")
+    return Boolean(action.referenceId)
   if (action.type === "console_command") return action.command.trim().length > 0
   if (action.type === "wait") {
     return Number.isSafeInteger(action.duration) && action.duration > 0
@@ -4374,6 +4520,8 @@ function cronDescription(cron: string, timeZone: string) {
 
 function scheduleInput(schedule: Schedule) {
   return {
+    tagIds: schedule.tagIds,
+    directKeys: schedule.directKeys,
     actions: schedule.actions,
     continueOnFailure: schedule.continueOnFailure,
     cron: schedule.cron,
@@ -4385,29 +4533,6 @@ function scheduleInput(schedule: Schedule) {
 
 function scheduleRowKey(schedule: Schedule) {
   return schedule.id
-}
-
-function scheduleMatchesScope(
-  schedule: Pick<Schedule, "targets">,
-  scope: ScheduleScope
-) {
-  return schedule.targets.some((target) =>
-    scheduleTargetMatchesScope(target, scope)
-  )
-}
-
-function scheduleTargetMatchesScope(
-  target: ScheduleTarget,
-  scope: ScheduleScope
-) {
-  const scopeKind = scope.kind ?? "server"
-  const kind = scopeType(scopeKind)
-  if (!("id" in scope)) return target.kind === kind
-  return (
-    target.kind === kind &&
-    target.id === scope.id &&
-    target.relayId === scope.relayId
-  )
 }
 
 function scheduleSearchText(schedule: Schedule) {
@@ -4422,7 +4547,9 @@ function scheduleSearchText(schedule: Schedule) {
           ? action.name
           : action.type === "wait"
             ? waitDurationLabel(action)
-            : action.action,
+            : action.type === "power"
+              ? action.action
+              : actionLabel(action.type),
     ]),
     ...schedule.targets.flatMap((target) => [
       target.name,
@@ -4502,30 +4629,14 @@ function fullTimestampLabel(date: Date) {
   return fullTimestampFormatter.format(date)
 }
 
-function scheduleNextRun(schedule: Schedule) {
-  const times = schedule.deployments.flatMap((deployment) =>
-    deployment.nextRunAt ? [new Date(deployment.nextRunAt)] : []
-  )
-  return (
-    times.sort((left, right) => left.getTime() - right.getTime())[0] ?? null
-  )
-}
-
 function scheduleLastRun(
   schedule: Schedule,
   scope: ScheduleScope | null
-): ScheduleRunWithRelay | null {
-  let latest: ScheduleRunWithRelay | null = null
+): ScheduleRun | null {
+  let latest: ScheduleRun | null = null
   for (const run of schedule.runs) {
     if (run.status === "running") continue
-    if (
-      scope &&
-      !run.targetRuns.some((targetRun) =>
-        scheduleTargetMatchesScope(targetRun.target, scope)
-      )
-    ) {
-      continue
-    }
+    if (!scheduleRunMatchesScope(run, scope)) continue
     if (!latest || run.finishedAt > latest.finishedAt) latest = run
   }
   return latest

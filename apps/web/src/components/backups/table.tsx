@@ -1,3 +1,4 @@
+import { TagButton } from "@/components/tags"
 import * as React from "react"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
 import {
@@ -33,6 +34,7 @@ import {
   BackupAvailabilityTags,
   BackupCreatedTime,
   BackupNameEditor,
+  BackupOrigin,
   BackupRowActions,
   BackupSizeDetails,
   BackupTargetLink,
@@ -64,7 +66,7 @@ import {
   type DataTableInstance,
 } from "@/lib/data-table"
 import type { DataTableSource } from "@/lib/data-table-source"
-import { resetActiveBackupRunsToFirstPage } from "@/lib/backup-runs-cache"
+import { refreshChangedBackupRuns } from "@/lib/hearth-realtime"
 import { settlePromises } from "@/effect/promise"
 import { deleteBackup } from "@/server/backups"
 import type { BackupRunSort, BackupRunSortDirection } from "@/lib/backup-runs"
@@ -318,11 +320,30 @@ const BackupDesktopTable = React.memo(function BackupDesktopTable({
             return (
               <div className="min-w-0">
                 <BackupNameEditor
+                  firstRow={row.index === 0}
                   backupId={backup.id}
                   editable={canCreateBackup}
                   nameStore={nameStore}
                   name={backup.name}
                 />
+                <div className="flex min-w-0 items-center gap-1">
+                  <BackupOrigin
+                    reason={backup.reason}
+                    startedBy={backup.startedBy}
+                  />
+                  {backup.status === "available" ? (
+                    <TagButton
+                      compact
+                      subjects={[
+                        {
+                          id: backup.id,
+                          kind: "backup",
+                          tagIds: backup.tagIds,
+                        },
+                      ]}
+                    />
+                  ) : null}
+                </div>
                 <BackupAvailabilityTags
                   backup={backup}
                   canCopy={canDownload(backup)}
@@ -395,7 +416,7 @@ const BackupDesktopTable = React.memo(function BackupDesktopTable({
             )
           },
           meta: dataTableColumnMeta(
-            { width: "12rem" },
+            { hideBelow: "md", width: "12rem" },
             {
               cellClassName: "h-auto py-2.5 text-sm text-muted-foreground",
             }
@@ -451,7 +472,7 @@ const BackupDesktopTable = React.memo(function BackupDesktopTable({
           )
         },
         meta: dataTableColumnMeta(
-          { width: "11.25rem" },
+          { hideBelow: "md", width: "11.25rem" },
           { cellClassName: "h-auto py-2.5" }
         ),
       }),
@@ -469,7 +490,12 @@ const BackupDesktopTable = React.memo(function BackupDesktopTable({
         initialState: initialTableState,
         manualSorting: true,
       },
-      virtualization: { estimateRowHeight: 76, overscan: 8 },
+      virtualization: {
+        estimateRowHeight: 76,
+        keepsPlace: true,
+        overscan: 8,
+        rowHeight: "auto",
+      },
     })
   }, [
     canCreate,
@@ -761,6 +787,17 @@ const BackupMobileRow = React.memo(function BackupMobileRow({
             nameStore={nameStore}
             name={backup.name}
           />
+          <div className="flex min-w-0 items-center gap-1">
+            <BackupOrigin reason={backup.reason} startedBy={backup.startedBy} />
+            {backup.status === "available" ? (
+              <TagButton
+                compact
+                subjects={[
+                  { id: backup.id, kind: "backup", tagIds: backup.tagIds },
+                ]}
+              />
+            ) : null}
+          </div>
         </div>
       </div>
       <div className="mt-2.5 overflow-hidden rounded-lg border bg-background/45 px-3 py-2.5">
@@ -1006,7 +1043,10 @@ export const BackupBulkActions = React.memo(function BackupBulkActions({
       if (deleted.length > 0) {
         selectionStore.deselect(deleted.map((outcome) => outcome.backup.id))
       }
-      await resetActiveBackupRunsToFirstPage(queryClient)
+      await refreshChangedBackupRuns(
+        queryClient,
+        outcomes.map((outcome) => outcome.backup.id)
+      )
 
       if (failed.length > 0) {
         showToast({

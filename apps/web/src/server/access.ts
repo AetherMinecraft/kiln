@@ -1,3 +1,4 @@
+import { accessActor } from "@/server/policy-verification.server"
 import { createHash, randomBytes, randomUUID } from "node:crypto"
 
 import { createServerFn } from "@tanstack/react-start"
@@ -7,14 +8,15 @@ import {
   relayAuditRecordSchema,
   relayIdSchema,
 } from "@workspace/contracts"
-import { Effect, Redacted } from "effect"
+import { Effect } from "effect"
 import type { RowDataPacket } from "mysql2/promise"
-import { Resend } from "resend"
 import { z } from "zod"
 
+import type { ResourceScope } from "@/lib/resource-permissions"
 import { AccessInvitationEmail } from "@/emails/access-invitation-email"
-import { kilnEmailAttachments } from "@/emails/kiln-email"
+import { traceAuthRead } from "@/observability/auth-reads.server"
 import { Database } from "@/effect/database"
+import { sendEmail } from "@/effect/email"
 import { runAppEffect } from "@/effect/runtime"
 import { forkPromise, promiseEffect } from "@/effect/promise"
 import {
@@ -46,7 +48,14 @@ import {
   transferAppOwnershipHandler,
 } from "@/server/app-access"
 import type { AuthenticatedUser } from "@/lib/auth-session"
-import { accessKey, emailKey, exclusive, userKey } from "@/operations/lanes"
+import {
+  accessKey,
+  emailKey,
+  exclusive,
+  userKey,
+  lockAs,
+  resourceKey,
+} from "@/operations/lanes"
 import {
   operation,
   runOperationPromise,
@@ -155,16 +164,9 @@ interface InstanceOwnerRow extends RowDataPacket {
   owner_provisional?: number
 }
 
-export const getAccessCapabilities = createServerFn({ method: "GET" }).handler(
-  async () => {
-    const user = await requireEligibleResourceUser()
-    const platformAdmin = isPlatformAdmin(user)
-    const relays = (await listPersistedRelays()).filter(
-      (relay) => relay.enabled
-    )
-    const grants = platformAdmin ? [] : await listUserGrants(user.id)
-    const enabledRelayIds = new Set(relays.map((relay) => relay.id))
-    const [pendingRows] = await databasePool.query<
+async function pendingScopesForUser(userId: string) {
+  const [pendingRows] = await traceAuthRead("Access.pendingInvitations", () =>
+    databasePool.query<
       Array<
         RowDataPacket & {
           relay_id: string
@@ -181,18 +183,33 @@ export const getAccessCapabilities = createServerFn({ method: "GET" }).handler(
           WHERE g.user_id = ? AND g.state = 'pending' AND i.access_type = 'scoped'
             AND i.accepted_at IS NULL AND i.revoked_at IS NULL AND i.declined_at IS NULL
             AND i.cancelled_at IS NULL AND i.expires_at > ?`,
-      [user.id, Date.now()]
+      [userId, Date.now()]
     )
+  )
+  return pendingRows.map((row) => ({
+    relayId: row.relay_id,
+    resourceType: row.resource_type,
+    resourceId: row.resource_id,
+    invitationId: row.invitation_id,
+  }))
+}
+
+export const getAccessCapabilities = createServerFn({ method: "GET" }).handler(
+  async () => {
+    const user = await requireEligibleResourceUser()
+    const platformAdmin = isPlatformAdmin(user)
+    const [directory, grants, pendingScopes] = await Promise.all([
+      listPersistedRelays(),
+      platformAdmin ? [] : listUserGrants(user.id),
+      pendingScopesForUser(user.id),
+    ])
+    const relays = directory.filter((relay) => relay.enabled)
+    const enabledRelayIds = new Set(relays.map((relay) => relay.id))
     return {
       // Whether any Relay this user can see is enabled, from Hearth's own
       // records, so the app frame never waits on the fleet to decide.
       relayConfigured: visibleRelaysForUser(user, relays, grants).length > 0,
-      pendingScopes: pendingRows.map((row) => ({
-        relayId: row.relay_id,
-        resourceType: row.resource_type,
-        resourceId: row.resource_id,
-        invitationId: row.invitation_id,
-      })),
+      pendingScopes,
       user,
       canCreateTunnels: hasPlatformPermission(user, "platform.tunnels.create"),
       canManageBackupStorage: hasPlatformPermission(
@@ -216,6 +233,7 @@ export const getAccessCapabilities = createServerFn({ method: "GET" }).handler(
               ] as const
             ).some((permission) => grantHasPermission(grant, permission))
         ),
+      canAdministerKiln: user.role === "admin",
       isPlatformAdmin: platformAdmin,
       isRelayCreator: isRelayCreator(user),
       canManageRelays:
@@ -287,7 +305,7 @@ export const grantOrInviteAccess = createServerFn({ method: "POST" })
   .validator(accessAssignmentSchema)
   .handler(async ({ data }) =>
     runOperationPromise(grantPlatformAccess, data, {
-      user: await requireEligibleResourceUser(),
+      user: await accessActor(),
     })
   )
 
@@ -398,15 +416,11 @@ async function grantOrInvite(
   )
   const inviteUrl = new URL("/invite", publicUrl())
   inviteUrl.searchParams.set("token", token)
-  const delivery = emailDeliveryConfig()
-  if (delivery) {
-    const response = await new Resend(
-      Redacted.value(delivery.apiKey)
-    ).emails.send(
-      {
-        from: delivery.from,
-        to: [data.email],
-        subject: "You've been invited to Kiln",
+  if (emailDeliveryConfig()) {
+    const sent = await runAppEffect(
+      "platform.invitation.send",
+      sendEmail({
+        idempotencyKey: `access-invitation/${id}`,
         react: AccessInvitationEmail({
           hearthUrl: publicUrl(),
           inviteUrl: inviteUrl.toString(),
@@ -418,13 +432,16 @@ async function grantOrInvite(
               : "a Relay creator",
           scope: "platform",
         }),
-        attachments: kilnEmailAttachments,
-      },
-      { idempotencyKey: `access-invitation/${id}` }
+        subject: "You've been invited to Kiln",
+        to: data.email,
+      }).pipe(
+        Effect.as(true),
+        Effect.catch(() => Effect.succeed(false))
+      )
     )
     await databasePool.execute(
       `UPDATE ${databaseTable("invitation")} SET delivery_status = ? WHERE id = ?`,
-      [response.error ? "failed" : "sent", id]
+      [sent ? "sent" : "failed", id]
     )
   }
   publishAccessCollectionChange()
@@ -601,9 +618,21 @@ export const removePlatformAccess = createServerFn({ method: "POST" })
   .validator(removePlatformAccessSchema)
   .handler(async ({ data }) =>
     runOperationPromise(removeUserAccess, data, {
-      user: await requireEligibleResourceUser(),
+      user: await accessActor(),
     })
   )
+
+// Changing an App owner must not race a new Personal variable grant.
+const transferLocks = (scope: ResourceScope) => [
+  exclusive(accessKey(scope.resourceType, scope.relayId, scope.resourceId)),
+  ...(scope.resourceType === "app"
+    ? [
+        lockAs(resourceKey("app", scope.relayId, scope.resourceId), {
+          part: "config",
+        }),
+      ]
+    : []),
+]
 
 // Moving ownership changes who may do what on it.
 const transferOwnership = operation<
@@ -633,9 +662,7 @@ const transferOwnership = operation<
       yield* requireTransferableEffect(person, input)
       return { person, relay }
     }),
-  locks: ({ input }) => [
-    exclusive(accessKey(input.resourceType, input.relayId, input.resourceId)),
-  ],
+  locks: ({ input }) => transferLocks(input),
   run: ({ context: { person, relay }, input }) =>
     Effect.gen(function* () {
       const result = yield* transferResourceOwnershipEffect(person, input)
@@ -659,7 +686,7 @@ export const transferResourceOwnership = createServerFn({ method: "POST" })
   .validator(transferResourceOwnershipSchema)
   .handler(async ({ data }) =>
     runOperationPromise(transferOwnership, data, {
-      user: await requireEligibleResourceUser(),
+      user: await accessActor([data]),
     })
   )
 
@@ -681,9 +708,12 @@ const transferApp = operation<z.infer<typeof transferAppOwnershipSchema>>()({
         })
       )
     ),
-  locks: ({ input }) => [
-    exclusive(accessKey("app", input.relayId, input.appId)),
-  ],
+  locks: ({ input }) =>
+    transferLocks({
+      resourceType: "app",
+      relayId: input.relayId,
+      resourceId: input.appId,
+    }),
   run: ({ context: person, input }) =>
     promiseEffect(() => transferAppOwnershipHandler(person, input)).pipe(
       Effect.map((result) => {
@@ -708,7 +738,9 @@ export const transferAppOwnership = createServerFn({ method: "POST" })
   .validator(transferAppOwnershipSchema)
   .handler(async ({ data }) =>
     runOperationPromise(transferApp, data, {
-      user: await requireEligibleResourceUser(),
+      user: await accessActor([
+        { resourceId: data.appId, relayId: data.relayId, resourceType: "app" },
+      ]),
     })
   )
 
@@ -740,7 +772,7 @@ export const revokeAccessInvitation = createServerFn({ method: "POST" })
   .validator(revokeInvitationSchema)
   .handler(async ({ data }) =>
     runOperationPromise(revokePlatformInvitation, data, {
-      user: await requireEligibleResourceUser(),
+      user: await accessActor(),
     })
   )
 
@@ -793,7 +825,7 @@ function publishAccessPolicyChange(
     type: "access.changed",
     userIds: uniqueUserIds,
   })
-  publishAccessCollectionChange(relayId)
+  publishAccessCollectionChange(relayId, new Set(uniqueUserIds))
   forkPromise(async () => {
     const { wakePendingAuthorizationDelivery } =
       await import("@/lib/authorization-delivery")
@@ -801,8 +833,12 @@ function publishAccessPolicyChange(
   })
 }
 
-function publishAccessCollectionChange(relayId?: string): void {
+function publishAccessCollectionChange(
+  relayId?: string,
+  accessChangedUsers?: ReadonlySet<string>
+): void {
   publishRealtimeChange({
+    accessChangedUsers,
     audience: relayId
       ? { kind: "relays", relayIds: [relayId] }
       : { kind: "platform-admins" },

@@ -4,8 +4,8 @@ import { Network, Rocket } from "lucide-react"
 import {
   APP_SERVICE as APP_SERVICE_NAME,
   appTailscaleMemberId,
-  webPortCandidates,
-} from "@workspace/contracts"
+} from "@workspace/contracts/app-keys"
+import { webPortCandidates } from "@workspace/contracts/web-routes"
 import type { AppPort } from "@workspace/contracts"
 
 import { showToast } from "@workspace/ui/components/sonner"
@@ -23,22 +23,13 @@ import {
 } from "@/components/app/app-presentation"
 import { useAppWorkspace } from "@/components/app/app-workspace-context"
 import { useAppDeployState } from "@/components/app/use-app-deploy-state"
-import {
-  vanityDomainChoices,
-  type DomainSettings,
-} from "@/components/domains-shared"
 import { heldBy } from "@/components/held-mark"
 import { InfoCopyValue, InfoFact, InfoRailCard } from "@/components/info-page"
 import {
   ConnectedDatabasesCard,
   type ConnectedDatabase,
 } from "@/components/network/connected-databases"
-import {
-  Field,
-  PortInput,
-  validPort,
-  type DomainSuffix,
-} from "@/components/network/fields"
+import { Field, PortInput, validPort } from "@/components/network/fields"
 import {
   ConfirmDialog,
   NetworkPage,
@@ -55,6 +46,7 @@ import {
   ProtocolField,
   RouteDialog,
   RoutePane,
+  useRouteDomainSuffixes,
   type RouteDialogState,
   type RouteForm,
 } from "@/components/network/route-dialog"
@@ -77,6 +69,7 @@ import {
   type TunnelRoutes,
 } from "@/components/network/tunnel-routes"
 import {
+  CompressionFact,
   DomainPane,
   isHeldRow,
   isWebRouteRow,
@@ -86,11 +79,7 @@ import {
 import type { TunnelOverview } from "@/components/tunnel/tunnel-data"
 import { createDataTableSearchStore } from "@/lib/data-table-search"
 import { instanceInventoryScope } from "@/lib/instance-inventory"
-import {
-  appConfigQueryOptions,
-  domainSettingsQueryOptions,
-  queryKeys,
-} from "@/lib/query-options"
+import { appConfigQueryOptions, queryKeys } from "@/lib/query-options"
 import {
   changeInstancePort,
   deployInstanceAgain,
@@ -146,17 +135,7 @@ const rowPort = (
 }
 const protocols = ["tcp", "udp"] as const
 const noSavedPorts: ReadonlyArray<AppPort> = []
-const noSuffixes: ReadonlyArray<DomainSuffix> = []
 const noNumbers: ReadonlyArray<number> = []
-
-function selectSuffixes(data: DomainSettings): Array<DomainSuffix> {
-  return vanityDomainChoices(data).map(({ domain }) => ({
-    empty: null,
-    note: "DNS by Kiln",
-    suffix: domain,
-    tunnel: false,
-  }))
-}
 
 type Removal =
   | { hostname: ResourceWebHostname; kind: "held" }
@@ -228,10 +207,6 @@ function AppNetwork({ app }: { app: App }) {
     members,
   })
   const tunnelActions = useTunnelRouteActions(tunnels)
-  const { data: suffixes } = useQuery({
-    ...domainSettingsQueryOptions(),
-    select: selectSuffixes,
-  })
 
   // One port at a time, by its name (`appPortNames`); the server keeps an
   // App's rules and refuses what breaks them in its own words.
@@ -606,6 +581,7 @@ function AppNetwork({ app }: { app: App }) {
             <InfoFact label="Relay">
               <RelayLink name={app.relayName} relayId={app.relayId} />
             </InfoFact>
+            <CompressionFact heldBy={held?.by} web={web} />
           </InfoRailCard>
           <ConnectedDatabasesCard
             canWrite={canManage}
@@ -650,7 +626,6 @@ function AppNetwork({ app }: { app: App }) {
           members={members}
           savedPorts={savedPorts}
           state={dialog}
-          suffixes={suffixes ?? noSuffixes}
           tunnels={tunnels}
           web={web}
           onClose={closeDialog}
@@ -718,7 +693,6 @@ function AppRouteDialog({
   members,
   savedPorts,
   state,
-  suffixes,
   tunnels,
   web,
   onClose,
@@ -730,7 +704,6 @@ function AppRouteDialog({
   members: ReadonlyArray<TunnelMember>
   savedPorts: ReadonlyArray<AppPort>
   state: RouteDialogState
-  suffixes: ReadonlyArray<DomainSuffix>
   tunnels: TunnelRoutes
   web: WebRoutes
   onClose: () => void
@@ -761,6 +734,7 @@ function AppRouteDialog({
           : "domain"
       : (start?.form ?? forms[0] ?? "domain")
   )
+  const suffixes = useRouteDomainSuffixes(form)
   const services = React.useMemo(() => appServices(app), [app])
   const target = React.useMemo(
     (): TargetInstance => ({

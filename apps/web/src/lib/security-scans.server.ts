@@ -6,7 +6,6 @@ import {
   relaySecurityInventoryMaxBytes,
   relaySecurityInventoryResponseSchema,
   relaySecurityTargetsSchema,
-  type AccessPermission,
   type RelaySecurityInventoryResponse,
   type RelaySecurityTarget,
 } from "@workspace/contracts"
@@ -24,9 +23,11 @@ import {
 import { forkAppWorker } from "@/effect/runtime"
 import {
   dueInventoriesEffect,
+  finishDatabaseRefreshEffect,
   hasInventoriesEffect,
   HOST_INVENTORY_MAX_AGE_MS,
   loadInventoryDocumentEffect,
+  pendingDatabaseRefreshEffect,
   pendingMatchesEffect,
   recordFindingsEffect,
   recordInventoryEffect,
@@ -57,6 +58,7 @@ import { publishRealtimeChange } from "@/lib/realtime-source.server"
 import { notificationAudienceEffect } from "@/lib/resource-audience.server"
 import {
   defaultSecurityNotificationSettings,
+  securityNotifyPermissions,
   severityAt,
   severityRank,
   type SecurityNotificationSettings,
@@ -66,11 +68,13 @@ import {
 //
 // Every 15 minutes Hearth asks each Relay what it runs, which costs it one
 // container listing, and asks for an inventory of each image it hasn't seen,
-// and of the host once a day. Inventories stay in Hearth's database, so a
-// Relay that's unreachable is still covered by what it last reported.
+// and of the host when Kiln's Security inventory automation asks for one.
+// Inventories stay in Hearth's database, so a Relay that's unreachable is
+// still covered by what it last reported.
 //
 // Grype checks each new inventory, and every inventory again whenever its
-// vulnerability database changes, which Hearth looks for every six hours.
+// vulnerability database changes, which Kiln's Vulnerability database
+// refresh automation asks it to look for.
 // Findings nobody has heard of go to the people who can act on them.
 //
 // A platform administrator can pause all of it: no Relay is asked for
@@ -82,7 +86,6 @@ const sweepInterval = "2 minutes"
 const syncIntervalMs = 15 * 60_000
 // After the host was busy, how soon to ask again.
 const busyRetryMs = 5 * 60_000
-const databaseCheckIntervalMs = 6 * 60 * 60_000
 // How long one sweep spends collecting from one Relay, and checking
 // inventories, before it moves on. What's left continues in the next sweep,
 // which comes at once, so a slow Relay or a new vulnerability database can't
@@ -98,7 +101,7 @@ declare global {
   var kilnSecuritySweep: Fiber.Fiber<void> | undefined
   var kilnSecuritySynced: Map<string, number> | undefined
   var kilnSecurityDatabase:
-    | { builtAt: number | null; checkedAt: number; failure: string | null }
+    | { builtAt: number | null; failure: string | null }
     | undefined
   var kilnSecurityWake: Queue.Queue<void> | undefined
 }
@@ -110,17 +113,6 @@ const wake = (globalThis.kilnSecurityWake ??= Effect.runSync(
   Queue.dropping<void>(1)
 ))
 
-/** What people who can act on a resource's vulnerabilities hold. */
-export const securityNotifyPermissions = {
-  app: "app.manage",
-  database: "instance.power.restart",
-  instance: "instance.configuration.write",
-  relay: "relay.update",
-} as const satisfies Record<
-  SecurityAnnouncement["resourceType"],
-  AccessPermission
->
-
 function inventories(relay: PersistedRelay): boolean {
   return relay.enabled && relayConnected(relay.id)
 }
@@ -128,6 +120,10 @@ function inventories(relay: PersistedRelay): boolean {
 /** Has the worker look at this Relay at once, as after Scan now. */
 export function scanRelaySoon(relayId: string): void {
   synced.delete(relayId)
+  wakeSecurityScanner()
+}
+
+export function wakeSecurityScanner(): void {
   Queue.offerUnsafe(wake, undefined)
 }
 
@@ -196,9 +192,8 @@ const collectInventoryEffect = Effect.fn("Security.collectInventory")(
             kind: "image",
           }
     const now = yield* Clock.currentTimeMillis
-    // An image's inventory never changes; the host's is wanted newer than
-    // the one Hearth has, than a day old, and than whatever asked for it: one
-    // the Relay collected before a package update doesn't show that update.
+    // Reuse image inventories. A host inventory must be newer than the
+    // previous one and than any package update or request for one.
     const collectedAfter =
       target.kind === "image"
         ? null
@@ -327,20 +322,16 @@ function readInventory(gzipped: Buffer) {
 
 // Brings Grype's database up to date when it's due, downloading it the first
 // time an inventory needs it. Answers when it was built.
-const currentDatabaseEffect = Effect.fnUntraced(function* () {
+const currentDatabaseEffect = Effect.fnUntraced(function* (
+  requestedAt: number | null
+) {
   const grype = yield* Grype
-  const now = yield* Clock.currentTimeMillis
   const state = (globalThis.kilnSecurityDatabase ??= {
     builtAt: null,
-    checkedAt: 0,
     failure: null,
   })
   if (state.builtAt === null) state.builtAt = yield* grype.databaseBuiltAt()
-  if (
-    state.builtAt === null ||
-    now - state.checkedAt >= databaseCheckIntervalMs
-  ) {
-    state.checkedAt = now
+  if (state.builtAt === null || requestedAt !== null) {
     const updated = yield* grype.updateDatabase().pipe(Effect.result)
     if (updated._tag === "Failure") {
       if (state.failure !== updated.failure.message) {
@@ -353,6 +344,7 @@ const currentDatabaseEffect = Effect.fnUntraced(function* () {
       state.failure = null
     }
     state.builtAt = yield* grype.databaseBuiltAt()
+    if (requestedAt !== null) yield* finishDatabaseRefreshEffect(requestedAt)
   }
   return state.builtAt
 })
@@ -360,8 +352,10 @@ const currentDatabaseEffect = Effect.fnUntraced(function* () {
 // Checks every inventory not yet checked against the current database, and
 // tells people what's new. Answers the Relays whose findings changed.
 const matchPendingEffect = Effect.fnUntraced(function* () {
-  if (!(yield* hasInventoriesEffect())) return new Set<string>()
-  const builtAt = yield* currentDatabaseEffect()
+  const requestedAt = yield* pendingDatabaseRefreshEffect()
+  if (requestedAt === null && !(yield* hasInventoriesEffect()))
+    return new Set<string>()
+  const builtAt = yield* currentDatabaseEffect(requestedAt)
   const touched = new Set<string>()
   if (builtAt === null) return touched
   const grype = yield* Grype

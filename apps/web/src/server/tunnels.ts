@@ -1,3 +1,6 @@
+import { tunnelIdSchema } from "@workspace/contracts"
+import { requireTunnelVisible } from "@/server/tunnel-access.server"
+import { applyInstallTags } from "@/server/tags.server"
 // The tunnels' server functions; what they run is in `tunnels.server.ts`.
 
 import { reserveInstanceId } from "@/lib/instance-ids.server"
@@ -10,6 +13,8 @@ import { requireEligibleResourceUser } from "@/server/auth"
 import { tunnelBricks } from "@/server/tunnel-bricks.server"
 import { createServerFn } from "@tanstack/react-start"
 import {
+  approveTunnelHttpsOperation,
+  approveTunnelHttpsSchema,
   addTunnelAliasOperation,
   configureTailscaleIntegrationOperation,
   configureTailscaleIntegrationSchema,
@@ -20,6 +25,7 @@ import {
   loadTunnelCredential,
   loadTunnels,
   previewTailscaleIntegrationSchema,
+  readHearthRoot,
   readTunnels,
   primaryTunnelNameSchema,
   removeTunnelAliasOperation,
@@ -47,6 +53,16 @@ export type {
   TunnelsResult,
 } from "@/server/tunnels.server"
 
+export const getTunnelRoot = createServerFn({ method: "GET" })
+  .validator(tunnelIdSchema)
+  .handler(async ({ data: id }) => {
+    await requireTunnelVisible(await requireEligibleResourceUser(), {
+      id,
+      kind: "tunnel",
+    })
+    return readHearthRoot()
+  })
+
 export const getTunnels = createServerFn({ method: "GET" }).handler(async () =>
   readTunnels(await requireEligibleResourceUser())
 )
@@ -63,11 +79,18 @@ export const createTunnel = createServerFn({ method: "POST" })
   .validator(createTunnelSchema)
   .handler(async ({ data }) => {
     const user = requireTunnelCreator(await requireEligibleResourceUser())
-    return runOperationPromise(
+    const id = await reserveInstanceId("tunnel")
+    const { tags, ...created } = await runOperationPromise(
       createTunnelOperation,
-      { ...data, id: await reserveInstanceId("tunnel") },
+      { ...data, id },
       { user }
     )
+    return {
+      ...created,
+      ...(await applyInstallTags({ user }, [
+        { id, tags, tagIds: data.tagIds },
+      ])),
+    }
   })
 
 export const configureTailscaleIntegration = createServerFn({ method: "POST" })
@@ -127,6 +150,14 @@ export const syncTailscaleIntegration = createServerFn({ method: "POST" })
   .validator(syncTailscaleIntegrationSchema)
   .handler(async ({ data }) =>
     runOperationPromise(syncTailscaleIntegrationOperation, data, {
+      user: await requireEligibleResourceUser(),
+    })
+  )
+
+export const approveTunnelHttps = createServerFn({ method: "POST" })
+  .validator(approveTunnelHttpsSchema)
+  .handler(async ({ data }) =>
+    runOperationPromise(approveTunnelHttpsOperation, data, {
       user: await requireEligibleResourceUser(),
     })
   )

@@ -2,7 +2,7 @@ import * as React from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useNavigate } from "@tanstack/react-router"
 import { Network, RotateCcw } from "lucide-react"
-import { instanceTailscaleMemberId } from "@workspace/contracts"
+import { instanceTailscaleMemberId } from "@workspace/contracts/app-keys"
 import type {
   RelayInstancePortAllocation,
   RelayInstancePortProtocol,
@@ -66,6 +66,7 @@ import {
 } from "@/components/network/tunnel-routes"
 import { usePortLease } from "@/components/network/use-port-lease"
 import {
+  CompressionFact,
   DomainPane,
   isHeldRow,
   isWebRouteRow,
@@ -694,6 +695,7 @@ function ServerNetwork({
                 />
               </InfoFact>
             ) : null}
+            <CompressionFact web={web} />
           </InfoRailCard>
           <ConnectedDatabasesCard
             canWrite={canWrite}

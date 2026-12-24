@@ -1,3 +1,6 @@
+import { accessActor } from "@/server/policy-verification.server"
+import { instanceDirectorySql } from "@/lib/instance-directory"
+import { taggedIdsSql } from "@/server/tag-membership.server"
 import { createHash, randomBytes, randomUUID } from "node:crypto"
 import { createServerFn } from "@tanstack/react-start"
 import type { AccessPermission } from "@workspace/contracts"
@@ -23,6 +26,7 @@ import type { DatabaseTransaction } from "@/effect/database"
 import { promiseEffect } from "@/effect/promise"
 import { runAppEffect } from "@/effect/runtime"
 import type { AuthenticatedUser } from "@/lib/auth-session"
+import { isPlatformAdmin } from "@/lib/permissions"
 import type { ResourceScope } from "@/lib/resource-permissions"
 import { accessKey, emailKey, exclusive } from "@/operations/lanes"
 import {
@@ -68,7 +72,7 @@ import {
   publishResourceAccessChange,
 } from "@/lib/access-policy-mutations"
 
-export const resourceScopeSchema = z.object({
+const resourceScopeSchema = z.object({
   relayId: relayIdSchema,
   resourceType: accessGrantScopeTypeSchema,
   resourceId: z.string().min(1).max(64),
@@ -263,7 +267,7 @@ export const inviteResourceAccess = createServerFn({ method: "POST" })
   .validator(inviteAccessSchema)
   .handler(async ({ data }) =>
     runOperationPromise(inviteAccess, data, {
-      user: await requireEligibleResourceUser(),
+      user: await accessActor(data.targets),
     })
   )
 
@@ -534,12 +538,7 @@ export const getResourceInvitation = createServerFn({ method: "GET" })
       [data.id ?? createHash("sha256").update(data.token!).digest("hex")]
     )
     const row = rows[0]
-    if (
-      !row ||
-      (row.user_id !== user.id &&
-        user.role !== "admin" &&
-        !user.isDevelopmentBypass)
-    )
+    if (!row || (row.user_id !== user.id && !isPlatformAdmin(user)))
       throw new Error("Invitation not found")
     const [direct] = await databasePool.query<Array<SelectionRow>>(
       `SELECT selection_kind, selection_key FROM ${databaseTable("access_selection")} WHERE access_id = ?`,
@@ -613,7 +612,7 @@ const decideInvitation = operation<z.infer<typeof decideInvitationSchema>>()({
         // Only its invitee may accept or decline it, or an administrator
         // accept it for them; only who manages its resource may cancel it.
         Effect.tap(({ person, scope, snapshot }) => {
-          const admin = person.isDevelopmentBypass || person.role === "admin"
+          const admin = isPlatformAdmin(person)
           if (data.force && (!admin || data.decision !== "accept"))
             return Effect.fail(
               new Error(
@@ -672,7 +671,7 @@ async function decideResourceInvitationHandler(
         const invitation = rows[0]
         if (!invitation)
           return yield* Effect.fail(new Error("Invitation not found"))
-        const admin = actor.isDevelopmentBypass || actor.role === "admin"
+        const admin = isPlatformAdmin(actor)
         if (data.force && (!admin || data.decision !== "accept"))
           return yield* Effect.fail(
             new Error(
@@ -774,7 +773,7 @@ export const savePermissionPreset = createServerFn({ method: "POST" })
   .validator(savePresetSchema)
   .handler(async ({ data }) =>
     runOperationPromise(savePreset, data, {
-      user: await requireEligibleResourceUser(),
+      user: await accessActor([data]),
     })
   )
 
@@ -907,7 +906,7 @@ export const deletePermissionPreset = createServerFn({ method: "POST" })
   .validator(deletePresetSchema)
   .handler(async ({ data }) =>
     runOperationPromise(deletePreset, data, {
-      user: await requireEligibleResourceUser(),
+      user: await accessActor([data]),
     })
   )
 
@@ -983,7 +982,7 @@ export const updateResourceAccess = createServerFn({ method: "POST" })
   .validator(updateAccessSchema)
   .handler(async ({ data }) =>
     runOperationPromise(updateAccess, data, {
-      user: await requireEligibleResourceUser(),
+      user: await accessActor([data]),
     })
   )
 
@@ -1148,7 +1147,7 @@ export const getResourceAccess = createServerFn({ method: "GET" })
     if (data.resourceType === "relay" && data.resourceId !== data.relayId)
       throw new Error("Resource not found")
     const user = await requireEligibleResourceUser()
-    const admin = user.role === "admin" || user.isDevelopmentBypass
+    const admin = isPlatformAdmin(user)
     const grants = admin
       ? []
       : await runAppEffect(
@@ -1344,6 +1343,7 @@ export const getResourceAccess = createServerFn({ method: "GET" })
 export const getAccessResources = createServerFn({ method: "GET" })
   .validator(
     z.object({
+      tagId: z.uuid().optional(),
       search: z.string().max(256).default(""),
       offset: z.number().int().min(0).default(0),
       limit: z.number().int().min(1).max(100).default(50),
@@ -1351,7 +1351,11 @@ export const getAccessResources = createServerFn({ method: "GET" })
   )
   .handler(async ({ data }) => {
     const user = await requireEligibleResourceUser(),
-      admin = user.role === "admin" || user.isDevelopmentBypass
+      admin = isPlatformAdmin(user)
+    if (data.tagId && !admin)
+      throw new Error(
+        "Only platform administrators can select a tag for access."
+      )
     interface ResourceRow extends RowDataPacket {
       relay_id: string
       resource_type: AccessGrantScope["resourceType"]
@@ -1426,15 +1430,16 @@ export const getAccessResources = createServerFn({ method: "GET" })
       : ` AND (${clauses.join(" OR ") || "FALSE"})`
     const [resources] = await databasePool.query<Array<ResourceRow>>(
       `SELECT relay_id, resource_type, resource_id, name, relay_name FROM (
-    SELECT id AS relay_id, 'relay' AS resource_type, id AS resource_id, name, created_by AS owner_id, name AS relay_name FROM ${databaseTable("relay")} WHERE enabled = TRUE
-    UNION ALL SELECT i.relay_id, 'instance', i.instance_id, COALESCE(i.display_name, i.source_name, i.instance_id), i.owner_id, r.name FROM ${databaseTable("instance")} i JOIN ${databaseTable("relay")} r ON r.id = i.relay_id AND r.enabled = TRUE
-    UNION ALL SELECT d.relay_id, 'database', d.database_id, d.name, d.owner_id, r.name FROM ${databaseTable("database")} d JOIN ${databaseTable("relay")} r ON r.id = d.relay_id AND r.enabled = TRUE
-    ) resources WHERE (name LIKE ? OR resource_id LIKE ? OR relay_id LIKE ?)${accessFilter} ORDER BY name, resource_id LIMIT ? OFFSET ?`,
+    SELECT i.relayId AS relay_id,i.kind AS resource_type,i.id AS resource_id,i.name,r.name AS relay_name
+    FROM (${instanceDirectorySql()}) i JOIN ${databaseTable("relay")} r ON r.id=i.relayId AND r.enabled=TRUE
+    WHERE i.kind IN ('relay','instance','database')
+    ) resources WHERE (name LIKE ? OR resource_id LIKE ? OR relay_id LIKE ?)${accessFilter}${data.tagId ? ` AND resource_id IN (${taggedIdsSql([data.tagId])})` : ""} ORDER BY name, resource_id LIMIT ? OFFSET ?`,
       [
         ...Array<string>(3).fill(
           `%${data.search.replace(/[\\%_]/gu, "\\$&")}%`
         ),
         ...allowedValues,
+        ...(data.tagId ? [data.tagId] : []),
         data.limit + 1,
         data.offset,
       ]

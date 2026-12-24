@@ -1,4 +1,4 @@
-import { redirect } from "@tanstack/react-router"
+import { notFound, redirect } from "@tanstack/react-router"
 import type { QueryClient } from "@tanstack/react-query"
 
 import {
@@ -12,6 +12,7 @@ import {
   canAccessAutomations,
   canAccessBackups,
   canAccessInfrastructureDestination,
+  canAccessMonitoring,
   appDestinationHref,
   databaseDestinationHref,
   firstAccessibleAppHref,
@@ -33,6 +34,7 @@ type GlobalProtectedDestination =
   | "activity"
   | "automations"
   | "backups"
+  | "monitoring"
 
 export async function routeAccessCapabilities(
   queryClient: QueryClient
@@ -40,10 +42,21 @@ export async function routeAccessCapabilities(
   return queryClient.ensureQueryData(accessCapabilitiesQueryOptions())
 }
 
+// A link from Kiln, a bookmark or another user can name a resource
+// hidden by Personal view. Keep its URL so the admin can try it in full
+// view without telling the browser whether the resource exists.
+export function offerFullView(queryClient: QueryClient) {
+  const viewer = queryClient.getQueryData(
+    accessCapabilitiesQueryOptions().queryKey
+  )
+  if (viewer?.user.adminView === "personal")
+    throw notFound({ routeId: "/_app", data: "personal-view" })
+}
+
 export async function requireGlobalDestinationAccess(
   queryClient: QueryClient,
   destination: GlobalProtectedDestination
-): Promise<void> {
+): Promise<NavigationAccessCapabilities> {
   const capabilities = await routeAccessCapabilities(queryClient)
   const allowed =
     destination === "access"
@@ -52,8 +65,11 @@ export async function requireGlobalDestinationAccess(
         ? canAccessActivity(capabilities)
         : destination === "automations"
           ? canAccessAutomations(capabilities)
-          : canAccessBackups(capabilities)
-  if (allowed) return
+          : destination === "monitoring"
+            ? canAccessMonitoring(capabilities)
+            : canAccessBackups(capabilities)
+  if (allowed) return capabilities
+  offerFullView(queryClient)
   throw redirect({ href: firstAccessibleAppHref(capabilities), replace: true })
 }
 
@@ -63,7 +79,7 @@ export async function requireKilnAccess(
   queryClient: QueryClient
 ): Promise<void> {
   const capabilities = await routeAccessCapabilities(queryClient)
-  if (capabilities.isPlatformAdmin) return
+  if (capabilities.canAdministerKiln) return
   throw redirect({ href: firstAccessibleAppHref(capabilities), replace: true })
 }
 
@@ -72,6 +88,7 @@ export async function requireInfrastructureSectionAccess(
 ): Promise<void> {
   const capabilities = await routeAccessCapabilities(queryClient)
   if (accessibleInfrastructureDestinations(capabilities).length > 0) return
+  offerFullView(queryClient)
   throw redirect({ href: firstAccessibleAppHref(capabilities), replace: true })
 }
 
@@ -89,6 +106,7 @@ export async function requireInfrastructureDestinationAccess(
   ) {
     return
   }
+  offerFullView(queryClient)
   const fallback =
     accessibleInfrastructureDestinations(capabilities)[0]?.to ??
     firstAccessibleAppHref(capabilities)

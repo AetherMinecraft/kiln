@@ -1,6 +1,7 @@
 import * as React from "react"
 import { useQuery } from "@tanstack/react-query"
-import { memberInstanceName, type DatabaseEngine } from "@workspace/contracts"
+import { memberInstanceName } from "@workspace/contracts/brick-recipe"
+import type { DatabaseEngine } from "@workspace/contracts/database-engines"
 
 import { Switch } from "@workspace/ui/components/switch"
 
@@ -131,6 +132,9 @@ function KilnDatabaseField({
   relayId: string
 }) {
   const { engine, key } = database
+  const tags = chosen
+    ? []
+    : [...new Set([...database.tags, ...database.brickTags])]
   // Only one of the engine the file says can stand in for it.
   const same = React.useMemo(
     () => (connectable ?? []).filter((other) => other.engine === engine),
@@ -192,6 +196,11 @@ function KilnDatabaseField({
           />
         )}
       </InstancePickerField>
+      {tags.length > 0 && (
+        <p className="type-meta mt-2 break-words text-muted-foreground">
+          Tags <span className="font-mono">{tags.join(", ")}</span>
+        </p>
+      )}
       {database.connect.length > 0 ? (
         <p className="type-meta mt-2 text-muted-foreground">
           Reached by{" "}

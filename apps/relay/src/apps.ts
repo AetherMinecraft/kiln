@@ -10,10 +10,12 @@ import {
   writeFile,
 } from "node:fs/promises"
 import { dirname, join } from "node:path"
+import { isDeepStrictEqual } from "node:util"
 import { text as readText } from "node:stream/consumers"
 
 import type {
   AppConfig,
+  HealthCheck,
   AppPort,
   RelayApp,
   RelayDeploymentLog,
@@ -27,6 +29,7 @@ import type {
   RelayCreateApp,
   RelayDeleteApp,
   RelayDeployApp,
+  RegistryLogin,
   RelayPowerAction,
   RelayInventoryLookup,
   RelayInventoryItem,
@@ -40,6 +43,8 @@ import {
   appMountFileName,
   appServiceNameSchema,
   CPU_LIMIT_MILLIS_PER_CORE,
+  healthCheckCommand,
+  healthCheckDefaults,
   NO_RESOURCE_LIMITS,
   relayAppDeploymentSchema,
   relayAppSchema,
@@ -61,10 +66,15 @@ import {
   repositoryDigests,
 } from "./image-checks.js"
 import type { RelayConfig } from "./config.js"
+import {
+  containerLogOptions,
+  type ContainerLogOptions,
+} from "./container-logs.js"
 import { consoleLineCharacters } from "./console-frames.js"
 import { parseConsoleLine } from "./console-parsing.js"
 import type { DatabaseConnections } from "./database-connections.js"
 import type { DeploymentLogs } from "./deployment-logs.js"
+import { probeDiagnostic, type ContainerHealth } from "./health-probe.js"
 import type { HostPort, HostPorts } from "./host-ports.js"
 import { databaseNetworkName } from "./databases.js"
 import {
@@ -77,6 +87,7 @@ import {
   createContainer,
   ramInBytes,
   WORKLOAD_SLICE_LABEL,
+  type ContainerHealthcheck,
   type ContainerSpec,
 } from "./docker-container-spec.js"
 import {
@@ -84,6 +95,7 @@ import {
   isDockerNotFound,
   type DockerEngineError,
 } from "./docker-engine.js"
+import { createPrivateNetwork } from "./network-pool.js"
 import { RelayRefusalError } from "./effect/errors.js"
 import {
   ensuringPromise,
@@ -109,6 +121,7 @@ import { appLifecycleLocks } from "./operation-plans.js"
 import { provisioningStatus } from "./provisioning.js"
 import { containerExitedCleanly } from "./power-state.js"
 import { containerPower } from "./resource-power.js"
+import { registryLoginFor, withRegistryLogins } from "./registry-auth.js"
 import {
   checkOutRepository,
   checkoutDirectory,
@@ -126,6 +139,7 @@ import {
   APP_SERVICE,
   relayOwnerLabel,
   relayOwnerLabels,
+  appFilters,
   relayOwnsLabels,
   relayResourceNames,
   type RelayResourceNames,
@@ -187,59 +201,50 @@ const SETTLE_MS = 3_000
 const HEALTH_TIMEOUT_MS = 10 * 60_000
 const HEALTH_POLL_MS = 1_000
 
+// How often a container is checked while it starts, so it is ready as soon
+// as it answers.
+const HEALTH_START_INTERVAL_MS = 2_000
+// Docker Engine 25, the first whose API takes that. Compose refuses it from
+// an older one, where a check while starting waits its whole interval.
+const START_INTERVAL_API: readonly [number, number] = [1, 44]
+
 // The health check an App's configuration gives its container, as its
-// Brick's `ready` command. While it starts it is checked every two
-// seconds, so it is ready as soon as it answers, and no failure counts
+// Brick's `ready` command. Unless it says otherwise, no failure counts
 // against it for as long as a deployment waits (`HEALTH_TIMEOUT_MS`): a
 // slow first start gets all of that, not a shorter time of Docker's.
 // Once it has passed it is checked twice a minute, and three failures in
 // a row make it unhealthy. It takes the place of a check the image has.
-function appHealthcheck(
-  config: Pick<AppConfig, "healthcheck">
-): Pick<ContainerSpec, "healthcheck"> {
-  return config.healthcheck
-    ? {
-        healthcheck: {
-          command: config.healthcheck.command,
-          intervalMs: 30_000,
-          retries: 3,
-          startIntervalMs: 2_000,
-          startPeriodMs: HEALTH_TIMEOUT_MS,
-          timeoutMs: 10_000,
-        },
-      }
-    : {}
+function containerHealthcheck(check: HealthCheck): ContainerHealthcheck {
+  const timing = { ...healthCheckDefaults, ...check }
+  return {
+    command: healthCheckCommand(check),
+    intervalMs: timing.intervalSeconds * 1_000,
+    retries: timing.retries,
+    startIntervalMs: HEALTH_START_INTERVAL_MS,
+    startPeriodMs: timing.startPeriodSeconds * 1_000,
+    timeoutMs: timing.timeoutSeconds * 1_000,
+  }
 }
 
-interface ContainerHealth {
-  Status: string
-  Log?: Array<{ ExitCode: number; Output?: string }> | null
-}
-
-// A probe may print credentials, its command or an entire response. Only
-// report recognized failures, never copy its output into a deployment log.
-function probeDiagnostic(raw: string | undefined): string | null {
-  if (typeof raw !== "string") return null
-  const output = raw.slice(0, 4_096)
-  const status =
-    /\b(?:HTTP(?:\/\d(?:\.\d)?)?|The requested URL returned error:)\s+([345]\d{2})\b/iu.exec(
-      output
-    )
-  if (status) return `HTTP ${status[1]}`
-  if (/connection refused|ECONNREFUSED/iu.test(output))
-    return "connection refused"
-  if (/timed out|exceeded timeout|ETIMEDOUT/iu.test(output)) return "timed out"
-  if (/failed to connect|couldn't connect/iu.test(output))
-    return "connection failed"
-  if (/could not resolve host|bad address|ENOTFOUND/iu.test(output))
-    return "host lookup failed"
-  if (
-    /command not found|executable file not found|(?:curl|wget): not found/iu.test(
-      output
-    )
-  )
-    return "command not found"
-  return null
+// The same for a Compose service, in place of what its file says. Compose
+// reads a `$` as a variable, which the check's own shell should get.
+function composeHealthcheck(
+  check: HealthCheck | undefined,
+  startInterval: boolean
+): Partial<ComposeService> {
+  if (!check) return {}
+  const { intervalMs, retries, startIntervalMs, startPeriodMs, timeoutMs } =
+    containerHealthcheck(check)
+  return {
+    healthcheck: {
+      interval: `${intervalMs}ms`,
+      retries,
+      ...(startInterval && { start_interval: `${startIntervalMs}ms` }),
+      start_period: `${startPeriodMs}ms`,
+      test: ["CMD-SHELL", healthCheckCommand(check).replaceAll("$", "$$$$")],
+      timeout: `${timeoutMs}ms`,
+    },
+  }
 }
 
 interface ContainerInspect {
@@ -398,7 +403,7 @@ export class AppDriver {
     // its name on the app's own.
     connections.useMembers("app", async (appId) => {
       const containers = await this.#appContainers(appId)
-      if (containers.length === 0 && !(await this.#networks()).includes(appId))
+      if (containers.length === 0 && !(await this.#hasNetwork(appId)))
         return null
       return containers.filter(joinsNetworks).map((container) => ({
         aliases: this.#serviceAliases(appId, container.service),
@@ -495,8 +500,8 @@ export class AppDriver {
         const ids = [...new Set(requests.map((request) => request.id))]
         const detail = requests.some((request) => request.view === "detail")
         const [containers, networks, host] = await Promise.all([
-          this.#containers(undefined, ids, signal),
-          this.#networks(signal),
+          this.#containers(ids, signal),
+          this.#networks(signal, ids.length === 1 ? ids[0] : undefined),
           detail ? this.#hostDataDirectory() : "",
           Promise.all(ids.map((id) => this.#restoreDeployment(id))),
         ])
@@ -540,11 +545,30 @@ export class AppDriver {
   }
 
   async get(appId: string): Promise<RelayApp> {
-    const app = (await this.#existing()).find(
-      (candidate) => candidate.id === appId
-    )
-    if (!app) throw new Error("App not found")
-    return app
+    // An App exists from the moment its network is created, even before
+    // its first deploy. Only inspect containers belonging to this App.
+    const [containers, host] = await Promise.all([
+      this.#appContainers(appId),
+      this.#hostDataDirectory(),
+    ])
+    if (!containers.length && !(await this.#hasNetwork(appId)))
+      throw new Error("App not found")
+    await this.#restoreDeployment(appId)
+    return this.#toApp(appId, containers, host)
+  }
+
+  // Route checks need only labels and network membership, both returned by
+  // Docker's container list, including for stopped services.
+  async routeContainers(appId: string) {
+    const listed = await docker(this.#containerSummaries([appId]))
+    const containers = listed.map(({ Labels, NetworkSettings }) => ({
+      labels: Labels!,
+      networks: Object.keys(NetworkSettings?.Networks ?? {}),
+      service: containerService(Labels!),
+    }))
+    if (!containers.length && !(await this.#hasNetwork(appId)))
+      throw new Error("App not found")
+    return containers
   }
 
   /** Creates an app's network and data directory, calling `onPhase` first. */
@@ -553,7 +577,7 @@ export class AppDriver {
     onPhase: (phase: ProvisioningWorkPhase) => Promise<void> = async () => {}
   ): Promise<RelayApp> {
     await onPhase("preparing")
-    if ((await this.#networks()).includes(input.id)) {
+    if (await this.#hasNetwork(input.id)) {
       throw new Error("App already exists")
     }
     await this.#ensureResources(input.id)
@@ -686,6 +710,11 @@ export class AppDriver {
     this.#replacements.set(appId, this.replacements(appId) + 1)
   }
 
+  /** Whether an App is deploying, so its containers are coming and going. */
+  deploying(appId: string): boolean {
+    return this.#deployments.get(appId)?.state === "running"
+  }
+
   /** Stops a running deployment, so a delete doesn't wait for its build. */
   abortDeployment(appId: string): void {
     this.#deployments.get(appId)?.abort.abort()
@@ -795,10 +824,7 @@ export class AppDriver {
    */
   async setLimits(input: RelayAppLimits): Promise<RelayApp> {
     const containers = await this.#appContainers(input.appId)
-    if (
-      containers.length === 0 &&
-      !(await this.#networks()).includes(input.appId)
-    ) {
+    if (containers.length === 0 && !(await this.#hasNetwork(input.appId))) {
       throw new Error("App not found")
     }
     const engine = this.#engine
@@ -985,7 +1011,7 @@ export class AppDriver {
   async discard(appId: string): Promise<void> {
     const exists =
       (await this.#appContainers(appId)).length > 0 ||
-      (await this.#networks()).includes(appId)
+      (await this.#hasNetwork(appId))
     if (exists) {
       await this.delete({ appId, deleteData: true })
       return
@@ -1255,12 +1281,15 @@ export class AppDriver {
             config.sourceType === "compose" ||
             input.github?.build === "compose"
           ) {
-            declared = await this.#deployCompose(
-              input,
-              deployment,
-              host,
-              checkout,
-              mounts
+            declared = await this.#withRegistryLogins(input, (registryLogin) =>
+              this.#deployCompose(
+                input,
+                deployment,
+                host,
+                checkout,
+                mounts,
+                registryLogin
+              )
             )
           } else {
             // Before the image, so a port that's taken costs no build.
@@ -1279,7 +1308,15 @@ export class AppDriver {
                       )
                     : await traceRelayPromise(
                         "relay.apps.deployment.build",
-                        () => this.#buildImage(input, deployment, checkout)
+                        () =>
+                          this.#withRegistryLogins(input, (registryLogin) =>
+                            this.#buildImage(
+                              input,
+                              deployment,
+                              checkout,
+                              registryLogin
+                            )
+                          )
                       ).then(({ reference, imageId }) => {
                         builtImageId = imageId
                         return { labels: {}, reference }
@@ -1456,22 +1493,25 @@ export class AppDriver {
 
   /**
    * What each image app's tag names in its registry now, against the
-   * digest its container runs. Apps naming the same image share one lookup,
-   * and an app mid-deployment, or whose container runs another image than
+   * digest its container runs. Apps naming the same image and pulling it
+   * with the same login share one lookup, and an app mid-deployment, or whose container runs another image than
    * the one named, needs none. One that names no image, built from a
    * Dockerfile or run as a Compose project, has nothing to look up: it is
    * asked about for the Brick its containers say they were deployed from.
    */
   async checkImages(
-    apps: ReadonlyArray<{ appId: string; image: string | null }>,
+    apps: ReadonlyArray<{
+      appId: string
+      image: string | null
+      registryLogins?: ReadonlyArray<RegistryLogin> | undefined
+    }>,
     signal: AbortSignal
   ): Promise<Array<RelayInstanceImageCheckResult>> {
     const containers = await this.#containers(
-      undefined,
       apps.map((app) => app.appId),
       signal
     )
-    const checks = apps.map(({ appId, image }) => {
+    const checks = apps.map(({ appId, image, registryLogins = [] }) => {
       const reference =
         image === null ? null : Result.try(() => parseImageReference(image))
       // The container serving the app: a deployment's replacement only
@@ -1499,23 +1539,28 @@ export class AppDriver {
         Result.isSuccess(reference) &&
         reference.success.digest === undefined &&
         sameImage(container.image, reference.success)
-          ? normalizedReference(reference.success)
+          ? imageLookup(
+              reference.success,
+              registryLoginFor(reference.success, registryLogins)
+            )
           : null
       return { appId, container, deploying, image, lookup, reference }
     })
-    const wanted = new Set(
-      checks.flatMap(({ lookup }) => (lookup === null ? [] : [lookup]))
+    const wanted = new Map(
+      checks.flatMap(({ lookup }) =>
+        lookup === null ? [] : [[lookup.key, lookup] as const]
+      )
     )
     const latest = new Map(
       await docker(
         Effect.forEach(
-          [...wanted],
-          (name) =>
+          [...wanted.values()],
+          ({ key, logins, name }) =>
             registryLookups
-              .withPermits(1)(this.#engine.distributionDigest(name))
+              .withPermits(1)(this.#engine.distributionDigest(name, logins))
               .pipe(
                 Effect.result,
-                Effect.map((result) => [name, result] as const)
+                Effect.map((result) => [key, result] as const)
               ),
           { concurrency: "unbounded" }
         ),
@@ -1562,7 +1607,7 @@ export class AppDriver {
           }
           // Its own lookup only: another app naming the same image says
           // nothing of what this one runs.
-          const found = lookup === null ? undefined : latest.get(lookup)
+          const found = lookup === null ? undefined : latest.get(lookup.key)
           if (!found) return { ...brick, id, status: "changed" }
           if (Result.isFailure(found)) {
             return {
@@ -1690,6 +1735,7 @@ export class AppDriver {
     const pull = (name: string) =>
       docker(
         this.#engine.pullImage(name, {
+          logins: input.registryLogins,
           onLine: (line) => this.#logOutput(input.appId, deployment, line),
           timeout: PULL_TIMEOUT_MS,
         }),
@@ -1704,7 +1750,7 @@ export class AppDriver {
     const digest =
       input.imageDigest ??
       (await docker(
-        this.#engine.distributionDigest(image).pipe(
+        this.#engine.distributionDigest(image, input.registryLogins).pipe(
           Effect.catch((cause) =>
             Effect.sync(() => {
               log(`Could not read ${image}'s digest: ${cause.reason}`, "warn")
@@ -1730,13 +1776,29 @@ export class AppDriver {
     }
   }
 
+  // Runs what builds and pulls through Docker's own tools with the App's
+  // registry logins, in the environment those read them from.
+  #withRegistryLogins<A>(
+    input: RelayDeployApp,
+    run: (registryLogin: Readonly<Record<string, string>>) => Promise<A>
+  ): Promise<A> {
+    return Effect.runPromise(
+      withRegistryLogins(
+        this.#config.dataDirectory,
+        input.registryLogins ?? [],
+        (environment) => promiseEffect(() => run(environment))
+      )
+    )
+  }
+
   // Builds a pasted Dockerfile with the app's data directory as the
   // context, so it can COPY files uploaded to the app, and a repository's
   // with the repository as its context.
   async #buildImage(
     input: RelayDeployApp,
     deployment: Deployment,
-    checkout: string | null
+    checkout: string | null,
+    registryLogin: Readonly<Record<string, string>>
   ) {
     const tag = `kiln-app-${physicalKey(input.appId)}:${deployment.id}`
     let dockerfile = this.#dockerfilePath(input.appId)
@@ -1782,7 +1844,7 @@ export class AppDriver {
       (line) => this.#logOutput(input.appId, deployment, progress(line)),
       // Docker's own builder, which loads the image into Docker.
       {
-        env: { ...process.env, BUILDX_BUILDER: "default" },
+        env: { ...process.env, ...registryLogin, BUILDX_BUILDER: "default" },
         signal: deployment.abort.signal,
         timeout: BUILD_TIMEOUT_MS,
       }
@@ -1857,7 +1919,9 @@ export class AppDriver {
       createContainer(this.#engine, {
         command: shellWords(config.command),
         env: environment,
-        ...appHealthcheck(config),
+        ...(config.healthcheck && {
+          healthcheck: containerHealthcheck(config.healthcheck),
+        }),
         hostname,
         image: image.reference,
         ...containerLimitSpec({
@@ -2195,7 +2259,8 @@ export class AppDriver {
     deployment: Deployment,
     host: string,
     checkout: string | null,
-    mounts: ReadonlyArray<ConfigMount>
+    mounts: ReadonlyArray<ConfigMount>,
+    registryLogin: Readonly<Record<string, string>>
   ) {
     const log = (text: string, level: RelayConsoleLevel = "info") =>
       this.#log(input.appId, deployment, text, level)
@@ -2235,6 +2300,8 @@ export class AppDriver {
       // For interpolating names in the Compose file, so it's what the App's
       // resources are named after (instance-keys.ts).
       KILN_APP_ID: physicalKey(input.appId),
+      // Last, so no variable of the App's takes its place.
+      ...registryLogin,
     }
     // The standalone Compose binary, which `docker compose` runs.
     const composeArguments = (project: string) => [
@@ -2259,6 +2326,14 @@ export class AppDriver {
       )
     log("Reading Compose file")
     const normalized = await readConfig(base)
+    for (const service of Object.keys(input.config.serviceHealthchecks)) {
+      if (!normalized.services?.[service]) {
+        log(
+          `The Compose file has no "${service}" service. Skipping the health check saved for it.`,
+          "warn"
+        )
+      }
+    }
     const kept = await this.#keepComposeVolumes(input, base, normalized)
     await this.#publishing(input.appId, composeHostPorts(normalized), () =>
       this.#holdingComposeVolumes(
@@ -2285,7 +2360,16 @@ export class AppDriver {
             mounts,
             noCache: input.noCache === true,
             routes,
+            serviceHealthchecks: input.config.serviceHealthchecks,
             serviceLimits: input.config.serviceLimits,
+            logging: containerLogOptions(
+              await docker(
+                this.#engine
+                  .loggingDriver()
+                  .pipe(Effect.orElseSucceed(() => undefined))
+              )
+            ),
+            startInterval: await this.#takesStartInterval(),
             tailscale,
           }
           const previous = await this.#appContainers(input.appId)
@@ -2335,13 +2419,18 @@ export class AppDriver {
                   )
                   return
                 }
-                rolled = await this.#rollCompose(
-                  input,
-                  deployment,
-                  composeArguments(project),
-                  environment,
+                rolled = await this.#withComposeNetworks(
+                  project,
                   prepared,
-                  previous
+                  () =>
+                    this.#rollCompose(
+                      input,
+                      deployment,
+                      composeArguments(project),
+                      environment,
+                      prepared,
+                      previous
+                    )
                 )
               },
               true
@@ -2366,13 +2455,15 @@ export class AppDriver {
             (container) => container.labels[COMPOSE_PROJECT_LABEL] !== base
           )
           await reserve(prepared, () =>
-            this.#replacing(input.appId, deployment, outside, [], () =>
-              this.#composeUp(
-                input,
-                deployment,
-                composeArguments(base),
-                environment,
-                prepared
+            this.#withComposeNetworks(base, prepared, () =>
+              this.#replacing(input.appId, deployment, outside, [], () =>
+                this.#composeUp(
+                  input,
+                  deployment,
+                  composeArguments(base),
+                  environment,
+                  prepared
+                )
               )
             )
           )
@@ -2499,6 +2590,71 @@ export class AppDriver {
           })
         ),
         { "relay.app_id": appId }
+      )
+    )
+  }
+
+  // Supply plain project networks, including the implicit default. Leave
+  // custom names, options and existing Compose-owned networks to Compose.
+  #withComposeNetworks<A>(
+    project: string,
+    prepared: ComposeProject,
+    run: () => Promise<A>
+  ): Promise<A> {
+    const networks = prepared.networks
+    if (!networks) return run()
+    const engine = this.#engine
+    const created: string[] = []
+    return Effect.runPromise(
+      Effect.gen({ self: this }, function* () {
+        for (const [key, network] of Object.entries(networks)) {
+          const name = `${project}_${key}`
+          // Compose may include an empty ipam object in normalized JSON.
+          if (
+            !isDeepStrictEqual(network, {}) &&
+            !isDeepStrictEqual(network, { name }) &&
+            !isDeepStrictEqual(network, { name, ipam: {} })
+          )
+            continue
+          const existing = yield* engine
+            .inspectNetwork(name)
+            .pipe(Effect.catchIf(isDockerNotFound, () => Effect.succeed(null)))
+          if (existing) {
+            if (
+              existing.Labels?.[COMPOSE_PROJECT_LABEL] !== project ||
+              existing.Labels["kiln.compose.network"] !== key ||
+              !relayOwnsLabels(this.#config, existing.Labels)
+            )
+              continue
+          } else {
+            const network = yield* createPrivateNetwork(engine, this.#config, {
+              name,
+              labels: {
+                ...relayOwnerLabels(this.#config),
+                [COMPOSE_PROJECT_LABEL]: project,
+                "com.docker.compose.network": key,
+                // Compose skips external networks. If a later deployment
+                // adds options, a nonempty, distinct hash makes Compose
+                // rebuild the bridge instead of silently reusing it.
+                "com.docker.compose.config-hash": "kiln",
+                "kiln.compose.network": key,
+              },
+            })
+            created.push(network.Id)
+          }
+          networks[key] = { external: true, name }
+        }
+        return yield* promiseEffect(run)
+      }).pipe(
+        // A later allocation or the build can fail. Release only new
+        // networks by ID. Docker refuses removal if a container joined.
+        Effect.tapError(() =>
+          Effect.forEach(
+            created,
+            (id) => engine.removeNetwork(id).pipe(Effect.ignore),
+            { discard: true }
+          )
+        )
       )
     )
   }
@@ -2697,6 +2853,13 @@ export class AppDriver {
     }
   }
 
+  async #takesStartInterval(): Promise<boolean> {
+    const { ApiVersion } = await docker(this.#engine.version())
+    const [major = 0, minor = 0] = (ApiVersion ?? "").split(".").map(Number)
+    const [firstMajor, firstMinor] = START_INTERVAL_API
+    return major > firstMajor || (major === firstMajor && minor >= firstMinor)
+  }
+
   // Names, labels, and networks every service so its containers are found
   // as the app's, and rewrites binds into the data directory or checkout to
   // the host paths Docker needs. With `deferAliases`, services join the
@@ -2715,11 +2878,16 @@ export class AppDriver {
       deploymentId: string
       /** The Kiln volume each key the file declares is kept on. */
       kept: ReadonlyMap<string, { dockerName: string }>
+      /** How a service that doesn't say keeps its logs (container-logs.ts). */
+      logging: ContainerLogOptions | null
       // The config's mounts, beside the Compose file's own.
       mounts: ReadonlyArray<ConfigMount>
       noCache: boolean
       routes: AppRoutePlan
+      serviceHealthchecks: AppConfig["serviceHealthchecks"]
       serviceLimits: AppConfig["serviceLimits"]
+      /** Whether the daemon takes how often to check while starting. */
+      startInterval: boolean
       tailscale: ReadonlyArray<{
         address: string
         network: string
@@ -2806,6 +2974,13 @@ export class AppDriver {
             build: { ...(service.build as object), no_cache: true },
           }),
         ...composeLimits(service, options.serviceLimits[name]),
+        ...composeHealthcheck(
+          // A service may be named like something every object has.
+          Object.hasOwn(options.serviceHealthchecks, name)
+            ? options.serviceHealthchecks[name]
+            : undefined,
+          options.startInterval
+        ),
         ...placement,
         container_name: this.#containerName(
           options.appId,
@@ -2825,6 +3000,8 @@ export class AppDriver {
           ...placementLabels,
         },
         restart: service.restart ?? "unless-stopped",
+        ...(options.logging &&
+          service.logging === undefined && { logging: options.logging }),
         ...(service.network_mode ? {} : { networks }),
         ...mounts,
         ...(service.volumes || mounts.volumes || configured.length > 0
@@ -3035,9 +3212,9 @@ export class AppDriver {
 
   async #ensureResources(appId: string) {
     await mkdir(this.#appDirectory(appId), { recursive: true })
-    if ((await this.#networks()).includes(appId)) return
+    if (await this.#hasNetwork(appId)) return
     await docker(
-      this.#engine.createNetwork({
+      createPrivateNetwork(this.#engine, this.#config, {
         labels: this.#resourceLabels(appId),
         name: this.#networkName(appId),
       })
@@ -3142,46 +3319,45 @@ export class AppDriver {
     })
   }
 
+  #containerSummaries(ids?: ReadonlyArray<string>) {
+    const appId = ids?.length === 1 ? ids[0] : undefined
+    return this.#engine
+      .listContainers({
+        all: true,
+        filters: appId
+          ? appFilters(appId)
+          : { label: [`${KIND_LABEL}=${APP_KIND}`] },
+      })
+      .pipe(
+        Effect.map((listed) =>
+          listed.filter(
+            ({ Labels }) =>
+              Labels &&
+              relayOwnsLabels(this.#config, Labels) &&
+              (!ids || ids.includes(instanceIdFrom(Labels[ID_LABEL]) ?? ""))
+          )
+        )
+      )
+  }
+
   async #appContainers(appId: string): Promise<Array<AppContainer>> {
-    return (await this.#containers(appId)).filter(
+    return (await this.#containers([appId])).filter(
       (container) => container.appId === appId
     )
   }
 
   async #containers(
-    appId?: string,
     ids?: ReadonlyArray<string>,
     signal?: AbortSignal
   ): Promise<Array<AppContainer>> {
-    const engine = this.#engine
     const inspected = await docker(
-      engine
-        .listContainers({
-          all: true,
-          filters: {
-            label: [
-              appId
-                ? `${ID_LABEL}=${physicalKey(appId)}`
-                : `${KIND_LABEL}=${APP_KIND}`,
-            ],
-          },
-        })
-        .pipe(
-          Effect.flatMap((containers) =>
-            engine.inspectContainers<ContainerInspect>(
-              containers
-                .filter(
-                  (container) =>
-                    relayOwnsLabels(this.#config, container.Labels) &&
-                    (!ids ||
-                      ids.includes(
-                        instanceIdFrom(container.Labels?.[ID_LABEL]) ?? ""
-                      ))
-                )
-                .map((container) => container.Id)
-            )
+      this.#containerSummaries(ids).pipe(
+        Effect.flatMap((containers) =>
+          this.#engine.inspectContainers<ContainerInspect>(
+            containers.map((container) => container.Id)
           )
-        ),
+        )
+      ),
       signal
     )
     return inspected.flatMap((container) => this.#appContainer(container))
@@ -3197,7 +3373,6 @@ export class AppDriver {
     ) {
       return []
     }
-    const service = appServiceNameSchema.safeParse(labels[SERVICE_LABEL])
     const { State: state } = container
     return [
       {
@@ -3240,7 +3415,7 @@ export class AppDriver {
         restarted:
           (state.Restarting ?? false) || (container.RestartCount ?? 0) > 0,
         running: state.Running,
-        service: service.success ? service.data : APP_SERVICE,
+        service: containerService(labels),
         startedAt: state.Running ? isoTime(state.StartedAt) : null,
         state: state.Status,
         status: state.Running
@@ -3253,11 +3428,20 @@ export class AppDriver {
     ]
   }
 
+  async #hasNetwork(appId: string) {
+    return (await this.#networks(undefined, appId)).includes(appId)
+  }
+
   // App IDs with a network on this Relay: every app has one from creation.
-  async #networks(signal?: AbortSignal): Promise<Array<string>> {
+  async #networks(
+    signal?: AbortSignal,
+    appId?: string
+  ): Promise<Array<string>> {
     const networks = await docker(
       this.#engine.listNetworks({
-        filters: { label: [`${KIND_LABEL}=${APP_KIND}`] },
+        filters: appId
+          ? appFilters(appId)
+          : { label: [`${KIND_LABEL}=${APP_KIND}`] },
       }),
       signal
     )
@@ -3537,6 +3721,20 @@ function composeLiteralLabels(
       value.replaceAll("$", "$$$$"),
     ])
   )
+}
+
+// One question for a registry: what an image's tag names, as `login` sees
+// it. Another login may see another answer, or none, so it is its own.
+function imageLookup(
+  reference: ImageReference,
+  login: RegistryLogin | undefined
+) {
+  const name = normalizedReference(reference)
+  return {
+    key: JSON.stringify([name, login?.username, login?.password]),
+    logins: login ? [login] : [],
+    name,
+  }
 }
 
 // What `docker-compose config` makes of a Compose file, interpolated and in
@@ -3963,6 +4161,13 @@ function labelArguments(labels: Readonly<Record<string, string>>) {
     "--label",
     `${key}=${value}`,
   ])
+}
+
+function containerService(
+  labels: Readonly<Record<string, string | undefined>>
+) {
+  const service = appServiceNameSchema.safeParse(labels[SERVICE_LABEL])
+  return service.success ? service.data : APP_SERVICE
 }
 
 function docker<A>(

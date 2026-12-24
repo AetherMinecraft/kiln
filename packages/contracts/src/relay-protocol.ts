@@ -4,9 +4,6 @@ export const relayControlProtocol = "kiln-relay.v1" as const
 // Release compatibility level for response-shape changes. Keep this separate
 // from the WebSocket subprotocol so Hearth can be upgraded before Relay.
 export const relayControlProtocolVersion = 8 as const
-export const relayBrowserProtocol = "kiln-relay-browser.v1" as const
-export const relayBrowserConsoleProtocol = "kiln-relay-browser.v2" as const
-export const relayBrowserMaxFrameBytes = 256 * 1024
 // Shared safety cap for relay<->hearth control frames. File listings and
 // search results are paged well below this boundary.
 export const relayControlMaxFrameBytes = 1024 * 1024
@@ -30,9 +27,11 @@ export const relayControlDialPath = "/api/relays/control"
 export const relayTunnelPath = "/api/relays/tunnel"
 export const relayTunnelProtocol = "kiln-relay-tunnel.v1" as const
 export const relayTunnelTokenHeader = "x-kiln-tunnel-token"
-// How Hearth closes a connection a Relay opened: it already has one to that
-// Relay it keeps, or it doesn't know the Relay.
+// At the dial-out step Hearth waits this long before trying the next route.
+// A Relay told to try again needs to retry within this window.
+export const relayDialGraceMs = 8_000
 export const relayDialCloseCodes = {
+  connecting: 1013,
   duplicate: 4409,
   unknownRelay: 4404,
 } as const
@@ -45,10 +44,17 @@ export const relayControlOperations = [
   "relay.update.apply",
   "relay.update.status",
   "relay.restart",
+  "relay.restart.wait.end",
   "relay.resources.read",
   "relay.capacity.read",
   "relay.rename",
   "relay.settings.write",
+  "relay.kiln-watch.read",
+  "relay.kiln-watch.write",
+  "relay.kiln-watch.hold",
+  "relay.kiln-watch.test",
+  "relay.log-drain.read",
+  "relay.log-drain.write",
   "relay.audit.list",
   "tunnel.apply",
   "tunnel.dns",
@@ -56,6 +62,8 @@ export const relayControlOperations = [
   "tunnel.state",
   "tunnel.remove",
   "relay.host.read",
+  "relay.host.filesystem.inspect",
+  "relay.host.filesystem.expand",
   "relay.host.files.mount",
   "relay.host.restart",
   "terminal.attach",
@@ -70,6 +78,7 @@ export const relayControlOperations = [
   "relay.desktop.detach",
   "relay.proxy.read",
   "relay.web.reach",
+  "relay.uptime.check",
   "relay.proxy.config.read",
   "relay.proxy.write",
   "relay.proxy.trial",
@@ -149,6 +158,7 @@ export const relayControlOperations = [
   "schedule.run",
   "schedule.remove",
   "schedule.overview",
+  "schedule.outcomes",
   "instance.create",
   "instance.provision.prepare",
   "instance.provision.claim",
@@ -207,7 +217,9 @@ const auditedRelayControlOperations = new Set<RelayControlOperation>([
   "relay.rename",
   "relay.update.apply",
   "relay.restart",
+  "relay.restart.wait.end",
   "relay.host.restart",
+  "relay.host.filesystem.expand",
   "relay.host.packages.update",
   "relay.pairing.create",
   "relay.pairing.revoke",
@@ -219,7 +231,6 @@ const auditedRelayControlOperations = new Set<RelayControlOperation>([
   "relay.volumes.create",
   "relay.volumes.rename",
   "relay.volumes.delete",
-  "relay.volumes.references.import",
   "relay.volumes.references.hold",
   "tunnel.apply",
   "tunnel.dns",
@@ -282,6 +293,15 @@ const auditedRelayControlOperations = new Set<RelayControlOperation>([
   "resource.unfreeze",
 ])
 
+/**
+ * What Hearth sends on its own each time it connects, and no one asked for.
+ * A Relay used to audit it, and leaves the records it kept out of what it
+ * lists, since they outnumber everything people did.
+ */
+export const unlistedRelayAuditOperations = [
+  "relay.volumes.references.import",
+] as const satisfies ReadonlyArray<RelayControlOperation>
+
 export function isAuditedRelayControlOperation(
   operation: RelayControlOperation
 ): boolean {
@@ -307,8 +327,10 @@ export function relayControlOperationChanges(
     case "tunnel.list":
     case "tunnel.state":
     case "relay.host.read":
+    case "relay.host.filesystem.inspect":
     case "relay.proxy.read":
     case "relay.web.reach":
+    case "relay.uptime.check":
     case "relay.proxy.config.read":
     case "relay.volumes.read":
     case "relay.docker.policy.read":
@@ -340,6 +362,7 @@ export function relayControlOperationChanges(
     case "transfer.pull.get":
     case "transfer.space":
     case "schedule.overview":
+    case "schedule.outcomes":
     case "instance.resources.read":
     case "instance.files.list":
     case "instance.files.directory.list":
@@ -366,6 +389,11 @@ export function relayControlOperationChanges(
     case "relay.desktop.detach":
     case "hearth.terminal.output":
     case "sftp.authorization.resolve":
+    case "relay.log-drain.read":
+    case "relay.kiln-watch.read":
+    // Only puts off what the Relay would say, and is safe to send again.
+    case "relay.kiln-watch.hold":
+    case "relay.kiln-watch.test":
     case "schedule.backup.take":
     case "backup.repository.access":
     case "operation.get":
@@ -373,13 +401,17 @@ export function relayControlOperationChanges(
     case "relay.pause.write":
     case "relay.update.apply":
     case "relay.restart":
+    case "relay.restart.wait.end":
     case "relay.rename":
     case "relay.settings.write":
+    case "relay.kiln-watch.write":
+    case "relay.log-drain.write":
     case "tunnel.apply":
     case "tunnel.dns":
     case "tunnel.remove":
     case "relay.host.files.mount":
     case "relay.host.restart":
+    case "relay.host.filesystem.expand":
     case "relay.host.packages.update":
     case "relay.proxy.write":
     case "relay.proxy.trial":
@@ -512,16 +544,23 @@ export function relayControlDeadlineMs(
   if (operation === "relay.desktop.attach") return 240_000
   if (operation === "relay.update.apply") return 15 * 60_000
   // The host's shell helper may have to be pulled first.
+  if (operation === "relay.host.filesystem.inspect") return 120_000
+  if (operation === "relay.host.filesystem.expand") return 300_000
   if (operation === "relay.host.restart") return 120_000
   if (operation === "tunnel.apply") return 240_000
   if (operation === "tunnel.remove") return 120_000
-  if (operation === "tunnel.dns") return 60_000
+  // A private HTTPS proxy can pull its image during a DNS write.
+  if (operation === "tunnel.dns") return 240_000
   // Proxy writes can pull and start edge containers.
   if (operation === "relay.proxy.write") return 240_000
   if (operation === "relay.proxy.trial") return 240_000
   // Restarts Traefik for an account Let's Encrypt refused.
   if (operation === "relay.certificates.check") return 90_000
   if (operation === "relay.host.files.mount") return 60_000
+  // Every address it's asked about may take its whole wait.
+  if (operation === "relay.uptime.check") return 30_000
+  // Every push service it's sent to may take its whole wait.
+  if (operation === "relay.kiln-watch.test") return 30_000
   // Docker counts every image's layers to answer.
   if (operation === "relay.docker.storage") return 90_000
   // A repair can wait for MySQL to become healthy.
@@ -964,8 +1003,7 @@ export const relayRefusalOf = (
     ? relayRefusals[code as keyof typeof relayRefusals]
     : null
 export type RelayControlEvent = typeof RelayControlEventSchema.Type
-export type RelayControlClientMessage =
-  typeof RelayControlClientMessageSchema.Type
+
 export type RelayControlServerMessage =
   typeof RelayControlServerMessageSchema.Type
 
@@ -1135,52 +1173,5 @@ export function relayPairingResponseTranscript(
     response.actions,
     response.nonce,
     response.expiresAt,
-  ])
-}
-
-export function relayBrowserProofTranscript(
-  input: {
-    readonly capabilityId: string
-    readonly expiresAt: number
-    readonly nonce: string
-    readonly relayId: string
-    readonly sessionId: string
-  },
-  protocol:
-    | typeof relayBrowserProtocol
-    | typeof relayBrowserConsoleProtocol = relayBrowserProtocol
-): string {
-  return JSON.stringify([
-    protocol,
-    "proof",
-    input.relayId,
-    input.sessionId,
-    input.nonce,
-    input.expiresAt,
-    input.capabilityId,
-  ])
-}
-
-export function relayBrowserRequestProofTranscript(input: {
-  readonly capabilityId: string
-  readonly expiresAt: number
-  readonly instanceId: string
-  readonly method: "GET" | "HEAD" | "POST" | "PUT"
-  readonly nonce: string
-  readonly path: string
-  readonly relayId: string
-  readonly requestedAt: number
-}): string {
-  return JSON.stringify([
-    relayBrowserProtocol,
-    "request-proof",
-    input.relayId,
-    input.capabilityId,
-    input.expiresAt,
-    input.method,
-    input.instanceId,
-    input.path,
-    input.nonce,
-    input.requestedAt,
   ])
 }

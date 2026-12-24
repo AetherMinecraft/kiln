@@ -1,6 +1,6 @@
 # Kiln's settings
 
-**Kiln › Info › Settings** lists the settings of one Kiln installation:
+**Kiln › Platform admin › Settings** lists the settings of one Kiln installation:
 Hearth and every Relay. Each is named for the environment variable it used
 to be set with. The list, with what each setting accepts, is
 `packages/contracts/src/kiln-settings.ts`. A variable that has to match how a
@@ -36,9 +36,17 @@ saved that Hearth couldn't start with. Then it writes the row, uses the value
 from the next read, and sends the settings to every connected Relay. Open
 Settings pages follow the table live.
 
-Some settings are read only as a process starts: sign-in's trusted origins,
-email, and telemetry. The page marks those **Restart to apply** until Hearth,
+Some settings are read only as a process starts: sign-in's trusted origins
+and telemetry. The page marks those **Restart to apply** until Hearth,
 or the Relay named, has restarted.
+
+## Email
+
+Hearth sends email through Resend once `RESEND_API_KEY` is set, which is
+recommended, or else through the SMTP server `SMTP_HOST` names. It comes from
+`RESEND_FROM_EMAIL` or `SMTP_FROM_EMAIL`, or `kiln` at Kiln's own domain; a
+Kiln opened at an IP address has to set one. A change applies to the next email.
+Everything goes through `sendEmail` (`apps/web/src/effect/email.ts`).
 
 ## Relays
 
@@ -61,6 +69,19 @@ A Relay checks what it's sent the way it checks its settings starting, and
 keeps nothing it couldn't start with. The save still stands in the table;
 the page says which Relay didn't take it and why.
 
+## Logs
+
+The page's **Logs** panel also holds the [log drain](log-drain.md), which
+isn't a variable: it's saved in a table of its own and sent to Relays apart
+from the settings.
+
+## Outages
+
+`KILN_HEARTBEAT_URL` is where Hearth says every minute that it works, for a
+monitor outside Kiln to notice when that stops. See
+[Heartbeat](heartbeat.md). The same panel shows the
+[Relays that watch Kiln](kiln-watch.md), which isn't a setting.
+
 ## Kiln's address
 
 `KILN_URL` is where people open Hearth, and it's a setting like the others:
@@ -82,6 +103,8 @@ moves with it:
   as it does on a first start. Its game servers, Apps and databases keep
   running. One that can't restart just then, during an update for one, is
   named under **Restart to apply** and moves Kiln when it next restarts.
+- **GitHub sources** have their webhooks moved as Hearth starts at the new
+  address (see [GitHub sync](github-sync.md#webhooks-or-polling)).
 - **A Kiln no Relay runs** (Hearth from Compose or another platform) takes
   the address when Hearth next restarts. Its proxy is yours to point there.
 
@@ -130,3 +153,28 @@ docker exec kiln-relay kiln-relay platform set KILN_URL https://kiln.example.com
 
 Hearth restarts at the address and sends it to the Relay, which restarts and
 moves Kiln as above.
+
+## Private networks
+
+`KILN_RELAY_NETWORK_POOL` applies as soon as a Relay accepts the settings.
+Like the panel address, this range stays with the installation on import.
+The default, `auto`, honors custom IPv4 address pools and their subnet
+sizes reported by Docker's `/info`. Otherwise each Relay allocates /24
+bridges from `10.64.0.0/12` for Apps, databases, public database gates and
+plain Compose networks. Compose keeps control of networks with custom
+names or options. Tunnels keep their own /24s in `10.128.0.0/10`.
+
+On creation the Relay excludes overlapping Docker networks and the host's
+main IPv4 routes from `/host/proc/1/net/route`. Allow for policy routing and
+remote VPN subnets that aren't visible there when choosing the range.
+Docker arbitrates concurrent claims. Removing a network releases its subnet.
+An empty App network can belong to an undeployed App, so preserve it until
+the App is deleted. A failed Compose build or allocation releases newly
+created, unattached project networks.
+
+A private range overrides custom Docker pools. If it fills up, provisioning
+stops. With `auto`, a full or entirely routed range falls back to Docker.
+Without a readable host route table the Relay also uses Docker's pools.
+On Engine 29 and later these fallbacks request /24s from the built-in
+pools. The explicit `docker` setting always leaves the size to Docker.
+No change rewrites daemon settings or renumbers existing networks.

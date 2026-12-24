@@ -1,14 +1,13 @@
 import * as React from "react"
-import { useLiveQuery } from "@tanstack/react-db"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useNavigate } from "@tanstack/react-router"
 import { LoaderCircle } from "lucide-react"
+import type { DatabaseEngine } from "@workspace/contracts/database-engines"
 import {
   instanceNouns,
   nounLabel,
-  type DatabaseEngine,
   type ResourceKind,
-} from "@workspace/contracts"
+} from "@workspace/contracts/instance-kind"
 
 import { Button } from "@workspace/ui/components/button"
 import {
@@ -24,11 +23,12 @@ import { showToast } from "@workspace/ui/components/sonner"
 
 import { instanceKindIcons } from "@/components/instance-kind-icon"
 import {
-  infraAppsCollectionOptions,
-  infraDatabasesCollectionOptions,
-  infraServersCollectionOptions,
-} from "@/lib/collections/infra-directories"
-import { instanceGroupsQueryOptions, queryKeys } from "@/lib/query-options"
+  appDirectoryQueryOptions,
+  instanceGroupsQueryOptions,
+  managedDatabaseDirectoryQueryOptions,
+  queryKeys,
+  serverDirectoryQueryOptions,
+} from "@/lib/query-options"
 import {
   renameInstanceGroup,
   splitInstanceGroup,
@@ -68,15 +68,9 @@ const kindOrder: Record<ResourceKind, number> = {
  * own directories, game servers first.
  */
 export function useGroupableInstances(): ReadonlyArray<GroupableInstance> {
-  const { data: servers } = useLiveQuery((query) =>
-    query.from({ row: infraServersCollectionOptions })
-  )
-  const { data: apps } = useLiveQuery((query) =>
-    query.from({ row: infraAppsCollectionOptions })
-  )
-  const { data: databases } = useLiveQuery((query) =>
-    query.from({ row: infraDatabasesCollectionOptions })
-  )
+  const { data: servers } = useQuery(serverDirectoryQueryOptions())
+  const { data: apps } = useQuery(appDirectoryQueryOptions())
+  const { data: databases } = useQuery(managedDatabaseDirectoryQueryOptions())
   return React.useMemo(() => {
     const named = (
       kind: ResourceKind,

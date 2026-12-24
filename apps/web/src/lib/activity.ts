@@ -1,14 +1,16 @@
 import {
-  aNoun,
   databaseIdFromFileRoot,
   fileTransferAction,
-  instanceNouns,
   isServerFileRoot,
-  parseCliRelaySubject,
-  type RelayAuditRecord,
-  type RelayControlOperation,
+} from "@workspace/contracts/app-keys"
+import {
+  aNoun,
+  instanceNouns,
   type ResourceKind,
-} from "@workspace/contracts"
+} from "@workspace/contracts/instance-kind"
+import type { RelayControlOperation } from "@workspace/contracts/relay-protocol"
+import { parseCliRelaySubject } from "@workspace/contracts/relay-subject"
+import type { RelayAuditRecord } from "@workspace/contracts"
 import { z } from "zod"
 
 // Only categories and counts may cross from secret-bearing saves into
@@ -27,6 +29,7 @@ export const configurationSummary = z.strictObject({
       "rebuild",
       "mounts",
       "ports",
+      "registryLogins",
     ])
   ),
   variables: z.number().int().nonnegative(),
@@ -44,6 +47,7 @@ const fieldNames = {
   rebuild: "container rebuilt",
   mounts: "mounts",
   ports: "ports",
+  registryLogins: "registry logins",
 }
 export function describeConfiguration(summary: ConfigurationSummary) {
   const labels: string[] = summary.fields.map((field) => fieldNames[field])
@@ -196,6 +200,11 @@ const operationActivity: Readonly<
     label: () => "Changed an App’s configuration",
     type: "server",
   },
+  "app.uptime.update": {
+    configuration: true,
+    label: () => "Changed how an App’s uptime is checked",
+    type: "server",
+  },
   "app.mounts.change": {
     configuration: true,
     label: () => "Changed what an App mounts",
@@ -310,6 +319,7 @@ const relayConfigurationChanges = new Set<string>([
   "relay.rename",
   "relay.proxy.write",
   "relay.settings.write",
+  "relay.log-drain.write",
   "tunnel.apply",
   "tunnel.dns",
   "tunnel.remove",
@@ -493,10 +503,9 @@ export function activityLabelForAudit(audit: RelayAuditRecord): string {
     return "Changed an App’s configuration"
   }
   if (operation === "relay.storage.sync") return "Synced Relay storage"
-  if (operation === "relay.volumes.references.import")
-    return "Imported Relay volume references"
   if (operation === "relay.rename") return "Renamed a Relay"
   if (operation === "relay.settings.write") return "Updated Relay settings"
+  if (operation === "relay.log-drain.write") return "Updated the log drain"
   if (operation === "relay.proxy.write") return "Updated Relay proxy settings"
   if (operation === "relay.proxy.trial") return "Tried a Relay's public route"
   if (operation === "relay.networking.write") {
@@ -517,9 +526,13 @@ export function activityLabelForAudit(audit: RelayAuditRecord): string {
   }
   if (operation === "relay.update.apply") return "Applied a Relay update"
   if (operation === "relay.restart") return "Restarted the Relay"
+  if (operation === "relay.restart.wait.end")
+    return "Stopped waiting for the Relay's deployments"
   if (operation === "relay.docker.policy.write")
     return "Changed Docker cleanup settings"
   if (operation === "relay.docker.cleanup") return "Started Docker cleanup"
+  if (operation === "relay.host.filesystem.expand")
+    return "Expanded the node’s filesystem"
   if (operation === "relay.host.restart") return "Restarted the Relay’s host"
   if (operation === "relay.host.packages.update")
     return "Updated the Relay’s host packages"
@@ -591,11 +604,13 @@ export function activityPermissionForAudit(
   }
   if (operation === "relay.update.apply") return "relay.update"
   if (operation === "relay.restart") return "relay.update"
+  if (operation === "relay.restart.wait.end") return "relay.update"
   if (
     operation === "relay.docker.cleanup" ||
     operation === "relay.docker.policy.write"
   )
     return "relay.configure"
+  if (operation === "relay.host.filesystem.expand") return "relay.terminal"
   if (operation === "relay.host.restart") return "relay.terminal"
   if (operation === "relay.host.packages.update") return "relay.terminal"
   if (operation === "relay.rename") return "relay.rename"

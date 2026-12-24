@@ -1,11 +1,8 @@
 import * as React from "react"
 import { useQuery } from "@tanstack/react-query"
-import {
-  appMountsSchema,
-  relayVolumeNameSchema,
-  type AppMount,
-  type RelayVolume,
-} from "@workspace/contracts"
+import { appMountsSchema, type AppMount } from "@workspace/contracts/app-mounts"
+import { relayVolumeNameSchema } from "@workspace/contracts/relay-volumes"
+import type { RelayVolume } from "@workspace/contracts"
 import {
   FileText,
   FolderTree,
@@ -260,7 +257,11 @@ export function AppVolumeAddPanel({
             if (specs.length > 0) add(specs.map(mounts.fromSpec))
           }}
         />
-        <VolumeSpecProblems className="border-t p-2.5" results={skipped} />
+        {/* A long paste scrolls, so the picker keeps its room. */}
+        <VolumeSpecProblems
+          className="max-h-32 shrink-0 overflow-y-auto border-t p-2.5"
+          results={skipped}
+        />
       </>
     )
   }

@@ -1,3 +1,4 @@
+import { deletionRules } from "@/effect/security-policies"
 import { publicBrickSource, scopeType } from "@workspace/contracts"
 import { Effect } from "effect"
 
@@ -12,6 +13,7 @@ import {
   type NamedInstanceGroupMember,
 } from "@/effect/instance-groups"
 import { InvalidRequestError, PermissionDeniedError } from "@/effect/errors"
+import { requireEmptyVariableScope } from "@/effect/value-links"
 import { viewedOwnersEffect } from "@/effect/relay-owners"
 import {
   grantsAllowPermission,
@@ -81,10 +83,14 @@ export const requireMemberPermission = (
  * as `requireMemberPermission` does.
  */
 export const memberAccessEffect = Effect.fn("instanceGroups.memberAccess")(
-  function* (user: AuthenticatedUser) {
+  function* (
+    user: AuthenticatedUser,
+    loaded?: Effect.Success<ReturnType<typeof listUserGrantsEffect>>
+  ) {
     const able = isAccountEnabled(user) && isAccountVerified(user)
     const admin = able && isPlatformAdmin(user)
-    const grants = able && !admin ? yield* listUserGrantsEffect(user.id) : []
+    const grants =
+      able && !admin ? (loaded ?? (yield* listUserGrantsEffect(user.id))) : []
     return (member: InstanceGroupMember, action: MemberAction) =>
       able &&
       (admin ||
@@ -238,7 +244,7 @@ export const deleteInstanceGroup = operation<DeleteInstanceGroupInput>()({
         [loadInstanceGroupEffect(input.groupId), memberAccessEffect(person)],
         { concurrency: 2 }
       )
-      if (!group) {
+      if (!group || !group.members.length) {
         return yield* new InvalidRequestError({
           message: "This group no longer exists",
         })
@@ -270,9 +276,27 @@ const deleteGroup = Effect.fn("instanceGroups.deleteWith")(function* (
     password: input.password,
     user,
   })
+  yield* requireEmptyVariableScope("group", group.id)
   const doomed = group.members.filter((member) =>
     input.delete.includes(member.instanceId)
   )
+  // Validate all members before scheduling the first irreversible change.
+  for (const member of doomed) {
+    const check = yield* deletionRules(
+      user.id,
+      {
+        resourceId: member.instanceId,
+        resourceType: scopeType(member.kind),
+        relayId: member.relayId,
+      },
+      false
+    )
+    if (check === "twoFactor")
+      return yield* new PermissionDeniedError({
+        message:
+          "Delete members requiring two-factor verification individually.",
+      })
+  }
   yield* Effect.annotateCurrentSpan("instance_group.deleting", doomed.length)
   // Asked for first: a member that can't be deleted now leaves the group
   // as it is, to try again.

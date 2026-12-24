@@ -3,8 +3,8 @@ import {
   brickInputRequired,
   brickInputSensitive,
   type BrickInput,
-  type BrickVariableValue,
-} from "@workspace/contracts"
+} from "@workspace/contracts/brick-recipe"
+import type { BrickVariableValue } from "@workspace/contracts/relay-instance"
 
 import { Input } from "@workspace/ui/components/input"
 import {
@@ -86,9 +86,11 @@ export const BrickVariableField = React.memo(function BrickVariableField({
     <div className="type-label block space-y-1.5 text-muted-foreground">
       <span className="flex items-center justify-between gap-2">
         <span id={labelId}>{definition.label}</span>
-        <span className="type-meta font-mono text-muted-foreground">
-          {name}
-        </span>
+        {definition.label.toLowerCase() !== name.toLowerCase() && (
+          <span className="type-meta font-mono text-muted-foreground">
+            {name}
+          </span>
+        )}
       </span>
       {definition.options ? (
         <Select

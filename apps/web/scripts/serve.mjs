@@ -35,6 +35,8 @@ const server = serve({
     cacheImmutableAssets,
     staticMiddleware({
       dir: fileURLToPath(new URL("../dist/client", import.meta.url)),
+      // The files compress-build-assets.mjs wrote at build.
+      encodings: true,
     }),
     ...(app.middleware ?? []),
   ],
@@ -69,6 +71,8 @@ async function shutdown(signal) {
     )
   })
   const stopped = (async () => {
+    // Closing the server drops the Relays that dialed in.
+    await appModule.prepareShutdown?.()
     await server.close(true)
     await appModule.shutdownHearth?.()
   })()

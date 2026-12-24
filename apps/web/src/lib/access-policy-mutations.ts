@@ -9,6 +9,7 @@ import {
 } from "@workspace/contracts"
 import { Database, type DatabaseTransaction } from "@/effect/database"
 import type { AuthenticatedUser } from "@/lib/auth-session"
+import { isPlatformAdmin } from "@/lib/permissions"
 import {
   accountPolicyFromRow,
   isAccountEnabled,
@@ -146,24 +147,23 @@ export function scopeAuthorityEffect(
   >
 ) {
   return Effect.gen(function* () {
-    const permissions =
-      actor.isDevelopmentBypass || actor.role === "admin"
-        ? new Set(
-            expandPermissionSelections(
-              [{ kind: "collection", key: "all" }],
-              scope.resourceType
-            )
+    const permissions = isPlatformAdmin(actor)
+      ? new Set(
+          expandPermissionSelections(
+            [{ kind: "collection", key: "all" }],
+            scope.resourceType
           )
-        : effectiveScopePermissions(
-            grants ??
-              (yield* loadResourceGrantsEffect(
-                actor.id,
-                scope.relayId,
-                transaction,
-                scope
-              )),
-            scope
-          )
+        )
+      : effectiveScopePermissions(
+          grants ??
+            (yield* loadResourceGrantsEffect(
+              actor.id,
+              scope.relayId,
+              transaction,
+              scope
+            )),
+          scope
+        )
     if (!permissions.has(permission))
       return yield* Effect.fail(
         new Error("You do not have permission to manage this resource")
@@ -324,10 +324,11 @@ export async function publishResourceAccessChange(
   userIds: Array<string>,
   relayIds: Array<string>
 ) {
+  const accessChangedUsers = new Set(userIds)
   publishRealtimeChange({
     type: "access.changed",
     reauthenticate: false,
-    userIds: [...new Set(userIds)],
+    userIds: [...accessChangedUsers],
   })
   const { wakeAuthorizationDelivery } =
     await import("@/lib/authorization-delivery")
@@ -337,12 +338,14 @@ export async function publishResourceAccessChange(
   for (const relayId of new Set(relayIds))
     publishRealtimeChange({
       type: "hearth.invalidate",
+      accessChangedUsers,
       audience: { kind: "relays", relayIds: [relayId] },
       scope: { relayId },
       topics: ["access"],
     })
   publishRealtimeChange({
     type: "hearth.invalidate",
+    accessChangedUsers,
     audience: { kind: "platform-admins" },
     topics: ["access"],
   })

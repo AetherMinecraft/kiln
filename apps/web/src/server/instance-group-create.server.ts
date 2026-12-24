@@ -1,5 +1,8 @@
+import { applyInstallTags } from "@/server/tags.server"
+import { connectionLinks } from "@/lib/shared-values"
 import type { GatewayGrant } from "@/effect/storage-paths"
 import {
+  instanceCreatePermissions,
   appEnvironmentWith,
   connectedGroupApp,
   memberInstanceName,
@@ -28,7 +31,6 @@ import { pathsOverlap } from "@/effect/storage-paths"
 import { appDestinationConnection } from "@/effect/app-destinations"
 import { runAppEffect } from "@/effect/runtime"
 import { requireRelayPermission } from "@/lib/access-control"
-import type { AuthenticatedUser } from "@/lib/auth-session"
 import {
   exclusive,
   instanceGroupKey,
@@ -100,7 +102,7 @@ const memberName = (
 // its lanes and who may run it.
 const planGroupEffect = Effect.fn("instanceGroups.create.plan")(function* (
   input: CreateInstanceGroupInput,
-  user: AuthenticatedUser
+  { user, credentialId }: PersonCaller
 ) {
   const installed = yield* promiseEffect(() =>
     installedGroupBrick(input.brick, input.variables ?? {}, user)
@@ -109,7 +111,12 @@ const planGroupEffect = Effect.fn("instanceGroups.create.plan")(function* (
   const id = yield* reserveInstanceIdEffect("group", requestKey)
   const databases = yield* Effect.forEach(installed.databases, (database) =>
     Effect.map(
-      reserveInstanceIdEffect("database", `${requestKey}:${database.key}`),
+      reserveInstanceIdEffect(
+        "database",
+        `${requestKey}:${database.key}`,
+        null,
+        credentialId
+      ),
       (reserved) => ({
         ...database,
         id: reserved,
@@ -123,7 +130,12 @@ const planGroupEffect = Effect.fn("instanceGroups.create.plan")(function* (
   )
   const apps = yield* Effect.forEach(installed.apps, (app) =>
     Effect.map(
-      reserveInstanceIdEffect("app", `${requestKey}:${app.key}`),
+      reserveInstanceIdEffect(
+        "app",
+        `${requestKey}:${app.key}`,
+        null,
+        credentialId
+      ),
       (reserved) => {
         const name = memberName(input.name, app, installed.apps.length === 1)
         return {
@@ -158,27 +170,13 @@ const createInstanceGroup = operation<
         promiseEffect(async () => {
           const { plan, relayId } = args.input
           if (plan.apps.length > 0) {
-            await requireRelayPermission({
-              permission: "app.create",
-              relayId,
-              user: person,
-            })
-          }
-          // Publishing a port on the Relay, or running a file the Brick
-          // carries, takes what doing either in an App's settings does.
-          if (
-            plan.apps.some(
-              (app) =>
-                app.destination ||
-                (app.ports?.length ?? 0) > 0 ||
-                app.runs.type !== "image"
-            )
-          ) {
-            await requireRelayPermission({
-              permission: "app.manage",
-              relayId,
-              user: person,
-            })
+            for (const permission of instanceCreatePermissions.app) {
+              await requireRelayPermission({
+                permission,
+                relayId,
+                user: person,
+              })
+            }
           }
           if (plan.databases.length > 0) {
             await requireRelayPermission({
@@ -335,6 +333,7 @@ async function makeMembers(
         runOperationPromise(
           createDatabase,
           {
+            alias: database.alias,
             brick: database.brick,
             id: database.id,
             name: database.name,
@@ -373,6 +372,7 @@ async function makeMembers(
       { instanceId: app.id, kind: "app", member: app.key, relayId: relay.id },
       () =>
         provisionApp(caller, relay, {
+          alias: app.alias,
           // It follows the group's Brick, as the App of it that it is. Its
           // answers are the group's.
           brick: {
@@ -380,6 +380,7 @@ async function makeMembers(
             connect: Object.keys(app.connect),
             environment: Object.keys(variables),
             member: app.key,
+            id: plan.brick.id,
             name: plan.brick.name,
             ...publishedBy(app.ports),
             revision: plan.brick.revision,
@@ -387,6 +388,7 @@ async function makeMembers(
             volumes: [...app.volumes],
             ...(app.runs.type === "image" ? {} : { written: true }),
           },
+          installedLinks: connectionLinks(app.connect, ids),
           databaseIds: Object.keys(app.connect).flatMap(
             (key) => ids[key] ?? []
           ),
@@ -470,13 +472,17 @@ export async function createInstanceGroupFor(
 ) {
   const plan = await runAppEffect(
     "instanceGroups.create.plan",
-    planGroupEffect(data, caller.user)
+    planGroupEffect(data, caller)
   )
   const created = await runOperationPromise(
     createInstanceGroup,
     { ...data, plan },
     caller
   )
+  const notice = await applyInstallTags(caller, [
+    ...plan.databases,
+    ...plan.apps,
+  ])
   // Each App gets its address, routed to its website when the Brick says
   // where that answers, before its first deployment.
   await Promise.all(
@@ -502,5 +508,5 @@ export async function createInstanceGroupFor(
     )
     deployError ??= error
   }
-  return { ...created, deployError }
+  return { ...created, ...notice, deployError }
 }

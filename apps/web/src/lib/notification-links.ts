@@ -1,3 +1,5 @@
+import { instanceKind } from "@workspace/contracts/instance-kind"
+
 import type {
   KilnNotification,
   MigratedNotificationResource,
@@ -42,15 +44,25 @@ export function deploymentsHref(resource: NotificationResource) {
   return `/infra/deployments?${search}`
 }
 
+function failedBackupsHref({ id, relayId, type }: NotificationResource) {
+  const search = new URLSearchParams({
+    kind: instanceKind(type),
+    relay: relayId,
+    server: id,
+    status: "failed",
+  })
+  return `/backups/runs?${search}`
+}
+
 export function securityReportHref(
   resources: ReadonlyArray<NotificationResource>,
   platformAdmin: boolean
 ): string | null {
   const only = resources.length === 1 ? resources[0] : undefined
   if (!platformAdmin) return only ? notificationResourceHref(only) : null
-  if (!only) return "/kiln/info/security"
+  if (!only) return "/kiln/security"
   const scope = securityScopeKey(only.type, only.relayId, only.id)
-  return `/kiln/info/security?scope=${encodeURIComponent(scope)}`
+  return `/kiln/security?scope=${encodeURIComponent(scope)}`
 }
 
 /**
@@ -68,7 +80,7 @@ export function notificationHref(
     case "kiln.updated":
       return "/infra/updates/changelog"
     case "kiln.backup-overdue":
-      return "/kiln/info/security"
+      return "/kiln/security"
     case "access.invited":
       return content.outcome === "accepted"
         ? notificationResourceHref(content.resource)
@@ -83,6 +95,28 @@ export function notificationHref(
       return content.status === "failed"
         ? `${notificationResourceHref(content.resource)}/logs?stream=deployment`
         : notificationResourceHref(content.resource)
+    case "kiln.unreachable":
+      return "/monitoring/alerts?scope=kiln"
+    case "kiln.update-failed":
+      return platformAdmin || !content.resource
+        ? "/infra/updates"
+        : notificationResourceHref(content.resource)
+    case "kiln.backup-failed":
+      return `/backups/runs?status=failed${content.target === "kiln" ? "&kind=relay" : ""}`
+    case "kiln.backup-cleanup-failed":
+      return `/backups/runs?relay=${encodeURIComponent(content.resource.id)}`
+    case "schedule.failed":
+      return `/automations/history?schedule=${encodeURIComponent(content.scheduleId)}`
+    case "relay.offline":
+    case "relay.disk-low":
+    case "relay.memory-low":
+    case "instance.unhealthy":
+    case "instance.unreachable":
+      return notificationResourceHref(content.resource)
+    case "instance.deploy-failed":
+      return `${notificationResourceHref(content.resource)}/logs${content.resource.type === "instance" ? "" : "?stream=deployment"}`
+    case "instance.backup-failed":
+      return failedBackupsHref(content.resource)
     case "security.report":
       return securityReportHref(content.resources, platformAdmin)
     case "resource.migration":

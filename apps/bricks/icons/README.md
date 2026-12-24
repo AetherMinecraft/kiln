@@ -15,6 +15,7 @@ The Tailscale mark is from [Simple Icons](https://simpleicons.org) (CC0-1.0),
 Tailscale's trademark, used only to name it.
 The Beszel mark is from the [Beszel](https://github.com/henrygd/beszel)
 project (MIT), in one color.
+The Executor mark is adapted from its [favicon](https://executor.sh/favicon-192.png).
 
 The [Grafana](https://a-us.storyblok.com/f/1022730/24x24/3a62f7f3e2/icon-nav-grafana.svg),
 [Loki](https://a-us.storyblok.com/f/1022730/24x24/e041973a44/icon-nav-loki.svg)
@@ -28,3 +29,25 @@ transparent square canvases with Kiln's single-color treatment.
 
 New icons should use a square `viewBox`, reference `currentColor`, contain no
 background or text, and stay at or below 64 KiB.
+
+## Lucide
+
+The Rust, Valheim, ARK, Terraria, Hytale, Factorio, Satisfactory and Core Keeper
+marks use the axe, swords, bone, tree-pine, castle, cog, factory and gem icons
+from [Lucide](https://lucide.dev).
+
+ISC License
+
+Copyright (c) 2026 Lucide Icons and Contributors
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.

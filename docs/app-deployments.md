@@ -57,7 +57,9 @@ Containers carry the commit they were built from in `kiln.app.commit`.
 
 With **Deploy on push**, each new commit on the branch deploys. GitHub
 delivers pushes to Hearth when `KILN_URL` is public; otherwise Hearth checks
-the branch every minute. Pushes queue like any other ask (see
+the branch every minute. It also checks every such app's branch as it
+starts, so a push made while it was being replaced still deploys, and so does
+an app that was behind its branch for another reason. Pushes queue like any other ask (see
 [How deployments queue](#how-deployments-queue)), so the newest commit
 deploys once. A push or poll for the branch head the app last tried
 deploys nothing, so a failing commit isn't retried every minute, and a
@@ -184,6 +186,45 @@ A trusted push deploys the branch as it is, commits pushed before it by
 anyone included. A skipped commit is the app's head, so polling doesn't ask
 about it again; the next push asks afresh.
 
+## Registry logins
+
+An App pulls private images with the registry logins picked for it: whatever
+it deploys, its image, its Compose file's services, or its Dockerfile's `FROM`
+lines. **Infrastructure → Registries** saves logins. The form that creates an
+App picks them, and later its **Configure** dialog does, or **Registry logins**
+for an App that follows a Brick. The CLI does the same with `kiln registries`
+and `--registry-login`.
+
+- A login is for one registry host, such as `ghcr.io`, and names the Relays
+  whose Apps may use it. An App uses at most one login for each registry,
+  since Docker's config holds one. Different Apps can use different logins for
+  the same registry.
+- Typing an image from a registry that one saved login matches picks that
+  login. When several match, you choose.
+- A change applies on the App's next deployment. What's running stays.
+- A registry the App has no login for uses the Relay's own Docker config, if
+  one is mounted. Game servers and databases always use that. See
+  [Private registries](relay-runtime.md#private-registries).
+
+Who may use, change and delete a login is in
+[Access control](access-control.md#registry-logins).
+
+Hearth keeps each password encrypted with its instance secret, bound to that
+login and registry (`apps/web/src/effect/registry-logins.ts`), and never sends
+it to a browser or the CLI. It reads an App's logins as it sends a deployment
+or an image check, and they travel in the request's `registryLogins`. Like a
+GitHub checkout token, they aren't kept in the deployment's record, its
+workflow steps, or the Relay's journal. A deployment whose login can't be read
+fails and names the login, rather than reporting the image as missing.
+
+Deleting a login, or taking it from a Relay, stops the Apps there using it.
+They keep running but can't pull private images until another is picked. A copy
+or a move to another Relay takes the logins offered to that Relay's Apps, and
+leaves the rest.
+
+Logins that expire on their own, such as Amazon ECR's twelve-hour tokens, have
+to be saved again by hand.
+
 ## Image updates
 
 Every instance that runs an image by tag is checked for a newer one: an App
@@ -207,9 +248,9 @@ rolled back from again.
 
 When an app is running, a deployment starts its new containers beside the
 old ones. Each new container must stay up past a short settle and pass its
-Docker health check (the one its Brick's `ready` command gives it, its
-image's `HEALTHCHECK`, or Compose's `healthcheck`), within ten minutes. Only then does it take the app's name on its network, where
-bundled Traefik reaches it, and the old containers stop. If the new ones
+[health check](health.md) within ten minutes. Only then does it take the
+app's name on its network, where bundled Traefik reaches it, and the old
+containers stop. If the new ones
 fail, they're removed and the old ones keep serving. An external Traefik
 reads the containers' labels and leaves out those that aren't healthy yet.
 Without a health check, a container counts as ready once it settles, so
@@ -423,7 +464,8 @@ still waiting can be cancelled.
 
 The deployment holds the app's `#deploy` from its start until its Relay
 says the build ended, so the next waits its turn behind it. It starts only
-when its turn comes and its Relay is connected and not paused, with the
+when its turn comes and its Relay is connected, not paused and not
+[about to restart](versioning-and-updates.md#waiting-for-deployments), with the
 databases it keeps for the app handed over (an operation of its own,
 started then if it hasn't run). Until then it waits holding nothing, so
 what's asked meanwhile joins it, it can be cancelled, and a deletion of the
@@ -443,8 +485,11 @@ Hearth records a deployment as running before sending it to the Relay, and
 records the Relay's deployment ID once the Relay accepts it. A send that
 fails marks the record failed. Hearth follows the deployment there until it
 ends: a Relay that is offline or paused is checked again when it's back,
-and a deployment the Relay lost track of, because it restarted mid-way,
-ends as **Unknown**. A Hearth restart resumes a deployment's operation where
+and a deployment cut off because its Relay restarted mid-way ends as
+**Unknown**. Hearth then makes it again, once: the same ask, with its commit
+or digest, whoever asked checked again, unless something newer waits for the
+app by then. One that is cut off a second time stays as it is, since it may be
+what takes the Relay down. A Hearth restart resumes a deployment's operation where
 it left off; every minute Hearth also settles a running record that no
 operation follows. A poll that fails to prepare its ask is logged, not
 recorded. Each app keeps its 200 latest records.

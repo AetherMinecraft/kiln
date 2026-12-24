@@ -9,7 +9,7 @@ import {
   Radio,
 } from "lucide-react"
 
-import { backupTargetSupportsIncremental } from "@workspace/contracts"
+import { backupTargetSupportsIncremental } from "@workspace/contracts/backups"
 import { Button } from "@workspace/ui/components/button"
 import {
   Dialog,
@@ -103,10 +103,13 @@ interface BackupConfigurationFormProps {
 }
 
 export function BackupConfigurationDialog({
+  children,
   onOpenChange,
   open,
   ...form
 }: BackupConfigurationFormProps & {
+  /** A dialog that opens over this one, which then stays open beneath it. */
+  children?: React.ReactNode
   onOpenChange: (open: boolean) => void
   open: boolean
 }) {
@@ -126,6 +129,7 @@ export function BackupConfigurationDialog({
           {...form}
           onCancel={() => onOpenChange(false)}
         />
+        {children}
       </DialogContent>
     </Dialog>
   )
@@ -198,7 +202,11 @@ function BackupConfigurationForm({
     !showTargets ||
     chosen.some(
       // An App is backed up as its volumes.
-      ({ kind }) => kind === "app" || backupTargetSupportsIncremental(kind)
+      ({ kind }) =>
+        kind === "app" ||
+        (kind !== "relay" &&
+          kind !== "all" &&
+          backupTargetSupportsIncremental(kind))
     )
   // Kiln's own backup goes only where the platform keeps its own.
   const platformChosen = chosen.some(({ kind }) => kind === "platform")

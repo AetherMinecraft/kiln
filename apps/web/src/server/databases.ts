@@ -3,8 +3,6 @@ import { randomBytes } from "node:crypto"
 import { createServerFn } from "@tanstack/react-start"
 import {
   databaseConnectionMemberSchema,
-  brickSourceSchema,
-  brickVariableValuesSchema,
   databaseMutateInputSchema,
   databaseMutateResultSchema,
   databaseOverviewSchema,
@@ -13,8 +11,6 @@ import {
   databaseRowsInputSchema,
   databaseRowsSchema,
   databaseIdSchema,
-  newDatabaseNamesShape,
-  relayDatabaseNameSchema,
   relayIdSchema,
   relayInstanceWebRouteInputSchema,
   relayDatabaseContainerSchema,
@@ -40,6 +36,7 @@ import {
   updateDatabaseName,
 } from "@/server/database-public.server"
 import { createDatabaseFor } from "@/server/database-create.server"
+import { createDatabaseInputSchema } from "@/server/database-inputs.server"
 import {
   changeDatabaseData,
   readDatabaseData,
@@ -60,15 +57,6 @@ import {
   requiredRelay,
 } from "@/server/managed-database-access"
 
-export const createDatabaseInputSchema = z.strictObject({
-  ...newDatabaseNamesShape,
-  brick: brickSourceSchema,
-  variables: brickVariableValuesSchema.optional(),
-  // The same for every try of one create, so a retry gets the same ID.
-  idempotencyKey: z.uuid(),
-  name: relayDatabaseNameSchema,
-  relayId: relayIdSchema,
-})
 const databaseInputSchema = z.strictObject({
   databaseId: databaseIdSchema,
   relayId: relayIdSchema,

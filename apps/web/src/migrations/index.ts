@@ -116,6 +116,33 @@ import { appStorage } from "./0114_app_storage"
 import { destinationScopes } from "./0115_destination_scopes"
 import { configurationHistory } from "./0116_configuration_history"
 import { appSourceBaseline } from "./0117_app_source_baseline"
+import { sharedVariables } from "./0118_shared_variables"
+import { appVariables } from "./0119_app_variables"
+import { fixedAppValues } from "./0120_fixed_app_values"
+import { instanceAliases } from "./0121_instance_aliases"
+import { variableNotes } from "./0122_variable_notes"
+import { tags } from "./0123_tags"
+import { hearthHttps } from "./0126_hearth_https"
+import { hearthSchedules } from "./0127_hearth_schedules"
+import { scheduleNodes } from "./0128_schedule_nodes"
+import { scheduleAllInstances } from "./0129_schedule_all_instances"
+import { defaultTagSchedules } from "./0130_default_tag_schedules"
+import { tagBackupPolicies } from "./0131_tag_backup_policies"
+import { securityPolicies } from "./0132_security_policies"
+import { cliCreators } from "./0133_cli_creators"
+import { policyDefaults } from "./0134_policy_defaults"
+import { policyExamples } from "./0135_policy_examples"
+import { relayRoutes } from "./0138_relay_routes"
+import { backupSchedule } from "./0139_backup_schedule"
+import { alerts } from "./0140_alerts"
+import { uptime } from "./0141_uptime"
+import { registryLogins } from "./0142_registry_logins"
+import { logDrain } from "./0143_log_drain"
+import { alertChannels } from "./0144_alert_channels"
+import { relayControlFallback } from "./0137_relay_control_fallback"
+import { policyDailyBackups } from "./0136_policy_daily_backups"
+import { tunnelHttps } from "@/migrations/0125_tunnel_https"
+import { tagTargets } from "./0124_tag_targets"
 
 // Append new migrations with the next id. Never edit or reorder applied ones.
 export const migrations: ReadonlyArray<Migration> = [
@@ -234,4 +261,31 @@ export const migrations: ReadonlyArray<Migration> = [
   destinationScopes,
   configurationHistory,
   appSourceBaseline,
+  sharedVariables,
+  appVariables,
+  fixedAppValues,
+  instanceAliases,
+  variableNotes,
+  tags,
+  tagTargets,
+  tunnelHttps,
+  hearthHttps,
+  hearthSchedules,
+  scheduleNodes,
+  scheduleAllInstances,
+  defaultTagSchedules,
+  tagBackupPolicies,
+  securityPolicies,
+  cliCreators,
+  policyDefaults,
+  policyExamples,
+  policyDailyBackups,
+  relayControlFallback,
+  relayRoutes,
+  backupSchedule,
+  alerts,
+  uptime,
+  registryLogins,
+  logDrain,
+  alertChannels,
 ]

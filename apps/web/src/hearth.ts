@@ -38,19 +38,45 @@ import {
   startAppDeploymentPolling,
   stopAppDeploymentPolling,
 } from "./lib/app-deployments.server"
+import { startGitHubWebhooks } from "./lib/github-webhooks.server"
 import { resumeTunnelDeletion } from "./lib/tunnel-deletion.server"
 import { reconcileResourceDeletions } from "./lib/resource-deletion.server"
-import {
-  startInstanceUpdateChecks,
-  stopInstanceUpdateChecks,
-} from "./lib/instance-updates.server"
 import {
   startIconDetection,
   stopIconDetection,
 } from "./lib/icon-detection.server"
+import {
+  failedBackupsSource,
+  failedDeploymentsSource,
+  instanceHealthSource,
+  unreachableAppsSource,
+} from "./alerts/instance-sources.server"
+import {
+  failedKilnBackupsSource,
+  failedUpdatesSource,
+  lowHostResourcesSource,
+  offlineRelaysSource,
+  stuckBackupDeletesSource,
+} from "./alerts/kiln-sources.server"
+import { failedSchedulesSource } from "./alerts/schedule-sources.server"
+import {
+  holdKilnWatch,
+  startKilnWatch,
+  unreachableKilnSource,
+} from "./server/kiln-watch.server"
+import { startLogDrain } from "./server/log-drain.server"
+import { startUptimeChecks } from "./uptime/worker.server"
+import { startHeartbeat } from "./alerts/heartbeat.server"
+import { startAlertDeliveries } from "./alerts/channels/worker.server"
+import { startAlerts } from "./alerts/worker.server"
 import { startDiskLimitWarnings } from "./lib/disk-limit-warnings.server"
 import { startNotificationPushes } from "./lib/notification-pushes.server"
 import { startDnsWorker } from "./lib/dns-worker.server"
+import {
+  interruptHearthSchedules,
+  startHearthSchedules,
+} from "./server/hearth-schedules.server"
+import { startSystemSchedules } from "./server/system-schedules.server"
 import { startOperationsEngine } from "./operations/startup"
 import {
   startBackupMaintenance,
@@ -82,6 +108,7 @@ import { startRelayMetrics, stopRelayMetrics } from "./lib/relay-metrics"
 import { relayPassthroughUsages } from "./lib/relay-passthrough-limits.server"
 import { realtimeSubscriptions } from "./lib/realtime-source.server"
 import { requestRateLimitKeys } from "./lib/request-rate-limit"
+import { withSecurityHeaders } from "./lib/security-headers"
 import { brickIconsCached } from "./lib/brick-catalog-source.server"
 import { waitingRelayTunnels } from "./lib/relay-tunnel.server"
 import { stopScheduleDeliveries } from "./server/schedule-deployment.server"
@@ -102,7 +129,6 @@ forkPromise(
 startInstanceDirectorySync()
 startGitHubSyncPolling()
 startAppDeploymentPolling()
-startInstanceUpdateChecks()
 startIconDetection()
 startSecurityScans()
 startRelayMetrics(relayConnectionsCapacity, relayPassthroughUsages)
@@ -213,10 +239,32 @@ forkAppEffect(
 )
 startKilnUpdateNotifications()
 startDiskLimitWarnings()
+startAlerts([
+  instanceHealthSource,
+  failedDeploymentsSource,
+  failedBackupsSource,
+  unreachableAppsSource,
+  failedSchedulesSource,
+  offlineRelaysSource,
+  lowHostResourcesSource,
+  failedUpdatesSource,
+  failedKilnBackupsSource,
+  stuckBackupDeletesSource,
+  unreachableKilnSource,
+])
+startHeartbeat()
+startAlertDeliveries()
+startUptimeChecks()
+startLogDrain()
+startKilnWatch()
 startNotificationPushes()
 startBackupMaintenance()
 startDnsWorker()
+await runAppEffect("schedules.startup", interruptHearthSchedules())
 startOperationsEngine()
+startGitHubWebhooks()
+startHearthSchedules()
+startSystemSchedules()
 // After the lanes close for startup, so what it queues waits behind the
 // operations a previous Hearth left running.
 forkPromise(wakePendingAuthorizationDelivery, (cause) => {
@@ -241,6 +289,9 @@ export function handleUpgrade(
   )
 }
 
+/** What's done while Hearth still serves, once it's told to stop. */
+export const prepareShutdown = holdKilnWatch
+
 let shutdownPromise: Promise<void> | undefined
 
 export function shutdownHearth(): Promise<void> {
@@ -249,7 +300,6 @@ export function shutdownHearth(): Promise<void> {
     stopInstanceDirectorySync(),
     stopGitHubSyncPolling(),
     stopAppDeploymentPolling(),
-    stopInstanceUpdateChecks(),
     stopIconDetection(),
     stopBackupMaintenance(),
     stopPollingWorkers(),
@@ -265,7 +315,7 @@ export function shutdownHearth(): Promise<void> {
 }
 
 export default createServerEntry({
-  fetch(request: Request) {
-    return handleStartRequest(request)
+  async fetch(request: Request) {
+    return withSecurityHeaders(request, await handleStartRequest(request))
   },
 })

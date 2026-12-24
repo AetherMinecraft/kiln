@@ -127,10 +127,90 @@ Create tasks have a bounded runtime. Relay cancels and aborts a backup after
 `KILN_BACKUP_TIMEOUT` minutes; the default is `60`. The timeout starts when the
 worker claims the task, so time spent queued does not consume its runtime.
 
+Time spent queued has no bound: a backup waits for its Relay however long that
+is away. So a person can cancel one whether or not its Relay can be reached.
+When the Relay can't be asked, or says it never received the create, the
+cancel is recorded in Hearth (`cancelCreateInHearthEffect`) and the create is
+never sent. A Relay that has it after all, sent before it went away, is told
+to stop it on the next pass (`createsToStopEffect`); one that had already
+finished it reports so, and the backup is kept, since its data is there and
+whole.
+
+Reserving a backup locks its target's `backup_policy` row, so reservations of
+one target line up behind each other for the few milliseconds each takes.
+Take that lock with `lockBackupPolicy`, before any other: `INSERT IGNORE` or a
+plain read first would let two hold it shared, each waiting for the other to
+let go, and the database would end one. `hearth.database.deadlocks`, by
+`db.operation`, counts any it ends.
+
+### Backups that overlap
+
+Two backups are the same when they take the same target, the same way (full or
+incremental, live or stopped) and to the same destinations. One is enough, so
+one waiting is shared rather than made twice:
+
+| The same backup is | Asked for by a person | Due on a schedule |
+| --- | --- | --- |
+| Waiting to start | Given that one | Waits for that one |
+| Running | Asked first: back up after it, or cancel it and start theirs | Waits for that one if it started once the step was due; otherwise takes its own after it |
+
+A different backup of the same target runs after the one running. Nothing
+marks a target as busy: it is while it has a create queued or running, so a
+backup that breaks leaves nothing to clear.
+
+Whoever makes a backup decides which one is shared. Hearth makes a person's,
+and a schedule's full ones to a bucket, and looks in its catalog with the
+target's policy row locked (`apps/web/src/effect/backup-overlaps.ts`), so of
+two asked for at once, one is made. A Relay makes the rest of its schedules',
+and looks in its journal (`apps/relay/src/backup-sharing.ts`). It also checks
+what Hearth gives a schedule to share: one that had started before the step
+was due, was cancelled, or never arrives won't do, and it asks for the step's
+own instead. See [Schedules](schedules.md#how-an-occurrence-runs).
+
+When a Relay first started a backup is kept while it waits again, as after a
+restart. Such a backup may keep the snapshot it had already taken, so it's as
+old as that and isn't one that waits to start.
+
+Someone who starts theirs instead has it made first. The running one is
+cancelled only once the Relay itself has said it has theirs, so neither a
+refusal nor a Relay that's away costs them both.
+
+A person is given, or told of, only a backup that would do for the one they
+asked for. When Hearth can't be sure, it makes another:
+
+- One being deleted won't be kept.
+- One Hearth made leaves out what the target's settings said then. One from
+  before those last changed (`backup_policy.updated_at`) may leave out
+  something else.
+- One Hearth last knew to be waiting may have started, or finished, long ago.
+  So where there is one to share, Hearth first asks its Relay, for up to five
+  seconds, and shares only one the Relay says still waits, or one that came
+  after they asked.
+- One they can't see on the Backups page is never named to them
+  (`visibleBackupsSql`).
+
+A Relay makes its schedules' backups itself and Hearth hears of them when it
+next asks. So when Hearth knows of no such backup running, it asks the Relay
+before it says so, for up to two seconds (`hearOfBackupsEffect`). When the
+Relay doesn't answer, or a person and a schedule ask in the same moment, two
+may be made, which run one after the other.
+
+A backup before a restore or a deletion is never shared, since it has to hold
+what was there at that moment. The backups of a stopped batch are shared, or
+offered to be cancelled, only when another batch of the Relay takes exactly
+the same ones, since they agree with each other only within one stopped
+window. A backup the Relay makes for a schedule leaves nothing out, so where
+the target has exclusions, a person's is a different backup.
+
 ## Catalog and policy
 
 A backup records its Relay, target kind and ID, artifact kind, reason, storage
 destination, byte size, SHA-256 digest, warnings, and lifecycle timestamps.
+It also records where it came from: the schedule that took it
+(`schedule_id`), which a Relay names in the `catalog` of a backup it made on
+its own, or the person who asked for it (`created_by`). The Backups page and
+`kiln backups list` name them; a schedule's backup from before Kiln kept
+which says only that it was scheduled.
 Backup tasks separately record create, restore, and delete execution. This
 keeps a successful artifact available while a later restore attempt is running
 or has failed.
@@ -439,7 +519,7 @@ and backups run meanwhile. Until then it makes no bundle. Format 1, from before,
 holds only the dump, and restores into the Kiln it came from.
 
 The record also holds the settings a platform Relay passes on to Hearth, such
-as email (`RESEND_*`), signup and telemetry settings: those the Relay's own
+as email (`RESEND_*`, `SMTP_*`), signup and telemetry settings: those the Relay's own
 container had, or, for a Kiln the Relay didn't install, those Hearth's container
 had when it last proved itself (a record a Relay saved before it kept them has
 none). A running Relay passes on its own container's settings in their place,
@@ -477,7 +557,7 @@ one (`warnOfOverdueKilnBackups`, in the maintenance sweep).
 
 Restoring Kiln stops Hearth (see below). Its Restore has the Relay beside it do
 that, so a platform administrator can restore Kiln from its backups, and undo it
-from Kiln's Info page.
+from Kiln's System page.
 
 ## Scheduled backups
 
@@ -754,7 +834,7 @@ catalog while Hearth is serving requests cannot be made transactionally safe.
 From the panel (`relay.platform.action`'s `restore`), only the Hearth that runs
 beside the Relay may ask. The Relay checks the backup before it answers, then
 stops Hearth, restores, and starts it again; a restore that fails puts back what
-was there first, and Kiln's Info page says why.
+was there first, and Kiln's System page says why.
 One command does it, on the machine that has Kiln or on a new one, however Kiln
 was installed (see [Self-hosting](self-hosting.md#recovery)):
 
@@ -1045,7 +1125,7 @@ the Backups page does. It backs up a volume, and an App as each volume it
 uses, through the same run, deciding an App's volumes as its scheduled
 backup does and refusing one while a volume it mounts is missing. See
 [the CLI's README](../apps/cli/README.md) and
-[its agent skill](../.agents/skills/kiln-cli/SKILL.md#backups) for usage.
+[its agent skill](../.agents/skills/kiln-cli/references/backups.md) for usage.
 
 ## Incremental snapshots
 
@@ -1192,7 +1272,9 @@ minutes and are swept on Relay startup, as is a folder a stopped Relay left.
 Delete runs `restic forget` for the cataloged snapshot, or — when a failed
 create never recorded a snapshot ID — forgets snapshots tagged
 `task:<createTaskId>`. A missing snapshot, or a repository that's gone, is
-treated as a successful forget, and the latter queues no prune.
+treated as a successful forget, and the latter queues no prune. A snapshot is
+missing when the repository's own list leaves it out, not by how restic words
+its failure, which changes between releases.
 The delete completes once the snapshot is forgotten, and in the same journal
 transaction Relay queues an internal `prune` task that Hearth never lists,
 unless one for that repository is already waiting. A prune waits while
@@ -1262,3 +1344,29 @@ the maintainers' tailnet; see
 [Tailnet S3](development.md#tailnet-s3) for it, and for running your own.
 
 Ceph RGW works through the S3-compatible destination.
+
+## Tag retention
+
+In Backups → Settings a platform administrator can select a tag in the same
+picker as an instance. Each tag can set count, size and age defaults and
+platform ceilings. The Allow backups switch controls admission. Save with all
+limits blank and backups allowed to remove the rule.
+
+A game server or database inherits the largest specified tag default in each
+blank field. An explicit target value overrides that default. All platform
+ceilings apply, so the smallest specified ceiling in each field wins. Manual
+and scheduled backup admission use the same limits as cleanup. Count and size
+are per target, newest first. Each incremental snapshot counts at its full
+logical size. The size limit also caps a single new backup. Existing backups
+do not reduce the allowance for a new one. The newest backup and final-deletion backups
+still survive cleanup. A tag on an individual backup affects only that backup
+at cleanup, ranked among its target’s backups. App volumes can be shared, so
+configure each volume or tag individual backups.
+
+Migration 131 seeds count 30, 100 GiB and age 30 days on existing starter
+backup tags without a policy, identified by the schedule IDs recorded during
+setup. These limits may expire existing manual and scheduled backups.
+Kiln switches untouched starter schedules that are still waiting for their
+first target to incremental local backups. Existing
+minimum-age protections remain in force until an administrator explicitly
+replaces or removes them. Platform ceilings still apply to those protections.

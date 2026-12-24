@@ -1,6 +1,8 @@
 import type { RowDataPacket } from "mysql2/promise"
 import { Clock, Effect, Option, Schema } from "effect"
 
+import type { Address } from "@/effect/addresses"
+import { listCloudflareZonesEffect } from "@/effect/cloudflare-api"
 import { Database } from "@/effect/database"
 import {
   CredentialError,
@@ -8,7 +10,10 @@ import {
   ResourceNotFoundError,
 } from "@/effect/errors"
 import { databaseTable } from "@/lib/database-config"
-import { domainBlacklistPatternsSchema } from "@/lib/domain-schemas"
+import {
+  domainBlacklistPatternsSchema,
+  type CloudflareZone,
+} from "@/lib/domain-schemas"
 import { betterAuthSecrets } from "@/lib/environment"
 
 import { decryptWithKeyring, encryptWithKeyring } from "../../keyring.mjs"
@@ -19,8 +24,22 @@ const CLOUDFLARE_API_TOKEN_PURPOSE = "kiln-cloudflare-api-token"
 const decodeJsonString = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Unknown)
 )
+const zoneFields = {
+  name: Schema.String,
+  account: Schema.optionalKey(
+    Schema.Struct({
+      id: Schema.String,
+      name: Schema.optionalKey(Schema.String),
+    })
+  ),
+}
 const ZonesSchema = Schema.Array(
-  Schema.Struct({ id: Schema.String, name: Schema.String })
+  Schema.Union([
+    Schema.Struct({ id: Schema.String, ...zoneFields }),
+    // Kept only for matching existing addresses during a reconnect. No
+    // "id" key, so a new reservation can't use it as an accessible zone.
+    Schema.Struct({ previousId: Schema.String, ...zoneFields }),
+  ])
 )
 
 /**
@@ -44,11 +63,6 @@ export interface ManagedDomain {
   zoneName: string
 }
 
-export interface DomainZone {
-  id: string
-  name: string
-}
-
 /** A Cloudflare API token someone, or the platform, connected. */
 export interface DomainConnection {
   /**
@@ -66,7 +80,9 @@ export interface DomainConnection {
   ownerId: string | null
   provider: "cloudflare"
   /** The zones its token reached when last checked, by name. */
-  zones: Array<DomainZone>
+  zones: Array<CloudflareZone>
+  /** Missing from the last background check but still used by an address. */
+  previousZones: Array<CloudflareZone>
 }
 
 export interface DomainConnectionCredential extends DomainConnection {
@@ -97,11 +113,30 @@ interface DomainZoneRow extends RowDataPacket {
 
 const connectionColumns = `id, provider, owner_id, name, api_token_ciphertext,
        blacklist_patterns, zones, last_verified_at, last_error`
-const domainZoneSelect = `SELECT zone.domain, zone.integration_id, zone.zone_id,
-       zone.zone_name, zone.is_default, zone.enabled, connection.owner_id
-  FROM ${databaseTable("domain")} zone
+const domainZoneFrom = `FROM ${databaseTable("domain")} zone
   JOIN ${databaseTable("domain_integration")} connection
     ON connection.id = zone.integration_id`
+const domainZoneSelect = `SELECT zone.domain, zone.integration_id, zone.zone_id,
+       zone.zone_name, zone.is_default, zone.enabled, connection.owner_id
+  ${domainZoneFrom}`
+
+/** Personal connections in picker order, then the shared domains. */
+export const listRouteDomainSuffixesEffect = Effect.fn("domains.routeSuffixes")(
+  function* (userId: string) {
+    const database = yield* Database
+    const rows = yield* database.queryRows<RowDataPacket & { domain: string }>(
+      "domains.routeSuffixes",
+      `SELECT zone.domain ${domainZoneFrom}
+       WHERE zone.enabled = TRUE AND (connection.owner_id = ? OR connection.owner_id IS NULL)
+       ORDER BY connection.owner_id IS NULL,
+                IF(connection.owner_id IS NULL, NULL, connection.created_at),
+                IF(connection.owner_id IS NULL, NULL, connection.id),
+                zone.is_default DESC, zone.domain`,
+      [userId]
+    )
+    return rows.map(({ domain }) => domain)
+  }
+)
 
 /**
  * Connections, each with its vanity domains: the platform's (`null`) and
@@ -237,10 +272,19 @@ export const saveDomainConnectionEffect = Effect.fn("domains.connection.save")(
     id: string
     /** A new connection; an existing ID fails rather than taking it over. */
     insert: boolean
+    previousVerification: number | null
+    replacements: ReadonlyMap<string, string>
+    moving: ReadonlyArray<
+      Address & {
+        destination: string
+        copyId: string | null
+        srvCopyId: string | null
+      }
+    >
     name: string
     ownerId: string | null
     /** Zones the token can manage; kept domains must be among them. */
-    zones: ReadonlyArray<DomainZone>
+    zones: ReadonlyArray<CloudflareZone>
   }) {
     const database = yield* Database
     const ciphertext =
@@ -285,7 +329,7 @@ export const saveDomainConnectionEffect = Effect.fn("domains.connection.save")(
                     last_verified_at = ?,
                     last_error = NULL,
                     updated_at = ?
-              WHERE id = ? AND owner_id <=> ?`,
+              WHERE id = ? AND owner_id <=> ? AND last_verified_at <=> ?`,
             [
               input.name,
               ciphertext,
@@ -295,12 +339,13 @@ export const saveDomainConnectionEffect = Effect.fn("domains.connection.save")(
               now,
               input.id,
               input.ownerId,
+              input.previousVerification,
             ]
           )
           if (result.affectedRows === 0) {
-            return yield* ResourceNotFoundError.make({
-              message: "That Cloudflare connection was removed",
-              resource: "cloudflare_connection",
+            return yield* DomainConfigurationError.make({
+              message:
+                "That Cloudflare connection changed. Refresh and try again",
             })
           }
         }
@@ -354,22 +399,62 @@ export const saveDomainConnectionEffect = Effect.fn("domains.connection.save")(
             LOCK IN SHARE MODE`,
           [input.id]
         )
-        // The web records it keeps stay reachable, to repoint or delete.
-        const webRecords = yield* transaction.queryRows<
+        // Record IDs belong to the old zone. The DNS worker recovers
+        // marked copies by address ID or creates missing records. Keep
+        // claims, primary addresses, proxy settings and unfinished work.
+        for (const row of input.moving) {
+          yield* transaction.execute(
+            `UPDATE ${databaseTable("instance_address")}
+                SET zone_id = ?, record_id = ?, record_type = ?,
+                    srv_record_id = ?, existing_record_id = NULL,
+                    existing_record_type = NULL, existing_record_content = NULL,
+                    existing_record_proxied = NULL, attempts = 0,
+                    next_attempt_at = NULL, last_error = NULL, updated_at = ?,
+                    status = IF(status = 'removing', 'removing', 'pending')
+              WHERE id = ? AND integration_id = ? AND zone_id = ?
+                AND relay_id = ? AND resource_type = ? AND resource_id = ?
+                AND hostname = ? AND record_id <=> ? AND srv_record_id <=> ?
+                AND status = ? AND target <=> ? AND public_port <=> ? AND proxied = ?`,
+            [
+              row.destination,
+              row.copyId,
+              row.copyId ? row.recordType : null,
+              row.srvCopyId,
+              now,
+              row.id,
+              input.id,
+              row.zoneId,
+              row.relayId,
+              row.resourceType,
+              row.resourceId,
+              row.hostname,
+              row.recordId,
+              row.srvRecordId,
+              row.status,
+              row.target,
+              row.publicPort,
+              row.proxied,
+            ]
+          )
+        }
+        // A reservation or a move to another resource since discovery
+        // may have left a row outside the DNS lanes held by this save.
+        const records = yield* transaction.queryRows<
           RowDataPacket & { hostname: string; zone_id: string }
         >(
           `SELECT hostname, zone_id FROM ${databaseTable("instance_address")}
-            WHERE integration_id = ? AND ${webHostnameRows}
-              AND zone_id IS NOT NULL
+            WHERE integration_id = ? AND zone_id IS NOT NULL
             LOCK IN SHARE MODE`,
           [input.id]
         )
-        const stranded = webRecords.find(
+        const stranded = records.find(
           (row) => !reachableZoneIds.has(row.zone_id)
         )
         if (stranded) {
           return yield* DomainConfigurationError.make({
-            message: `This token can't manage ${stranded.hostname}, which Kiln keeps a DNS record for. Use a token that can, or remove its web route first.`,
+            message: input.replacements.has(stranded.zone_id)
+              ? `${stranded.hostname} changed. Refresh and try again`
+              : `This token can't manage ${stranded.hostname}, which Kiln keeps a DNS record for. Use a token that can, or remove the address first.`,
           })
         }
         const usage = new Map<string, number>()
@@ -384,21 +469,22 @@ export const saveDomainConnectionEffect = Effect.fn("domains.connection.save")(
           const total = usage.get(row.domain) ?? 0
           if (total === 0) continue
           const count = `${total} game server ${total === 1 ? "domain" : "domains"}`
+          const zoneId = input.replacements.get(row.zone_id) ?? row.zone_id
           const next = requested.get(row.domain)
           if (next) {
-            if (next.zoneId !== row.zone_id) {
+            if (next.zoneId !== zoneId) {
               return yield* DomainConfigurationError.make({
                 message: `Delete the ${count} on ${row.domain} before moving it to another zone`,
               })
             }
             continue
           }
-          if (!reachableZoneIds.has(row.zone_id)) {
+          if (!reachableZoneIds.has(zoneId)) {
             return yield* DomainConfigurationError.make({
               message: `This token can't manage ${row.domain}, which still has ${count}. Use a token that can, or delete them first.`,
             })
           }
-          if (requestedZones.has(row.zone_id)) {
+          if (requestedZones.has(zoneId)) {
             return yield* DomainConfigurationError.make({
               message: `Delete the ${count} on ${row.domain} before using another domain in its zone`,
             })
@@ -407,7 +493,7 @@ export const saveDomainConnectionEffect = Effect.fn("domains.connection.save")(
             domain: row.domain,
             enabled: false,
             isDefault: false,
-            zoneId: row.zone_id,
+            zoneId,
             zoneName: row.zone_name,
           })
         }
@@ -450,19 +536,56 @@ export const saveDomainConnectionEffect = Effect.fn("domains.connection.save")(
   }
 )
 
-/** Remembers the zones a connection's token reaches now. */
-export const updateDomainConnectionZonesEffect = Effect.fn(
-  "domains.connection.updateZones"
-)(function* (id: string, zones: ReadonlyArray<DomainZone>) {
+// An incidental lookup mustn't overwrite a newer save or forget the
+// original zone name a web-only address will need on a transfer.
+export const refreshDomainConnectionZonesEffect = Effect.fn(
+  "domains.connection.refreshZones"
+)(function* (connection: DomainConnection) {
+  const { apiToken } = yield* loadDomainConnectionCredentialEffect(
+    connection.id
+  )
+  const zones = yield* listCloudflareZonesEffect(apiToken)
   const database = yield* Database
   const now = yield* Clock.currentTimeMillis
-  yield* database.execute(
-    "domains.connection.updateZones",
-    `UPDATE ${databaseTable("domain_integration")}
-        SET zones = ?, last_verified_at = ?, last_error = NULL, updated_at = ?
-      WHERE id = ?`,
-    [JSON.stringify(zones), now, now, id]
+  const reachable = new Set(zones.map((zone) => zone.id))
+  const lost = [...connection.zones, ...connection.previousZones].filter(
+    (zone) => !reachable.has(zone.id)
   )
+  yield* database.transaction("domains.connection.updateZones", (transaction) =>
+    Effect.gen(function* () {
+      // Hold the integration against reservations until the new list is
+      // stored. Only a connection save can move a claimed name to a new ID.
+      const current = yield* transaction.queryRows<RowDataPacket>(
+        `SELECT 1 FROM ${databaseTable("domain_integration")}
+          WHERE id = ? AND last_verified_at <=> ? FOR UPDATE`,
+        [
+          connection.id,
+          connection.lastVerifiedAt
+            ? Date.parse(connection.lastVerifiedAt)
+            : null,
+        ]
+      )
+      if (!current.length) return
+      const references = lost.length
+        ? yield* transaction.queryRows<RowDataPacket & { zone_id: string }>(
+            `SELECT DISTINCT zone_id FROM ${databaseTable("instance_address")}
+          WHERE integration_id = ? AND zone_id IS NOT NULL`,
+            [connection.id]
+          )
+        : []
+      const used = new Set(references.map((row) => row.zone_id))
+      const previous = lost
+        .filter((zone) => used.has(zone.id))
+        .map(({ id, ...zone }) => ({ previousId: id, ...zone }))
+      yield* transaction.execute(
+        `UPDATE ${databaseTable("domain_integration")}
+            SET zones = ?, last_verified_at = ?, last_error = NULL, updated_at = ?
+          WHERE id = ?`,
+        [JSON.stringify([...zones, ...previous]), now, now, connection.id]
+      )
+    })
+  )
+  return { ...connection, zones }
 })
 
 /**
@@ -621,6 +744,7 @@ function publicConnection(
   row: DomainConnectionRow,
   zones: ReadonlyArray<DomainZoneRow>
 ): DomainConnection {
+  const cache = parseZones(row.zones)
   return {
     blacklistPatterns: parseBlacklistPatterns(row.blacklist_patterns),
     domains: zones
@@ -632,7 +756,12 @@ function publicConnection(
     name: row.name,
     ownerId: row.owner_id,
     provider: row.provider,
-    zones: parseZones(row.zones),
+    zones: cache.flatMap((zone) => ("id" in zone ? [zone] : [])),
+    previousZones: cache.flatMap((zone) => {
+      if (!("previousId" in zone)) return []
+      const { previousId, ...fields } = zone
+      return [{ id: previousId, ...fields }]
+    }),
   }
 }
 
@@ -648,10 +777,9 @@ function managedDomain(zone: DomainZoneRow): ManagedDomain {
   }
 }
 
-function parseZones(value: unknown): Array<DomainZone> {
+function parseZones(value: unknown) {
   return Schema.decodeUnknownOption(ZonesSchema)(decodeJson(value)).pipe(
-    Option.map((zones) => zones.map((zone) => ({ ...zone }))),
-    Option.getOrElse((): Array<DomainZone> => [])
+    Option.getOrElse(() => [])
   )
 }
 
@@ -845,8 +973,8 @@ export const tunnelDomainConflictEffect = Effect.fn("domains.tunnelConflict")(
     for (const domain of domains) {
       for (const row of rows) {
         if (row.provider === "tunnel") {
-          if (row.tunnel_id !== tunnelId && row.domain === domain) {
-            return `.${domain} is already a domain in Kiln`
+          if (row.tunnel_id !== tunnelId && overlaps(domain, row.domain)) {
+            return `.${domain} overlaps another tunnel domain in Kiln`
           }
           continue
         }

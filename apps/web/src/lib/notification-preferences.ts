@@ -1,5 +1,6 @@
 import { Predicate } from "effect"
-import { INSTANCE_ID_SOURCE, scopeTypeSchema } from "@workspace/contracts"
+import { INSTANCE_ID_SOURCE } from "@workspace/contracts/instance-id"
+import { scopeTypeSchema } from "@workspace/contracts/instance-kind"
 import { z } from "zod"
 
 import {
@@ -14,11 +15,12 @@ import {
 } from "@/lib/security"
 
 // What each user hears about, and how: per kind, whether it reaches the inbox
-// and whether it's pushed to their devices, and whether a push waits to see
-// if they're already looking at Kiln. Stored as one JSON setting per user, so
+// and whether it's pushed to their devices or emailed, and whether a push waits
+// to see if they're already looking at Kiln. Stored as one JSON setting per user, so
 // a kind this version doesn't know keeps its stored choice.
 
 export interface NotificationKindPreference {
+  email: boolean
   inbox: boolean
   push: boolean
 }
@@ -39,19 +41,40 @@ export const notificationScopeLabels = {
 
 /** What a person can turn off about one resource, by what it can send. */
 export const resourceNotificationKinds = {
-  app: ["app.deployed", "instance.image-update", "security.report"],
+  app: [
+    "instance.unhealthy",
+    "instance.unreachable",
+    "app.deployed",
+    "instance.backup-failed",
+    "instance.image-update",
+    "security.report",
+  ],
   database: [
+    "instance.unhealthy",
+    "instance.deploy-failed",
+    "instance.backup-failed",
     "resource.disk-limit",
     "instance.image-update",
     "instance.brick-update",
     "security.report",
   ],
   instance: [
+    "instance.unhealthy",
+    "instance.deploy-failed",
+    "instance.backup-failed",
     "instance.image-update",
     "instance.brick-update",
     "security.report",
   ],
-  relay: ["kiln.updated", "security.report"],
+  relay: [
+    "relay.offline",
+    "relay.disk-low",
+    "relay.memory-low",
+    "kiln.updated",
+    "kiln.update-failed",
+    "kiln.backup-cleanup-failed",
+    "security.report",
+  ],
 } as const satisfies Record<
   NotificationResource["type"],
   ReadonlyArray<NotificationKind>
@@ -88,6 +111,7 @@ export interface NotificationPreferences {
 export const notificationChannels = [
   { key: "inbox", label: "In Kiln" },
   { key: "push", label: "Push" },
+  { key: "email", label: "Email" },
 ] as const satisfies ReadonlyArray<{
   key: keyof NotificationKindPreference
   label: string
@@ -99,9 +123,34 @@ export const notificationPreferenceGroups = [
     id: "instances",
     kinds: [
       {
+        description: "An instance is down or fails its health check.",
+        kind: "instance.unhealthy",
+        label: "Health",
+      },
+      {
+        description: "An App's visitors can't reach it.",
+        kind: "instance.unreachable",
+        label: "Uptime",
+      },
+      {
         description: "Someone else or Kiln deployed an App.",
         kind: "app.deployed",
         label: "Deployments",
+      },
+      {
+        description: "A game server or database couldn't be deployed.",
+        kind: "instance.deploy-failed",
+        label: "Failed deployments",
+      },
+      {
+        description: "An instance's backup, or a copy of it, failed.",
+        kind: "instance.backup-failed",
+        label: "Failed backups",
+      },
+      {
+        description: "A schedule, or one of its actions, failed.",
+        kind: "schedule.failed",
+        label: "Failed schedules",
       },
       {
         description: "An instance's image has a newer version.",
@@ -136,9 +185,11 @@ export const notificationPreferenceGroups = [
   {
     id: "access",
     kinds: [
-      // Invitations wait in the inbox for an answer, so they always arrive.
+      // Invitations wait in the inbox for an answer, so they always arrive,
+      // and each has an email of its own, with a link that accepts it.
       {
         description: "Someone invited you to an instance.",
+        hasOwnEmail: true,
         inboxRequired: true,
         kind: "access.invited",
         label: "Invitations",
@@ -154,6 +205,43 @@ export const notificationPreferenceGroups = [
   {
     id: "kiln",
     kinds: [
+      {
+        adminOnly: true,
+        description: "Kiln stopped working, or people can't reach it.",
+        kind: "kiln.unreachable",
+        label: "Kiln down",
+      },
+      {
+        description: "Hearth can't reach a Relay.",
+        kind: "relay.offline",
+        label: "Relay offline",
+      },
+      {
+        description: "A Relay's host is running out of disk space.",
+        kind: "relay.disk-low",
+        label: "Low disk space",
+      },
+      {
+        description: "A Relay's host is running out of memory.",
+        kind: "relay.memory-low",
+        label: "Low memory",
+      },
+      {
+        description: "Hearth or a Relay couldn't be updated.",
+        kind: "kiln.update-failed",
+        label: "Failed updates",
+      },
+      {
+        adminOnly: true,
+        description: "A backup of Kiln itself, or of a shared volume, failed.",
+        kind: "kiln.backup-failed",
+        label: "Failed Kiln backups",
+      },
+      {
+        description: "Old backups can't be deleted and keep using storage.",
+        kind: "kiln.backup-cleanup-failed",
+        label: "Stuck backup cleanup",
+      },
       {
         adminOnly: true,
         description: "A new Kiln release is out.",
@@ -179,6 +267,7 @@ export const notificationPreferenceGroups = [
   kinds: ReadonlyArray<{
     adminOnly?: boolean
     description: string
+    hasOwnEmail?: boolean
     inboxRequired?: boolean
     kind: NotificationKind
     label: string
@@ -198,13 +287,34 @@ export const notificationIdleMinuteOptions = [1, 2, 5, 10, 15, 30] as const
 
 const defaultIdleMinutes = 5
 
-const kindsWithRequiredInbox: ReadonlySet<NotificationKind> = new Set(
-  notificationPreferenceGroups.flatMap((group) =>
-    group.kinds.flatMap((entry) =>
-      "inboxRequired" in entry && entry.inboxRequired ? [entry.kind] : []
+const kindsMarked = (
+  mark: "hasOwnEmail" | "inboxRequired"
+): ReadonlySet<NotificationKind> =>
+  new Set(
+    notificationPreferenceGroups.flatMap((group) =>
+      group.kinds.flatMap((entry) => (mark in entry ? [entry.kind] : []))
     )
   )
-)
+const kindsWithRequiredInbox = kindsMarked("inboxRequired")
+const kindsWithOwnEmail = kindsMarked("hasOwnEmail")
+
+// What's emailed until someone chooses: what is broken, or could lose data,
+// and waits for them to do something. The rest can wait for the inbox.
+const emailedByDefault: ReadonlySet<NotificationKind> = new Set([
+  "instance.backup-failed",
+  "instance.deploy-failed",
+  "instance.unhealthy",
+  "instance.unreachable",
+  "kiln.backup-failed",
+  "kiln.backup-overdue",
+  "kiln.unreachable",
+  "kiln.update-failed",
+  "relay.disk-low",
+  "relay.memory-low",
+  "relay.offline",
+  "resource.disk-limit",
+  "schedule.failed",
+])
 
 const allKinds: ReadonlyArray<NotificationKind> = [
   "kiln.release",
@@ -218,9 +328,22 @@ const allKinds: ReadonlyArray<NotificationKind> = [
   "app.deployed",
   "security.report",
   "resource.migration",
+  "instance.unhealthy",
+  "instance.unreachable",
+  "instance.deploy-failed",
+  "instance.backup-failed",
+  "schedule.failed",
+  "relay.offline",
+  "relay.disk-low",
+  "relay.memory-low",
+  "kiln.unreachable",
+  "kiln.update-failed",
+  "kiln.backup-failed",
+  "kiln.backup-cleanup-failed",
 ] satisfies ReadonlyArray<NotificationKind>
 
 const storedKindSchema = z.object({
+  email: z.boolean().optional(),
   inbox: z.boolean().optional(),
   push: z.boolean().optional(),
 })
@@ -328,6 +451,9 @@ export function normalizeNotificationPreferences(
       .map((name) => stored.kinds?.[name])
       .find((found) => found !== undefined)
     kinds[kind] = {
+      email: kindsWithOwnEmail.has(kind)
+        ? false
+        : (choice?.email ?? emailedByDefault.has(kind)),
       inbox: kindsWithRequiredInbox.has(kind) ? true : (choice?.inbox ?? true),
       push: choice?.push ?? true,
     }
@@ -362,7 +488,11 @@ export const notificationPreferencesUpdateSchema = z.strictObject({
   kinds: z
     .partialRecord(
       z.enum(allKinds as [NotificationKind, ...Array<NotificationKind>]),
-      z.strictObject({ inbox: z.boolean(), push: z.boolean() })
+      z.strictObject({
+        email: z.boolean(),
+        inbox: z.boolean(),
+        push: z.boolean(),
+      })
     )
     .optional(),
   // A resource's new choices, or null to go back to following the settings.

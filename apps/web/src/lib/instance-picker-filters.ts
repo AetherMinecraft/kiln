@@ -30,13 +30,39 @@ export type InstancePickerIdentity =
   | VolumePickerIdentity
   | GroupPickerIdentity
 
-export type PickerIdentity = InstancePickerIdentity | EndpointPickerIdentity
+export type PickerIdentity =
+  | InstancePickerIdentity
+  | EndpointPickerIdentity
+  | { kind: "action"; id: string }
+  | { kind: "variable"; id: string }
+  | { kind: "account"; id: string }
+  | { kind: "tag"; id: string }
+  /** Someone an alert channel mentions. */
+  | { kind: "mention"; id: string }
+
+export function isInstanceIdentity(identity: PickerIdentity) {
+  return (
+    identity.kind !== "volume" &&
+    identity.kind !== "group" &&
+    identity.kind !== "tag" &&
+    identity.kind !== "mention" &&
+    identity.kind !== "action" &&
+    identity.kind !== "account" &&
+    identity.kind !== "variable" &&
+    identity.kind !== "endpoint"
+  )
+}
 
 export interface InstancePickerItem<
   Identity extends PickerIdentity = InstanceNameInstance,
 > {
   /** Drawn in place of an instance's card, for what isn't an instance. */
   card?: ReactNode
+  /**
+   * More than the row's two lines hold, in a card beside it while it's
+   * hovered or reached with the arrow keys.
+   */
+  details?: ReactNode
   disabled?: boolean
   /** Set by the picker from the user's favorites. */
   favorite?: boolean
@@ -121,6 +147,24 @@ export const instancePickerFilters: ReadonlyArray<InstancePickerFilter> = [
     id: "relay",
     label: "Relays",
     matches: (item) => item.identity.kind === "relay",
+  },
+  {
+    group: "type",
+    id: "variable",
+    label: "Variables",
+    matches: (item) => item.identity.kind === "variable",
+  },
+  {
+    group: "type",
+    id: "account",
+    label: "Accounts",
+    matches: (item) => item.identity.kind === "account",
+  },
+  {
+    group: "type",
+    id: "tag",
+    label: "Tags",
+    matches: (item) => item.identity.kind === "tag",
   },
   favoriteInstancePickerFilter,
 ]

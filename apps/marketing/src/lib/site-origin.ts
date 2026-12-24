@@ -19,3 +19,20 @@ export function safeOrigin(value: string | undefined): string | null {
   if (!/^\d*$/u.test(url.port)) return null
   return `${url.protocol}//${url.host}`
 }
+
+export type InstallFlag = "--cli" | "--skill"
+
+/** Build the command from an origin checked by safeOrigin. */
+export function installCommand(
+  installSiteUrl: string,
+  flag?: InstallFlag
+): string {
+  const quoted = installShellUrl(installSiteUrl)
+  return `curl -fsSL ${quoted} | sh${flag ? ` -s -- ${flag}` : ""}`
+}
+
+export function installShellUrl(installSiteUrl: string): string {
+  // An IPv6 address's brackets would be a glob to some shells, so quote it.
+  const url = `${installSiteUrl}/install`
+  return url.includes("[") ? `'${url}'` : url
+}

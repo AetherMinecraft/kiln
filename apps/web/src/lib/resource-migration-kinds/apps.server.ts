@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto"
 
 import {
+  instanceCreatePermissions,
   RELAY_VOLUME_NAME_MAX_LENGTH,
   appEnvironmentWith,
   appFileRootId,
@@ -31,7 +32,12 @@ import {
 import { reserveInstanceIdEffect } from "@/effect/instance-ids"
 import { loadAppConfigEffect } from "@/effect/managed-apps"
 import { promiseEffect } from "@/effect/promise"
+import {
+  listAppRegistryLoginsEffect,
+  registryLoginsForCopyEffect,
+} from "@/effect/registry-logins"
 import { runAppEffect } from "@/effect/runtime"
+import { copyUptimeSettingsEffect, moveUptimeEffect } from "@/effect/uptime"
 import type { AuthenticatedUser } from "@/lib/auth-session"
 import { databaseTable } from "@/lib/database-config"
 import type { PersistedRelay } from "@/lib/relay-registry"
@@ -54,7 +60,7 @@ import {
   type MigrationSide,
 } from "@/lib/resource-migration-kinds/kind.server"
 import { resolveScopeAuthorization } from "@/lib/scope-authorization.server"
-import { readRelayVolumes } from "@/server/app-backups.server"
+import { readRelayVolumes } from "@/lib/volume-reads.server"
 
 // An App is its configuration, which Hearth keeps, the folder its Relay
 // keeps for it, and the volumes it writes to. Its copy is made with the
@@ -75,7 +81,7 @@ export const apps: MigratedKind = {
     // Its configuration carries its secrets, and its files are read as
     // they are anywhere.
     copy: ["app.manage", "instance.files.read"],
-    create: ["app.create"],
+    create: instanceCreatePermissions.app,
     delete: "app.delete",
     deploy: "instance.deploy",
     network: "instance.network.write",
@@ -83,24 +89,14 @@ export const apps: MigratedKind = {
     networkThere: true,
   },
   // What making an App with its configuration takes on its Relay, as
-  // installing one or saving its settings does: a path on the node reaches
-  // anything there, and a file it runs or ports it publishes are made
-  // there only with the Relay's `app.manage`.
+  // saving its settings does: a path on the node reaches anything there.
   createNeeds: Effect.fnUntraced(function* (source) {
     const record = yield* loadAppConfigEffect(source.relayId, source.id)
     if (!record) return []
     const { config } = record
-    return [
-      ...(config.mounts.some((mount) => mount.source.type === "host")
-        ? (["relay.files.write"] as const)
-        : []),
-      ...(record.storageGateway ||
-      config.ports.length > 0 ||
-      config.compose.trim() !== "" ||
-      config.dockerfile.trim() !== ""
-        ? (["app.manage"] as const)
-        : []),
-    ]
+    return config.mounts.some((mount) => mount.source.type === "host")
+      ? ["relay.files.write"]
+      : []
   }),
   reserveId: (createKey) =>
     reserveInstanceIdEffect("app", `app.copy:${createKey}`),
@@ -198,6 +194,11 @@ export const apps: MigratedKind = {
       ],
       { concurrency: 2 }
     )
+    // Those its new Relay's Apps may use too; the others stay behind.
+    const registryLogins = yield* registryLoginsForCopyEffect(
+      migration.source.id,
+      destination.id
+    )
     const storage = record.storageGateway
       ? yield* storageForCopy(
           actor.id,
@@ -254,6 +255,7 @@ export const apps: MigratedKind = {
                 : mount
             ),
             name: migration.destination.name,
+            registryLogins,
             // One for each volume its configuration mounts, the old one
             // there or not: the copy mounts none of the old one's.
             volumes: mountedVolumeIds(record.config).map((volumeId) => ({
@@ -442,6 +444,13 @@ export const apps: MigratedKind = {
           )
         )
       ),
+    // Of one that leaves its domains, which the copy may get later. They
+    // take it along otherwise.
+    uptime: ({ destination, source }) =>
+      Effect.andThen(
+        copyUptimeSettingsEffect(source.id, destination.id),
+        moveUptimeEffect(source.id, destination, false)
+      ),
     // Deploying on a push becomes the copy's, as the old one had it, and
     // stops for the old one, which would otherwise start again by itself.
     deploys: Effect.fnUntraced(function* (migration, actor) {
@@ -469,7 +478,7 @@ export const apps: MigratedKind = {
       : [],
   }),
   warnings: async (source, id, subject) => {
-    const [app, record, github] = await Promise.all([
+    const [app, record, github, logins] = await Promise.all([
       relayApp(source, id, subject),
       runAppEffect(
         "resourceMigrations.app.config",
@@ -478,6 +487,10 @@ export const apps: MigratedKind = {
       runAppEffect(
         "resourceMigrations.app.source",
         loadAppGitHubSourceEffect(id)
+      ),
+      runAppEffect(
+        "resourceMigrations.app.registryLogins",
+        listAppRegistryLoginsEffect(source.id, id)
       ),
     ])
     if (!app || !record) return { duplicate: [], migrate: [] }
@@ -519,6 +532,11 @@ export const apps: MigratedKind = {
             warns(
               `It's connected to ${count(databases, "a database", "databases")}. The copy isn't: its environment still names ${databases === 1 ? "it" : "them"}, and connecting is yours to do.`
             ),
+          ]
+        : []),
+      ...(logins.length > 0
+        ? [
+            `It pulls images with ${count(logins.length, "a saved registry login", "saved registry logins")}. The copy uses ${logins.length === 1 ? "it" : "each"} where its Relay's Apps may.`,
           ]
         : []),
     ]

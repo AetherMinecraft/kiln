@@ -1,8 +1,11 @@
+import { applyInstallTags } from "@/server/tags.server"
+import { initializeAlias } from "@/effect/instance-aliases"
 import { createHash } from "node:crypto"
 
 import {
   appBrickProblem,
   brickIdExceedsRecommendedLength,
+  brickSchema,
   groupBrickProblem,
   relayCreateInstanceSchema,
   relayInstanceSchema,
@@ -58,14 +61,12 @@ import {
   visibleBrickCatalogs,
 } from "@/server/brick-catalogs.server"
 import { namedBrick } from "@/server/visible-bricks.server"
-import {
-  brickRecipeDefinition,
-  isBrickSourceChange,
-  parseImportedBrickFromRelay,
-  type customBrickInputSchema,
-  type hearthCreateInstanceInputSchema,
-  type hearthUpdateInstanceStartupInputSchema,
-} from "@/server/bricks"
+import { brickRecipeDefinition, isBrickSourceChange } from "@/server/bricks"
+import type {
+  customBrickInputSchema,
+  hearthCreateInstanceInputSchema,
+  hearthUpdateInstanceStartupInputSchema,
+} from "@/server/brick-inputs.server"
 import {
   loadInstanceRecipe,
   requestRelay,
@@ -120,20 +121,24 @@ const createInstance = operation<
  */
 export async function createGameServerFor(
   caller: PersonCaller,
-  data: z.infer<typeof hearthCreateInstanceInputSchema>
+  { tagIds, ...data }: z.infer<typeof hearthCreateInstanceInputSchema>
 ) {
   const scope = `${caller.user.id}:${data.idempotencyKey}`
   const instanceId = await runAppEffect(
     "instance.create.reserveId",
-    reserveServerInstanceIdEffect(scope)
+    reserveServerInstanceIdEffect(scope, caller.credentialId)
   )
   // The Relay keeps its own key for the request, scoped the same way, so
   // two people's requests never meet there either.
-  return runOperationPromise(
+  const { instance, tags } = await runOperationPromise(
     createInstance,
     { ...data, idempotencyKey: scopedIdempotencyKey(scope), instanceId },
     caller
   )
+  return {
+    ...instance,
+    ...(await applyInstallTags(caller, [{ id: instance.id, tags, tagIds }])),
+  }
 }
 
 // A key as the Relay takes one (a UUID), the same for the same scope.
@@ -162,11 +167,13 @@ async function createInstanceHandler(
     user,
     data.recipe
   )
+  const tags = recipeDefinition.tags ?? []
   const {
     idempotencyKey,
     instanceId,
     limits,
     relayId: _,
+    alias,
     ...createInput
   } = data
   const input = relayCreateInstanceSchema.parse({
@@ -174,7 +181,11 @@ async function createInstanceHandler(
     ...relayResourceLimitsRequest(limits),
     recipeDefinition,
   })
-  return provisionServer({
+  await runAppEffect(
+    "server.alias",
+    initializeAlias(instanceId, data.name, alias ?? recipeDefinition.alias)
+  )
+  const instance = await provisionServer({
     create: input,
     idempotencyKey,
     instanceId,
@@ -183,6 +194,7 @@ async function createInstanceHandler(
     requestedBy: user.id,
     subject,
   })
+  return { instance, tags }
 }
 
 // Startup weighs several permissions against what changes, so only reading
@@ -361,6 +373,19 @@ async function hearthReadBrick(source: string): Promise<Brick> {
     brick.kind === "group" ? groupBrickProblem(brick) : appBrickProblem(brick)
   if (problem !== null) throw new InvalidRequestError({ message: problem })
   return brick
+}
+
+export function parseImportedBrickFromRelay(value: unknown): {
+  brick: Brick
+  brickIdExceedsRecommendation: boolean
+} {
+  const brick = brickSchema.parse(value)
+  return {
+    brick,
+    brickIdExceedsRecommendation: brickIdExceedsRecommendedLength(
+      brick.metadata.id
+    ),
+  }
 }
 
 // The Brick at a link, as a Relay reads it: where Hearth says the link is

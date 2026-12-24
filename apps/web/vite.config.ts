@@ -14,8 +14,8 @@ import { tanstackStart } from "@tanstack/react-start/plugin/vite"
 import viteReact from "@vitejs/plugin-react"
 import tailwindcss from "@tailwindcss/vite"
 
+import { browserContractsByModule } from "./scripts/browser-contracts-by-module"
 import { emailTheme } from "./scripts/email-theme"
-import { EvenShards } from "./scripts/test-shards"
 
 const repositoryRoot = resolve(import.meta.dirname, "../..")
 const release = JSON.parse(
@@ -75,7 +75,11 @@ const config = defineConfig(({ command, mode }) => {
     run: {
       tasks: {
         build: {
-          command: ["vp build", "node scripts/normalize-build-assets.mjs"],
+          command: [
+            "vp build",
+            "node scripts/normalize-build-assets.mjs",
+            "node scripts/compress-build-assets.mjs",
+          ],
           dependsOn: [{ task: "build", from: "dependencies" }],
           cache: {
             env: [
@@ -139,6 +143,49 @@ const config = defineConfig(({ command, mode }) => {
       tsconfigPaths: true,
     },
     environments: {
+      client: {
+        build: {
+          rolldownOptions: {
+            output: {
+              // Every page needs the modules the client entry imports, which
+              // Rolldown otherwise spreads over a few hundred small files.
+              // Grouped into a few dozen, they compress about a tenth smaller
+              // and preload in far fewer requests. Route chunks stay apart,
+              // so hovering a link still preloads just that page.
+              //
+              // Libraries change far less often than Hearth, so they have
+              // files of their own, which browsers keep across releases. A
+              // file is named for its content, which includes the names of
+              // the files it imports, so a library's file changes with
+              // every release if it imports one of Hearth's. TanStack Start
+              // imports Hearth's routes, and Effect's Config has Kiln's
+              // version built in, from `import.meta.env`; those stay with
+              // Hearth's own code, with what imports them.
+              codeSplitting: {
+                groups: [
+                  startupLibraries(
+                    "react",
+                    /node_modules\/(react|react-dom|scheduler)\//
+                  ),
+                  startupLibraries(
+                    "effect",
+                    /node_modules\/effect\/dist\/(?!Config|observability\/)/
+                  ),
+                  startupLibraries(
+                    "vendor",
+                    /node_modules\/(?!\.pnpm\/|effect\/|@tanstack\/(react-start|start-))|vite\/preload-helper/
+                  ),
+                  { name: "startup", tags: ["$initial"], maxSize: 800_000 },
+                ],
+              },
+              // Grouping moves modules out of the chunks that import them.
+              // Without this, some would run before what they depend on, and
+              // a page would render but never become interactive.
+              strictExecutionOrder: true,
+            },
+          },
+        },
+      },
       ssr: {
         build: {
           rolldownOptions: {
@@ -166,6 +213,7 @@ const config = defineConfig(({ command, mode }) => {
     plugins: lazyPlugins(() => [
       relayControlUpgrades(),
       webAppManifest(),
+      browserContractsByModule(),
       devtools(),
       tailwindcss(),
       // __root links the global stylesheet directly. The only side-effect
@@ -183,15 +231,21 @@ const config = defineConfig(({ command, mode }) => {
           extends: true,
           test: { name: "unit", include: testFiles, exclude: mysqlTestFiles },
         },
-        { extends: true, test: { name: "mysql", include: mysqlTestFiles } },
+        {
+          extends: true,
+          test: {
+            name: "mysql",
+            include: mysqlTestFiles,
+            globalSetup: ["src/test/global-setup.ts"],
+          },
+        },
       ],
-      sequence: { sequencer: EvenShards },
       setupFiles: ["src/test/setup.ts"],
       // Worker threads start faster than forked processes.
       pool: "threads",
       // These only catch hangs. Tests share the box's MySQL with every other
       // stack and test run, so the same test can take many times as long
-      // while they're busy, and building a fresh per-worker database most of
+      // while they're busy, and copying a fresh per-worker database most of
       // all.
       testTimeout: 60_000,
       hookTimeout: 300_000,
@@ -200,6 +254,18 @@ const config = defineConfig(({ command, mode }) => {
 })
 
 export default config
+
+// The startup modules matching `test`, without what they import, which
+// Rolldown would otherwise move along with them. The first group to match a
+// module gets it.
+function startupLibraries(name: string, test: RegExp) {
+  return {
+    name,
+    test,
+    includeDependenciesRecursively: false,
+    tags: ["$initial" as const],
+  }
+}
 
 function resolveBuildCommit(): string {
   const configured = [

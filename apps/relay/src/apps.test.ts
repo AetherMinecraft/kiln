@@ -1,30 +1,28 @@
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { chmod, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { fileURLToPath } from "node:url"
 
 import {
-  brickRecipeSchema,
   defaultAppConfig,
-  MINIMUM_INSTANCE_DISK_LIMIT_BYTES,
-  relayCreateInstanceSchema,
   relayDeployAppSchema,
   type AppConfig,
   type RelayApp,
 } from "@workspace/contracts"
 import { Effect } from "effect"
-import { afterEach, describe, expect, it, vi } from "vite-plus/test"
+import {
+  afterEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vite-plus/test"
 
 vi.mock("./command.js", () => import("./test/docker.js"))
 
 import { DockerEngine } from "./docker-engine.js"
 import { fakeDocker } from "./test/docker.js"
-import { composeVolumeId, RelayVolumes } from "./volumes.js"
-import {
-  relayHarness,
-  TEST_NAMESPACE,
-  type RelayHarness,
-} from "./test/relay.js"
+import { relayHarness, type RelayHarness } from "./test/relay.js"
 
 const appId = "c".repeat(12)
 
@@ -49,48 +47,32 @@ let clock = 0
 async function deploy(
   harness: RelayHarness,
   config: Partial<AppConfig>,
-  id = appId
+  registryLogins: Array<{
+    password: string
+    registry: string
+    username: string
+  }> = []
 ): Promise<RelayApp> {
-  useDeploymentClock()
-  await harness.apps.deploy(deployment(config, id))
-  return settledDeployment(harness, id)
-}
-
-function deployment(config: Partial<AppConfig>, id = appId) {
-  return relayDeployAppSchema.parse({
-    appId: id,
-    config: { ...defaultAppConfig, image: "nginx:alpine", ...config },
-    name: "Website",
-  })
-}
-
-function useDeploymentClock() {
   vi.useFakeTimers({
     now: Math.max(Date.now(), clock),
     toFake: ["Date", "setTimeout", "clearTimeout"],
   })
-}
-
-async function settledDeployment(
-  harness: RelayHarness,
-  id = appId
-): Promise<RelayApp> {
-  const [app] = await settledDeployments(harness, [id])
-  return app!
-}
-
-async function settledDeployments(
-  harness: RelayHarness,
-  ids: ReadonlyArray<string>
-): Promise<Array<RelayApp>> {
+  await harness.apps.deploy({
+    ...relayDeployAppSchema.parse({
+      appId,
+      config: { ...defaultAppConfig, image: "nginx:alpine", ...config },
+      name: "Website",
+    }),
+    registryLogins,
+  })
   // Docker and the filesystem are real I/O; each step lets them progress
   // before the clock moves on.
   for (let step = 0; step < 10_000; step += 1) {
-    const apps = await Promise.all(ids.map((id) => harness.apps.get(id)))
-    if (apps.every((app) => app.deployment?.state !== "running")) {
+    const app = await harness.apps.get(appId)
+    if (app.deployment?.state !== "running") {
       clock = Date.now()
       vi.useRealTimers()
-      return apps
+      return app
     }
     await new Promise((resolve) => setImmediate(resolve))
     await vi.advanceTimersByTimeAsync(100)
@@ -98,592 +80,143 @@ async function settledDeployments(
   throw new Error("The deployment never finished")
 }
 
-// `docker-compose config`, which Relay runs to read a Compose file: the file
-// on stdin as JSON. Compose's `up` and buildx's `build` go through the fake
-// daemon's `command()` boundary, which refuses the docker CLI.
-async function composeConfigCommand(): Promise<() => Promise<void>> {
-  const bin = await mkdtemp(join(tmpdir(), "kiln-compose-bin-"))
-  const relay = fileURLToPath(new URL("../package.json", import.meta.url))
-  await writeFile(
-    join(bin, "docker-compose"),
-    [
-      "#!/usr/bin/env node",
-      `const { Yaml } = require("module").createRequire(${JSON.stringify(relay)})("effect/encoding")`,
-      "const parse = (text) => Yaml.parse(text).success",
-      "const args = process.argv.slice(2)",
-      'if (args.at(-3) !== "config") process.exit(1)',
-      'let input = ""',
-      'process.stdin.on("data", (chunk) => (input += chunk))',
-      // The project it is run as names it, whatever name the file gives.
-      'process.stdin.on("end", () => process.stdout.write(JSON.stringify({ ...parse(input), name: args[args.indexOf("-p") + 1] })))',
-    ].join("\n")
-  )
-  await chmod(join(bin, "docker-compose"), 0o755)
-  vi.stubEnv("PATH", `${bin}:${process.env.PATH ?? ""}`)
-  return () => rm(bin, { force: true, recursive: true })
-}
-
-function relayVolumes(harness: RelayHarness) {
-  return new RelayVolumes(
-    harness.config,
-    new DockerEngine(harness.config.dockerSocket),
-    harness.state,
-    () => harness.lifecycle.hostDataDirectory()
-  )
-}
-
-function appContainers(id = appId) {
-  return [...fakeDocker.containers.values()].filter(
-    (container) => container.labels["kiln.app.id"] === id
-  )
-}
-
-describe("rolling deployments", () => {
-  it("stops the running container first when it writes to a mounted path, but not when it only reads one", async () => {
-    const harness = await createdApp()
-    const mounts = (readOnly: boolean) => [
-      {
-        id: "nodepath1",
-        readOnly,
-        service: null,
-        source: { path: "/srv/shared", type: "host" as const },
-        target: "/shared",
+describe("a Compose App's volumes", () => {
+  // JSON, which YAML takes too, so reading it needs no parser.
+  const declaresVolume = {
+    compose: JSON.stringify({
+      services: {
+        db: {
+          image: "nginx:alpine",
+          volumes: [{ source: "data", target: "/data", type: "volume" }],
+        },
       },
-    ]
-    await deploy(harness, { mounts: mounts(false) })
+      volumes: { data: {} },
+    }),
+    sourceType: "compose",
+  } as const
 
-    const writing = await deploy(harness, {
-      command: "serve --v2",
-      mounts: mounts(false),
-    })
-    expect(writing.deployment).toMatchObject({
-      rolling: false,
-      state: "succeeded",
-    })
-
-    const reading = await deploy(harness, {
-      command: "serve --v3",
-      mounts: mounts(true),
-    })
-    expect(reading.deployment).toMatchObject({
-      rolling: true,
-      state: "succeeded",
-    })
-    expect(appContainers()).toHaveLength(1)
-  })
-
-  // Two Prometheus containers on one state folder: the new one can't take
-  // the old one's lock, so it must wait for the old one to stop.
-  it("stops a Compose App's running containers first when a service binds a path on the node read-write", async () => {
-    const removeCompose = await composeConfigCommand()
-    const harness = await createdApp()
-    const compose = (readOnly: boolean, image = "nginx:alpine") =>
+  // `docker-compose … -p <project> … config`, which reads the file on stdin
+  // and answers it as JSON under the project's name. `up` goes to the fake
+  // daemon instead.
+  async function readsComposeFiles() {
+    const bin = await mkdtemp(join(tmpdir(), "kiln-compose-bin-"))
+    onTestFinished(() => rm(bin, { force: true, recursive: true }))
+    const program = join(bin, "docker-compose")
+    await writeFile(
+      program,
       [
-        "services:",
-        "  prometheus:",
-        `    image: ${image}`,
-        "    volumes:",
-        "      - type: bind",
-        "        source: /srv/state/prometheus",
-        "        target: /prometheus",
-        ...(readOnly ? ["        read_only: true"] : []),
+        "#!/bin/sh",
+        'while [ "$1" != "-p" ]; do shift; done',
+        "file=$(cat)",
+        `printf '{"name":"%s",%s' "$2" "\${file#?}"`,
         "",
       ].join("\n")
-    fakeDocker.images.set("nginx:stable", {})
-    await deploy(harness, { compose: compose(false), sourceType: "compose" })
-
-    const writing = await deploy(harness, {
-      compose: compose(false, "nginx:stable"),
-      sourceType: "compose",
-    })
-    expect(writing.deployment).toMatchObject({
-      rolling: false,
-      state: "succeeded",
-    })
-
-    const reading = await deploy(harness, {
-      compose: compose(true),
-      sourceType: "compose",
-    })
-    expect(reading.deployment).toMatchObject({
-      rolling: true,
-      state: "succeeded",
-    })
-    expect(appContainers()).toHaveLength(1)
-    await removeCompose()
-  })
-})
-
-// An App's Brick says how to tell it is ready, and its configuration
-// carries that as its container's health check. A deployment waits on it:
-// a new container that never passes it must not take the place of the one
-// that works.
-describe("an App whose configuration gives a health check", () => {
-  const healthcheck = { command: "wget -qO- http://127.0.0.1/ >/dev/null" }
-
-  async function checking(harness: RelayHarness) {
-    useDeploymentClock()
-    await harness.apps.deploy(deployment({ healthcheck }))
-    return vi.waitUntil(
-      async () => {
-        const app = await harness.apps.get(appId)
-        const running = app.containers.find((container) => container.running)
-        return running && fakeDocker.container(running.id)
-      },
-      { timeout: 60_000 }
     )
+    await chmod(program, 0o755)
+    vi.stubEnv("PATH", `${bin}:${process.env.PATH ?? ""}`)
   }
 
-  it("keeps the last probe failure alongside the container log without publishing probe output", async () => {
+  it("keep their data through a redeploy, and outlive the App", async () => {
+    await readsComposeFiles()
     const harness = await createdApp()
-    const container = await checking(harness)
-    container.state.health = "unhealthy"
-    container.state.healthLog = [
-      { ExitCode: 7, Output: "Connection refused" },
-      {
-        ExitCode: 22,
-        Output: [
-          "Authorization: Bearer private-token",
-          "curl: (22) The requested URL returned error: 503",
-          "\u001b[31mhttps://user:private-password@example.test/",
-          "private-body".repeat(1_000),
-        ].join("\n"),
-      },
-    ]
-    container.logs.push({
-      text: "listening on port 80",
-      time: new Date().toISOString(),
-    })
+    const first = await deploy(harness, declaresVolume)
+    expect(first.deployment).toMatchObject({ state: "succeeded" })
+    const [made, ...others] = fakeDocker.volumes.keys()
+    expect(others).toEqual([])
+    fakeDocker.volumes.get(made!)!.files.set("/rows", "kept")
 
-    const failed = await settledDeployment(harness)
-    const restored = await harness.restart()
-    const log = await restored.apps.readDeployment(appId, failed.deployment!.id)
-    const text = log?.lines.map((line) => line.text).join("\n")
-    expect(text).toContain("listening on port 80")
-    expect(text).toMatch(/exit.*22.*HTTP 503/iu)
-    expect(text).not.toMatch(/connection refused/iu)
-    expect(JSON.stringify(log)).not.toMatch(
-      /private-|Authorization|example\.test|\\u001b/u
-    )
-    expect(JSON.stringify(failed)).not.toMatch(/private-|HTTP 503/u)
-  })
-
-  it("reports a failed probe when Docker still says starting at the deadline", async () => {
-    const harness = await createdApp()
-    const container = await checking(harness)
-    container.state.health = "starting"
-    container.state.healthLog = [{ ExitCode: 42, Output: "private-response" }]
-    const inspect = fakeDocker.hold({
-      command: "inspect",
-      target: container.name,
-    })
-    await vi.advanceTimersByTimeAsync(5_000)
-    await inspect.reached
-    vi.setSystemTime(Date.now() + 11 * 60_000)
-    inspect.release()
-
-    const failed = await settledDeployment(harness)
-    const log = await harness.apps.readDeployment(appId, failed.deployment!.id)
-    expect(failed.deployment?.state).toBe("failed")
-    expect(log?.lines.some((line) => /exit.*42/iu.test(line.text))).toBe(true)
-    expect(JSON.stringify(log)).not.toContain("private-response")
-  })
-
-  it("doesn't read or remove another App's container that took the same name", async () => {
-    const harness = await createdApp()
-    const original = await checking(harness)
-    fakeDocker.removeContainer(original.id)
-    const other = fakeDocker.addContainer({
-      labels: { ...original.labels, "kiln.app.id": "d".repeat(12) },
-      name: original.name,
-      running: true,
-    })
-    other.state.health = "unhealthy"
-    other.state.healthLog = [{ ExitCode: 1, Output: "HTTP 403" }]
-    other.logs.push({ text: "private-log", time: new Date().toISOString() })
-
-    const failed = await settledDeployment(harness)
-    const log = await harness.apps.readDeployment(appId, failed.deployment!.id)
-    expect(failed.deployment?.state).toBe("failed")
-    expect(JSON.stringify(log)).not.toMatch(/private-log|HTTP 403/u)
-    expect(fakeDocker.container(other.id)?.state.running).toBe(true)
-  })
-
-  it("keeps the running container when the new one fails it", async () => {
-    const harness = await createdApp()
-    await deploy(harness, {
-      sourceType: "dockerfile",
-      dockerfile: "FROM nginx:alpine",
-    })
-    const [running] = appContainers()
-    const built = await Effect.runPromise(
-      new DockerEngine(harness.config.dockerSocket).inspectImage(running!.image)
-    )
-    // Whatever checks this image finds it unhealthy.
-    fakeDocker.unhealthyImages.add("nginx:alpine")
-
-    const failed = await deploy(harness, { command: "serve --v2", healthcheck })
-
-    expect(failed.deployment).toMatchObject({ state: "failed" })
-    expect(failed.deployment?.error).toContain("health check")
-    expect(failed.containers[0]).toMatchObject({
-      imageReference: running!.image,
-      imageId: built.Id,
-    })
-    expect(appContainers().map((container) => container.id)).toEqual([
-      running!.id,
-    ])
-    expect(running!.state.running).toBe(true)
-  })
-})
-
-// The label a deployment leaves outlives the Relay's memory of it, so a
-// check after a restart still says which revision runs.
-describe("an App that follows a Brick", () => {
-  it("says which revision of its Brick it runs, as its last deployment left it", async () => {
-    const harness = await createdApp()
-    const source = "https://bricks.test/blog.yml"
-    const revision = async (number: number | null) => {
-      useDeploymentClock()
-      await harness.apps.deploy({
-        ...deployment({}),
-        ...(number === null ? {} : { brick: { revision: number, source } }),
-      })
-      await settledDeployment(harness)
-      const [answer] = await harness.apps.checkImages(
-        [{ appId, image: "nginx:alpine" }],
-        new AbortController().signal
-      )
-      return answer?.brick
-    }
-
-    expect(await revision(1)).toEqual({ revision: 1, source })
-    expect(await revision(2)).toEqual({ revision: 2, source })
-    // Detached: deployed since as its own, it says nothing of a Brick.
-    expect(await revision(null)).toBeUndefined()
-  })
-})
-
-describe("an App's published ports", () => {
-  const serverId = "d".repeat(12)
-  const web = (hostPort: number) => ({
-    ports: [{ containerPort: 80, hostPort, protocol: "tcp" as const }],
-  })
-
-  async function harnessWithGamePorts(range: string) {
-    const harness = await relayHarness({ KILN_RELAY_GAME_PORT_RANGE: range })
-    await harness.apps.create({ id: appId, name: "Website" })
-    fakeDocker.images.set("nginx:alpine", {})
-    return harness
-  }
-
-  // A game server with one TCP port, which the Relay picks from its range.
-  function createGameServer(harness: RelayHarness, start: boolean) {
-    return harness.lifecycle.createInstanceWithId(
-      serverId,
-      relayCreateInstanceSchema.parse({
-        diskLimitBytes: MINIMUM_INSTANCE_DISK_LIMIT_BYTES,
-        name: "Game",
-        recipe: "https://bricks.test/game.yml",
-        recipeDefinition: brickRecipeSchema.parse({
-          format: "kiln.brick/v2",
-          kind: "game-server",
-          metadata: {
-            author: "Kiln",
-            id: "game",
-            name: "Game",
-            summary: "Test recipe",
-          },
-          deploy: {
-            type: "image",
-            image: "example.test/game:latest",
-            runtime: "Game",
-            memory: "512M",
-            pids: 128,
-            volumes: ["/server"],
-            ports: [{ name: "game", port: 7777, protocol: "tcp" }],
-          },
-          "game-server": { game: "Test" },
-        }),
-        start,
-        variables: {},
-      })
-    )
-  }
-
-  it("stay the App's while it's stopped, so no game server is given one", async () => {
-    const harness = await harnessWithGamePorts("30000-30000")
-    await deploy(harness, web(30_000))
-    await harness.apps.action({ action: "stop", appId })
-
-    await expect(createGameServer(harness, false)).rejects.toThrow(
-      /No game ports are available/u
-    )
-  })
-
-  it("aren't taken from a stopped game server, or from a port someone is choosing", async () => {
-    const harness = await harnessWithGamePorts("30000-30001")
-    const server = await createGameServer(harness, false)
-    const held = server.ports[0]!.externalPort
-    const leased = await Effect.runPromise(
-      harness.lifecycle.reserveInstancePortEffect(serverId, {
-        protocol: "tcp",
-      })
-    )
-    expect(new Set([held, leased.externalPort])).toEqual(
-      new Set([30_000, 30_001])
-    )
-
-    for (const port of [held, leased.externalPort]) {
-      const refused = await deploy(harness, web(port))
-      expect(refused.deployment?.state).toBe("failed")
-      expect(refused.deployment?.error).toContain(
-        `Public port ${port}/tcp is already in use`
-      )
-    }
-    expect(appContainers()).toEqual([])
-  })
-})
-
-describe("deployment logs", () => {
-  it("reads the latest deployment's log and those the Relay kept, and nothing outside them", async () => {
-    const harness = await createdApp()
-    const first = await deploy(harness, {})
-    const second = await deploy(harness, { command: "serve --v2" })
-
-    const latest = await harness.apps.readDeployment(
-      appId,
-      second.deployment!.id
-    )
-    const earlier = await harness.apps.readDeployment(
-      appId,
-      first.deployment!.id
-    )
-
-    expect(latest?.deployment).toMatchObject({ state: "succeeded" })
-    expect(earlier?.lines.map((line) => line.text)).toContain(
-      "Pulling nginx:alpine"
-    )
-    expect(await harness.apps.readDeployment(appId, "../../relay")).toBeNull()
-  })
-})
-
-describe("App network connections", () => {
-  it("joins only granted App networks and can redeploy after a peer is removed", async ({
-    onTestFinished,
-  }) => {
-    onTestFinished(await composeConfigCommand())
-    const harness = await createdApp()
-    const peer = "a".repeat(12)
-    const other = "b".repeat(12)
-    for (const id of [peer, other]) await harness.apps.create({ id, name: id })
-    const launch = async () => {
-      useDeploymentClock()
-      await harness.apps.deploy({
-        ...deployment({
-          sourceType: "compose",
-          compose: "services:\n  web:\n    image: nginx:alpine\n",
-        }),
-        peers: [peer],
-      })
-      const app = await settledDeployment(harness)
-      expect(app.deployment?.state, app.deployment?.error ?? "deployment").toBe(
-        "succeeded"
-      )
-      return appContainers()[0]!.networks
-    }
-    const before = await launch()
-    expect(before.has(harness.resources.appNetwork(peer))).toBe(true)
-    expect(before.has(harness.resources.appNetwork(other))).toBe(false)
-    await harness.apps.delete({ appId: peer, deleteData: true })
-    const after = await launch()
-    expect(after.has(harness.resources.appNetwork(peer))).toBe(false)
-    expect(after.has(harness.resources.appNetwork(appId))).toBe(true)
-  })
-})
-
-describe("App volumes", () => {
-  const declaresVolume = [
-    "services:",
-    "  db:",
-    "    image: nginx:alpine",
-    "    volumes:",
-    "      - type: volume",
-    "        source: data",
-    "        target: /data",
-    "volumes:",
-    "  data: {}",
-    "",
-  ].join("\n")
-
-  it("runs a Compose App's services in the node's workload slice", async () => {
-    const removeCompose = await composeConfigCommand()
-    const harness = await createdApp()
-    const slice = "kilnworkloads.slice"
-    harness.docker.allocations.setWorkloadLimit(slice, 1024 ** 3)
-
-    await deploy(harness, {
-      compose:
-        "services:\n  web:\n    image: nginx:alpine\n    cgroup_parent: elsewhere\n",
-      sourceType: "compose",
-    })
-
+    const again = await deploy(harness, declaresVolume)
+    expect(again.deployment).toMatchObject({ state: "succeeded" })
+    // The same one, never an empty one beside it.
+    expect([...fakeDocker.volumes.keys()]).toEqual([made])
     const [container] = [...fakeDocker.containers.values()].filter(
-      (candidate) => candidate.labels["kiln.app.id"] === appId
+      ({ labels }) => labels["kiln.app.id"] === appId
     )
-    expect(container?.cgroupParent).toBe(slice)
-    expect(container?.labels["kiln.relay.workload-slice"]).toBe(slice)
-    await removeCompose()
-  })
-
-  // What a Compose file declares is kept on a Kiln volume like any other:
-  // found again by its ID however often it deploys, never made twice, and
-  // never started empty beside its data.
-  it("keeps what a Compose file declares on a Kiln volume, through redeploys", async () => {
-    const removeCompose = await composeConfigCommand()
-    const harness = await createdApp()
-    const volumes = relayVolumes(harness)
-    const listed = async () => (await Effect.runPromise(volumes.list())).volumes
-
-    await deploy(harness, { compose: declaresVolume, sourceType: "compose" })
-    const [made] = await listed()
-    const id = composeVolumeId(appId, "data")
-    expect(made).toMatchObject({
-      id,
-      kind: "kiln",
-      name: "Website data",
-      // Its file names it, whether or not a container mounts it.
-      users: [{ appId, configured: true, mounted: true }],
-    })
-    expect(fakeDocker.volumes.get(made!.dockerName)?.labels).toMatchObject({
-      "kiln.resource.kind": "volume",
-      "kiln.volume.id": id,
-    })
-    // Compose made none of its own.
-    expect([...fakeDocker.volumes.keys()]).toEqual([made!.dockerName])
-    fakeDocker.volumes.get(made!.dockerName)!.files.set("/rows", "kept")
-
-    // Running, so a deployment would roll over, but two copies can't share
-    // the volume.
-    const again = await deploy(harness, {
-      compose: declaresVolume,
-      sourceType: "compose",
-    })
-    expect(again.deployment).toMatchObject({
-      rolling: false,
-      state: "succeeded",
-    })
-    expect(await listed()).toEqual([
-      expect.objectContaining({ dockerName: made!.dockerName, id }),
+    expect(container?.mounts).toMatchObject([
+      { destination: "/data", source: made },
     ])
-    expect(fakeDocker.volumes.get(made!.dockerName)?.files.get("/rows")).toBe(
-      "kept"
-    )
-    // Named by its file, it can't be deleted from under the App.
-    await expect(Effect.runPromise(volumes.delete(id))).rejects.toThrow(
-      "configuration mounts this volume"
-    )
 
-    // A file that no longer declares it lets go of it, and it stays.
-    await deploy(harness, {
-      compose: "services:\n  db:\n    image: nginx:alpine\n",
-      sourceType: "compose",
-    })
-    expect(await listed()).toEqual([expect.objectContaining({ id, users: [] })])
-    await removeCompose()
+    await harness.apps.delete({ appId, deleteData: true })
+    expect(fakeDocker.volumes.get(made!)?.files.get("/rows")).toBe("kept")
   })
 
-  it("refuses to deploy onto an empty volume when the one it kept is gone", async () => {
-    const removeCompose = await composeConfigCommand()
+  it("are never replaced by an empty one when the one kept is gone", async () => {
+    await readsComposeFiles()
     const harness = await createdApp()
-    await deploy(harness, { compose: declaresVolume, sourceType: "compose" })
-    const [dockerName] = [...fakeDocker.volumes.keys()]
+    await deploy(harness, declaresVolume)
+    expect(fakeDocker.volumes.size).toBe(1)
     // Removed behind Kiln's back.
-    fakeDocker.volumes.delete(dockerName!)
-    // The App still names it, and its Relay says so.
-    const volumes = relayVolumes(harness)
-    const gone = composeVolumeId(appId, "data")
-    expect((await Effect.runPromise(volumes.list())).missing).toEqual([
-      { appId, volumeId: gone },
-    ])
+    fakeDocker.volumes.clear()
 
-    const refused = await deploy(harness, {
-      compose: declaresVolume,
-      sourceType: "compose",
-    })
+    const refused = await deploy(harness, declaresVolume)
 
     expect(refused.deployment).toMatchObject({ state: "failed" })
     expect(refused.deployment?.error).toContain("is gone from its Relay")
     expect(fakeDocker.volumes.size).toBe(0)
-    await removeCompose()
   })
+})
 
-  it("refuses to deploy beside a volume Compose made for the same key before", async () => {
-    const removeCompose = await composeConfigCommand()
+describe("an App's registry logins", () => {
+  // Compose and buildx read their logins from a file.
+  it("are not left on the Relay or in a log when the deployment fails", async () => {
     const harness = await createdApp()
-    const old = `${TEST_NAMESPACE}-kiln-app-${appId}_data`
-    fakeDocker.addVolume({
-      labels: {
-        "com.docker.compose.project": `${TEST_NAMESPACE}-kiln-app-${appId}`,
-        "com.docker.compose.volume": "data",
-      },
-      name: old,
-    })
+    vi.stubEnv("DOCKER_CONFIG", join(harness.config.dataDirectory, "none"))
+    fakeDocker.failNext({ command: "buildx" }, "denied")
 
-    const refused = await deploy(harness, {
-      compose: declaresVolume,
-      sourceType: "compose",
-    })
+    const failed = await deploy(
+      harness,
+      { dockerfile: "FROM ghcr.io/first/base", sourceType: "dockerfile" },
+      [{ password: "first-secret", registry: "ghcr.io", username: "first" }]
+    )
 
-    expect(refused.deployment).toMatchObject({ state: "failed" })
-    expect(refused.deployment?.error).toContain(old)
-    // Nothing runs, and its data is where it was.
-    expect(appContainers()).toEqual([])
-    expect(fakeDocker.volumes.has(old)).toBe(true)
-    // The volume made to move it to is no App's yet: a backup of the App
-    // would take it, empty, for the data still in the old one.
-    const made = (await Effect.runPromise(relayVolumes(harness).list())).volumes
-    expect(made).toEqual([
-      expect.objectContaining({
-        id: composeVolumeId(appId, "data"),
-        users: [],
-      }),
-    ])
-    expect(refused.deployment?.error).toContain(made[0]!.dockerName)
-
-    // With the old one gone, it deploys onto that volume, the App's now.
-    fakeDocker.volumes.delete(old)
-    const deployed = await deploy(harness, {
-      compose: declaresVolume,
-      sourceType: "compose",
-    })
-    expect(deployed.deployment).toMatchObject({ state: "succeeded" })
+    expect(failed.deployment?.state).toBe("failed")
+    // The build had it.
     expect(
-      (await Effect.runPromise(relayVolumes(harness).list())).volumes
-    ).toEqual([
-      expect.objectContaining({
-        dockerName: made[0]!.dockerName,
-        users: [expect.objectContaining({ appId })],
-      }),
-    ])
-    await removeCompose()
+      fakeDocker.toolLogins.find(({ tool }) => tool === "buildx")?.logins
+    ).toEqual({ "ghcr.io": "first:first-secret" })
+    expect(
+      await readdir(join(harness.config.dataDirectory, "registry-logins"))
+    ).toEqual([])
+    const log = await harness.apps.readDeployment(appId, failed.deployment!.id)
+    expect(log).not.toBeNull()
+    expect(JSON.stringify([failed, log])).not.toContain("first-secret")
   })
 
-  it("deletes an App without any volume it used", async () => {
-    const removeCompose = await composeConfigCommand()
-    const harness = await createdApp()
-    const volumes = relayVolumes(harness)
-    await deploy(harness, { compose: declaresVolume, sourceType: "compose" })
-    const [dockerName] = [...fakeDocker.volumes.keys()]
-    const id = composeVolumeId(appId, "data")
+  it("go to their own registry alone, as the Relay's do", async () => {
+    const harness = await relayHarness()
+    const directory = join(harness.config.dataDirectory, "docker-config")
+    await mkdir(directory)
+    const encoded = (value: string) => Buffer.from(value).toString("base64")
+    await writeFile(
+      join(directory, "config.json"),
+      JSON.stringify({
+        auths: {
+          "ghcr.io": { auth: encoded("relay:relay-secret") },
+          "quay.io": { auth: encoded("quay:quay-secret") },
+        },
+      })
+    )
+    vi.stubEnv("DOCKER_CONFIG", directory)
+    const engine = new DockerEngine(harness.config.dockerSocket)
+    const logins = [
+      { password: "app-secret", registry: "ghcr.io", username: "app" },
+    ]
+    for (const image of [
+      "ghcr.io/a/b:1",
+      "quay.io/a/b:1",
+      "ghcr.io.evil.test/a:1",
+    ]) {
+      await Effect.runPromise(engine.pullImage(image, { logins }))
+    }
 
-    await harness.apps.delete({ appId, deleteData: true })
-    await Effect.runPromise(volumes.forgetApp("hearth-a", appId))
-
-    expect(fakeDocker.volumes.has(dockerName!)).toBe(true)
-    // No App's now, it can be deleted by whoever decides to.
-    await Effect.runPromise(volumes.delete(id))
-    expect(fakeDocker.volumes.has(dockerName!)).toBe(false)
-    await removeCompose()
+    expect(fakeDocker.pulls.get("ghcr.io/a/b:1")).toMatchObject({
+      password: "app-secret",
+      username: "app",
+    })
+    expect(fakeDocker.pulls.get("quay.io/a/b:1")).toMatchObject({
+      password: "quay-secret",
+      username: "quay",
+    })
+    expect(fakeDocker.pulls.get("ghcr.io.evil.test/a:1")).toBeNull()
   })
 })

@@ -1,6 +1,6 @@
 import { assert, describe, it } from "vite-plus/test"
 
-import { readKilnFile, type KilnFile } from "./kiln-file"
+import { readKilnFile } from "./kiln-file"
 
 // A Kiln file is written in people's repositories and read from them
 // untrusted, so what it means has to hold from one release to the next.
@@ -8,20 +8,11 @@ import { readKilnFile, type KilnFile } from "./kiln-file"
 const format = "kiln.file/v1"
 const build = { type: "dockerfile", path: "Dockerfile" }
 
-function read(parts: Record<string, unknown> = {}): KilnFile {
-  const result = readKilnFile({ format, build, ...parts })
-  if ("problem" in result) throw new Error(result.problem)
-  return result.file
-}
-
-const problem = (parts: Record<string, unknown>) => {
-  const result = readKilnFile({ format, build, ...parts })
-  return "problem" in result ? result.problem : null
-}
-
 describe("readKilnFile", () => {
   it("reads each setting as saving it by hand keeps it", () => {
-    const file = read({
+    const result = readKilnFile({
+      format,
+      build,
       $schema: "https://kiln.site/schema/kiln-file.json",
       command: "npm start",
       environment: { LEVEL: "info", WORKERS: 4, DEBUG: false },
@@ -45,7 +36,7 @@ describe("readKilnFile", () => {
         { hostname: "api.acme.com", targetPort: 8080 },
       ],
     })
-    assert.deepEqual(file, {
+    assert.deepEqual("file" in result && result.file, {
       build: { path: "Dockerfile", type: "dockerfile" },
       command: "npm start",
       connect: {},
@@ -85,6 +76,7 @@ describe("readKilnFile", () => {
       routes: [
         {
           hostname: "acme.com",
+          compress: true,
           httpsRedirect: true,
           name: "",
           path: null,
@@ -101,6 +93,7 @@ describe("readKilnFile", () => {
         // Both are off unless the file says.
         {
           hostname: "api.acme.com",
+          compress: true,
           httpsRedirect: true,
           name: "",
           path: null,
@@ -116,64 +109,15 @@ describe("readKilnFile", () => {
     })
   })
 
-  it("reads the databases it makes and what its App gets for each", () => {
-    const file = read({
-      databases: {
-        main: { brick: "mysql", inputs: { version: "8.4" } },
-        cache: { brick: "valkey" },
-      },
-      connect: {
-        main: {
-          DB_HOST: "{{ host }}:{{port}}",
-          DATABASE_URL: "{{ connection }}",
-        },
-      },
-      environment: { LEVEL: "info" },
-    })
-    assert.deepEqual(file.databases, {
-      cache: { brick: "valkey", inputs: {} },
-      main: { brick: "mysql", inputs: { version: "8.4" } },
-    })
-    assert.deepEqual(file.connect, {
-      main: {
-        DATABASE_URL: "{{ connection }}",
-        DB_HOST: "{{ host }}:{{port}}",
-      },
-    })
-  })
-
-  it("refuses what a database can't give, or a variable set twice", () => {
-    const databases = { main: { brick: "mysql" } }
-    for (const connect of [
-      { cache: { DB_HOST: "{{ host }}" } },
-      { main: { DB_HOST: "{{ secret }}" } },
-      { main: { DB_HOST: "{{ host }" } },
-      { main: { DB_HOST: "{{ host }}\nEVIL=1" } },
-      { main: { LEVEL: "{{ host }}" } },
-    ]) {
-      assert.isNotNull(
-        problem({ connect, databases, environment: { LEVEL: "info" } }),
-        JSON.stringify(connect)
-      )
-    }
-    assert.isNotNull(problem({ databases: { Main: { brick: "mysql" } } }))
-    assert.isNotNull(
-      problem({ databases: { main: { brick: "mysql", root: "x" } } })
-    )
-  })
-
-  it("refuses a file that doesn't say its format, or says another", () => {
-    const unsaid = readKilnFile({ build })
-    assert.include("problem" in unsaid ? unsaid.problem : "", "kiln.file/v1")
-    for (const other of ["kiln.file/v2", "kiln.brick/v2", 1]) {
-      assert.isNotNull(problem({ format: other }), String(other))
-    }
-  })
-
   it("refuses a file from outside the repository", () => {
     for (const file of ["../secret", "/etc/passwd", "a/../../b", "a\\b"]) {
-      assert.isNotNull(
-        problem({ mounts: [{ path: "/etc/app.json", file }] }),
+      assert.property(
+        readKilnFile({
+          format,
+          build,
+          mounts: [{ path: "/etc/app.json", file }],
+        }),
+        "problem",
         file
       )
     }

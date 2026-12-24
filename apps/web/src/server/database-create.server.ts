@@ -1,3 +1,5 @@
+import { applyInstallTags } from "@/server/tags.server"
+import { initializeAlias } from "@/effect/instance-aliases"
 import { randomBytes, randomUUID } from "node:crypto"
 
 import {
@@ -41,6 +43,7 @@ import {
 } from "@/server/managed-database-access"
 
 export interface CreateDatabaseInput {
+  alias?: string | undefined
   /** The Brick it runs, of Kiln's own catalog, by its source or its ID. */
   brick: string
   /** Generated when left out. Ignored by an engine with no named databases. */
@@ -87,7 +90,7 @@ export const createDatabase = operation<CreateDatabaseInput>()({
       createDatabaseHandler(
         { credentialId: actor.credentialId, user: person },
         input,
-        input.id
+        "install"
       )
     ),
   audit: ({ input }) => ({
@@ -106,16 +109,28 @@ export async function createDatabaseFor(
   caller: PersonCaller,
   {
     idempotencyKey,
+    tagIds,
     ...data
   }: Omit<CreateDatabaseInput, "id"> & {
     idempotencyKey: string
+    tagIds?: string[] | undefined
   }
 ) {
   const id = await reserveInstanceId(
     "database",
-    `database.create:${caller.user.id}:${idempotencyKey}`
+    `database.create:${caller.user.id}:${idempotencyKey}`,
+    null,
+    caller.credentialId
   )
-  return runOperationPromise(createDatabase, { ...data, id }, caller)
+  const { tags, ...created } = await runOperationPromise(
+    createDatabase,
+    { ...data, id },
+    caller
+  )
+  return {
+    ...created,
+    ...(await applyInstallTags(caller, [{ id, tags, tagIds }])),
+  }
 }
 
 /**
@@ -125,12 +140,17 @@ export async function createDatabaseFor(
 export async function createDatabaseHandler(
   caller: PersonCaller,
   data: CreateDatabaseInput,
-  id: string
+  mode: "install" | "copy"
 ) {
+  const { id } = data
   const subject = relaySubject(caller)
   const relay = await requiredRelay(data.relayId)
-  // Its engine is its Brick's type.
   const { definition, engine, source } = await requiredDatabaseBrick(data.brick)
+  const tags = mode === "install" ? (definition.tags ?? []) : []
+  await runAppEffect(
+    "database.alias",
+    initializeAlias(id, data.name, data.alias ?? definition.alias)
+  )
   // A database listens on its Brick's first port.
   const internalPort = definition.deploy?.ports?.[0]?.port
   if (typeof internalPort !== "number") {
@@ -236,5 +256,5 @@ export async function createDatabaseHandler(
     unregister,
   })
   publishDatabaseChange(relay.id, true)
-  return { ...placeholder, relayId: relay.id, relayName: relay.name }
+  return { ...placeholder, relayId: relay.id, relayName: relay.name, tags }
 }

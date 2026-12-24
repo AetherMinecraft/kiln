@@ -139,6 +139,10 @@ const ActivitySchema = Schema.Struct({
   after: Schema.String,
 })
 
+const WebhookConfigSchema = Schema.Struct({
+  url: Schema.optionalKey(Schema.String),
+})
+
 const ErrorBodySchema = Schema.Struct({ message: Schema.String })
 const decodeErrorBody = Schema.decodeUnknownOption(ErrorBodySchema)
 
@@ -201,6 +205,26 @@ export const getGitHubInstallationEffect = Effect.fn("github.app.installation")(
   }
 )
 
+/**
+ * Where the app is installed: the installation Kiln knows, if it's still
+ * there, or another, or null. Kiln creates its apps private, which GitHub
+ * installs only on the account that owns them.
+ */
+export const findGitHubInstallationEffect = Effect.fn(
+  "github.app.installation.find"
+)(function* (credentials: GitHubAppCredentials, knownId: number | null) {
+  const jwt = yield* githubAppJwt(credentials)
+  const installations = yield* githubRequest(
+    "GET",
+    "/app/installations?per_page=100",
+    Schema.Array(InstallationSchema),
+    { token: jwt }
+  )
+  return (
+    installations.find(({ id }) => id === knownId) ?? installations[0] ?? null
+  )
+})
+
 export const deleteGitHubInstallationEffect = Effect.fn("github.app.uninstall")(
   function* (credentials: GitHubAppCredentials, installationId: number) {
     const jwt = yield* githubAppJwt(credentials)
@@ -210,6 +234,40 @@ export const deleteGitHubInstallationEffect = Effect.fn("github.app.uninstall")(
       Schema.Unknown,
       { token: jwt }
     )
+  }
+)
+
+/** Where GitHub sends the app's webhooks. */
+export const getGitHubWebhookUrlEffect = Effect.fn("github.app.webhook.get")(
+  function* (credentials: GitHubAppCredentials) {
+    const jwt = yield* githubAppJwt(credentials)
+    const config = yield* githubRequest(
+      "GET",
+      "/app/hook/config",
+      WebhookConfigSchema,
+      { token: jwt }
+    )
+    return config.url ?? null
+  }
+)
+
+/**
+ * Has GitHub send the app's webhooks to `url` from now on, signed with the
+ * secret Kiln checks them with.
+ */
+export const setGitHubWebhookUrlEffect = Effect.fn("github.app.webhook.set")(
+  function* (
+    credentials: GitHubAppCredentials & { webhookSecret: string | null },
+    url: string
+  ) {
+    const jwt = yield* githubAppJwt(credentials)
+    yield* githubRequest("PATCH", "/app/hook/config", WebhookConfigSchema, {
+      body: {
+        ...(credentials.webhookSecret && { secret: credentials.webhookSecret }),
+        url,
+      },
+      token: jwt,
+    })
   }
 )
 
@@ -609,7 +667,7 @@ const isRetryableRequest = (error: unknown) =>
         error.reason.response.status >= 500)))
 
 function githubRequest<S extends Schema.Constraint>(
-  method: "DELETE" | "GET" | "POST",
+  method: "DELETE" | "GET" | "PATCH" | "POST",
   path: string,
   schema: S,
   options: {

@@ -6,7 +6,8 @@ import {
   CliChanges,
   CliRequests,
 } from "@workspace/contracts"
-import ts from "typescript"
+// TypeScript 7 no longer exposes the synchronous compiler API used here.
+import ts from "typescript-legacy"
 import { describe, expect, it } from "vite-plus/test"
 
 // Every server function is reachable by anyone who can send an HTTP request,
@@ -33,8 +34,8 @@ const publicServerFunctions: Record<string, string> = {
     "Lists only accounts this browser holds signed session cookies for",
   "browser-accounts.ts:switchBrowserAccountSession":
     "Authorized by this browser's signed cookie for the chosen session",
-  "browser-accounts.ts:getActiveBrowserAccountId":
-    "Returns only the id of the account this browser's cookie belongs to",
+  "browser-accounts.ts:getActiveBrowserAccount":
+    "Returns the active account ID and browser view so other tabs can follow",
   "browser-accounts.ts:resumeBrowserAccountSession":
     "Activates a session this browser already holds a signed cookie for",
   "backup-downloads.ts:getBackupDownloadShare":
@@ -79,6 +80,7 @@ const confirmedCliDeletions = [
 const readsOverPost: Record<string, string> = {
   "access.ts:getInvitationPreview":
     "Its token or key can set up the invited account, kept out of URLs",
+  "backups.ts:getRunningBackups": "Up to 64 targets, too many for a URL",
   "bricks.ts:loadBrickRecipe": "Its source URL may be signed, kept out of URLs",
   "databases.ts:getManagedDatabaseRows":
     "Its filters carry row values, kept out of URLs",
@@ -108,6 +110,7 @@ const readsOverPost: Record<string, string> = {
 // Server functions that change nothing an operation orders: sessions,
 // keystrokes, and signing what the browser takes to a Relay.
 const notOperations: Record<string, string> = {
+  "browser-accounts.ts:setPersonalView": "Sets only this browser's view cookie",
   "browser-accounts.ts:rememberActiveBrowserAccountSession":
     "Sets this browser's account cookie",
   "github-sync.ts:startGitHubConnection":
@@ -139,6 +142,7 @@ const sessionChecks = new Set([
 ])
 
 const webRoot = resolve(import.meta.dirname, "../..")
+const sourceRoot = `${resolve(webRoot, "src")}/`
 const authFile = resolve(webRoot, "src/server/auth.ts")
 const operationFile = resolve(webRoot, "src/operations/operation.ts")
 const durableOperationFile = resolve(webRoot, "src/operations/durable.ts")
@@ -302,11 +306,28 @@ function loadProgram() {
     }
   )
   if (!config) throw new Error("Could not read apps/web/tsconfig.json")
+  // The checks below follow references within `src` alone, by name and
+  // never by type, so libraries and other packages aren't read: reading
+  // them takes most of this file's time and leads nowhere. An import left
+  // out can only make a handler reach less, which fails the checks.
+  const options = { ...config.options, noLib: true, types: [] }
+  const host = ts.createCompilerHost(options)
+  const cache = ts.createModuleResolutionCache(webRoot, (name) => name, options)
+  host.resolveModuleNameLiterals = (literals, containingFile) =>
+    literals.map(({ text }) => {
+      const { resolvedModule } = /^(?:\.|@\/)/.test(text)
+        ? ts.resolveModuleName(text, containingFile, options, host, cache)
+        : { resolvedModule: undefined }
+      return resolvedModule?.resolvedFileName.startsWith(sourceRoot)
+        ? { resolvedModule }
+        : { resolvedModule: undefined }
+    })
   const program = ts.createProgram({
     rootNames: config.fileNames.filter(
-      (file) => file.includes("/src/") && !/\.test\.tsx?$/.test(file)
+      (file) => file.startsWith(sourceRoot) && !/\.test\.tsx?$/.test(file)
     ),
-    options: config.options,
+    options,
+    host,
   })
   return { program, checker: program.getTypeChecker() }
 }
@@ -320,10 +341,7 @@ interface ServerFunctionHandler {
 function serverFunctionHandlers(program: ts.Program) {
   const handlers: Array<ServerFunctionHandler> = []
   for (const file of program.getSourceFiles()) {
-    if (
-      file.isDeclarationFile ||
-      !file.fileName.startsWith(resolve(webRoot, "src"))
-    ) {
+    if (file.isDeclarationFile || !file.fileName.startsWith(sourceRoot)) {
       continue
     }
     const visit = (node: ts.Node) => {
@@ -553,9 +571,7 @@ function isDynamicImport(node: ts.Node): node is ts.CallExpression {
 
 function isSourceDeclaration(node: ts.Node) {
   const file = node.getSourceFile()
-  return (
-    !file.isDeclarationFile && file.fileName.startsWith(resolve(webRoot, "src"))
-  )
+  return !file.isDeclarationFile && file.fileName.startsWith(sourceRoot)
 }
 
 function isSessionCheck(declaration: ts.Node) {

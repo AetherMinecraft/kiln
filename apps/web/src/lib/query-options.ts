@@ -1,5 +1,6 @@
 import {
   infiniteQueryOptions,
+  keepPreviousData,
   mutationOptions,
   queryOptions,
 } from "@tanstack/react-query"
@@ -15,8 +16,25 @@ import type {
 import type { BackupTarget } from "@workspace/contracts"
 import { getAccessCapabilities, getInvitationPreview } from "@/server/access"
 import type { InvitationReference } from "@/lib/invitation-auth"
+import { outdateBackupRuns } from "@/lib/pending-backup-runs"
 import { getAppDestinations } from "@/server/app-destinations"
-import { getActivity } from "@/server/activity"
+import {
+  getAppRegistryLogins,
+  getRegistryLogins,
+} from "@/server/registry-logins"
+import { getVariableScopes, getVariableTable } from "@/server/shared-values"
+import { listUsers } from "@/server/users"
+import {
+  getActivityPage,
+  getActivityPeople,
+  type ActivityPage,
+} from "@/server/activity"
+import {
+  joinActivityPages,
+  normalizeActivityFilters,
+  type ActivityFilters,
+  type ActivityRange,
+} from "@/lib/activity-query"
 import {
   getAppBackups,
   getBackupPolicy,
@@ -24,8 +42,19 @@ import {
   getBackupUsage,
   getUnfinishedRestores,
 } from "@/server/backups"
+import { getTagRetention } from "@/server/backup-tag-retention"
 import { getBackupStorage } from "@/server/backup-storage"
-import { getKilnInstallationId } from "@/server/kiln-settings"
+import {
+  getKilnHeartbeat,
+  getKilnInstallationId,
+  getKilnSettings,
+} from "@/server/kiln-settings"
+import { getKilnWatch } from "@/server/kiln-watch"
+import {
+  getLogDrain,
+  getLogDrainApps,
+  getLogDrainRelays,
+} from "@/server/log-drain"
 import { getKilnPlatform } from "@/server/platform"
 import { getRecoveryCodeStatus } from "@/server/recovery-code"
 import {
@@ -50,6 +79,7 @@ import {
 } from "@/server/github-sync"
 import {
   getDomainSettings,
+  getRouteDomainSuffixes,
   getInstanceDomain,
   getManualWebHostnames,
   getResourceWebHostnames,
@@ -100,7 +130,7 @@ import {
   getRelayHostFiles,
   getRelays,
 } from "@/server/relays"
-import { getTunnels, getTunnelBricks } from "@/server/tunnels"
+import { getTunnels, getTunnelBricks, getTunnelRoot } from "@/server/tunnels"
 import { getAuthState } from "@/server/auth"
 import type { ReleaseHistoryCursor } from "@/effect/kiln-release-feed"
 import type { UpdateEligibility } from "@/server/updates"
@@ -122,6 +152,7 @@ import {
   getSchedules,
   getScheduleVolumeOptions,
 } from "@/server/schedules"
+import { openWithInfiniteQuery } from "@/lib/page-reads"
 import type { RelayFleetSnapshot } from "@/lib/relay-fleet"
 import { readRelayReachability } from "@/lib/relay-reachability"
 import type { ServerNavigationInput } from "@/lib/server-navigation"
@@ -129,6 +160,10 @@ import {
   getInfraServerDirectory,
   getServerNavigation,
 } from "@/server/infra-directory"
+import { alertPageSize, type AlertScope } from "@/lib/alerts"
+import { getUptime, getUptimePreferences } from "@/server/uptime"
+import { getAlertChannels } from "@/server/alert-channels"
+import { getAlerts } from "@/server/alerts"
 import {
   getAppDeployments,
   getAppDeployStates,
@@ -142,6 +177,7 @@ import {
   getInstanceGroupById,
   getInstanceGroups,
 } from "@/server/instance-groups"
+import { getTags } from "@/server/tags"
 import { getRepositoryKilnFile } from "@/server/kiln-file"
 import {
   getAppBricks,
@@ -168,6 +204,26 @@ const disconnectedRelayPollDelayMs = 15_000
 const relayPollHeaders = { "x-kiln-request-purpose": "relay-poll" }
 
 export const queryKeys = {
+  uptime: {
+    all: ["uptime"] as const,
+    instance: (id: string) => ["uptime", "instance", id] as const,
+    list: ["uptime", "list"] as const,
+    preferences: ["uptime", "preferences"] as const,
+  },
+  alertChannels: ["alert-channels"] as const,
+  alerts: {
+    all: ["alerts"] as const,
+    open: ["alerts", "open"] as const,
+    resolved: (scope: AlertScope | undefined) =>
+      ["alerts", "resolved", scope ?? null] as const,
+  },
+  securityPolicies: {
+    all: ["security-policies"] as const,
+    directory: ["security-policies", "directory"] as const,
+    instances: ["security-policies", "instance"] as const,
+    writeLimit: ["cli-write-limit"] as const,
+  },
+  linkedClis: ["account", "linked-clis"] as const,
   auth: {
     state: ["auth", "state"] as const,
   },
@@ -175,9 +231,14 @@ export const queryKeys = {
     capabilities: ["access", "capabilities"] as const,
     invitation: (token: string) => ["access", "invitation", token] as const,
   },
-  activity: (from?: string, to?: string) => ["activity", { from, to }] as const,
+  activity: {
+    all: ["activity"] as const,
+    page: (filters: ActivityFilters) => ["activity", "page", filters] as const,
+    people: (range: ActivityRange) => ["activity", "people", range] as const,
+  },
   backups: {
     runs: backupRunsQueryKey,
+    tagRetention: ["backups", "tag-retention"] as const,
     policy: (relayId: string, target: BackupTarget) =>
       ["backups", "policy", relayId, target.kind, target.id] as const,
     storage: ["backups", "storage"] as const,
@@ -219,6 +280,12 @@ export const queryKeys = {
       ["github-sync", "repository-count", connectionId] as const,
     runs: ["github-sync", "runs"] as const,
     sources: ["github-sync", "sources"] as const,
+  },
+  registryLogins: {
+    all: ["registry-logins"] as const,
+    app: (relayId: string, appId: string) =>
+      ["registry-logins", "app", relayId, appId] as const,
+    list: ["registry-logins", "list"] as const,
   },
   hearthEdge: ["hearth", "edge"] as const,
   // Apart from its source's keys, so their changes don't read the file from
@@ -353,8 +420,16 @@ export const queryKeys = {
   // The installation's settings, and where each Relay stands with them.
   kilnSettings: {
     all: ["kiln-settings"] as const,
+    heartbeat: ["kiln-settings", "heartbeat"] as const,
+    watch: ["kiln-settings", "watch"] as const,
     installationId: ["kiln-installation-id"] as const,
     rows: ["kiln-settings", "rows"] as const,
+  },
+  logDrain: {
+    all: ["log-drain"] as const,
+    apps: ["log-drain", "apps"] as const,
+    relays: ["log-drain", "relays"] as const,
+    state: ["log-drain", "state"] as const,
   },
   recoveryCode: ["recovery-code"] as const,
   // The eligibility and latest-release reads sit under the overview, so
@@ -366,7 +441,10 @@ export const queryKeys = {
   releaseHistory: ["updates", "release-history"] as const,
   relayRelease: (relayId: string, version: string) =>
     ["updates", "relay", relayId, version] as const,
+  sharedValues: ["shared-values"] as const,
   instanceFavorites: ["instance-favorites"] as const,
+  instanceTags: ["instance-tags"] as const,
+  instanceTagEffects: ["instance-tags", "effects"] as const,
   icons: {
     index: ["icons", "index"] as const,
     details: ["icons", "details"] as const,
@@ -441,6 +519,35 @@ function mergeRelaySnapshotInstance(
   }
 }
 
+export const variableTableQueryOptions = queryOptions({
+  queryKey: [...queryKeys.sharedValues, "table"] as const,
+  queryFn: ({ signal }) => getVariableTable({ signal }),
+})
+
+export const variableScopesQueryOptions = queryOptions({
+  queryKey: [...queryKeys.sharedValues, "scopes"] as const,
+  queryFn: ({ signal }) => getVariableScopes({ signal }),
+  staleTime: 30_000,
+})
+
+export function adminUsersQueryOptions(search: string) {
+  return infiniteQueryOptions({
+    queryKey: ["users", "list", search],
+    initialPageParam: 0,
+    queryFn: ({ pageParam }) =>
+      listUsers({ data: { search, offset: pageParam, limit: 50 } }),
+    getNextPageParam: (last) => last.nextCursor,
+    // The realtime access topic invalidates the users prefix, so this list
+    // stays fresh without a poll.
+    placeholderData: keepPreviousData,
+  })
+}
+
+// Both Access and Kiln Users open on this list.
+export function preloadAdminUsers(queryClient: QueryClient) {
+  return openWithInfiniteQuery(queryClient, adminUsersQueryOptions(""))
+}
+
 export function authStateQueryOptions() {
   return queryOptions({
     queryKey: queryKeys.auth.state,
@@ -454,18 +561,25 @@ export function backupRunsInfiniteQueryOptions(input: BackupRunsQuery) {
   const { cursor: _, ...query } = normalized
   return infiniteQueryOptions({
     queryKey: queryKeys.backups.runs(query),
-    queryFn: ({ pageParam, signal }) =>
-      getBackupRunsPage({
+    queryFn: ({ client, pageParam, queryKey, signal }) => {
+      // Whatever rereads the list starts here, at its first page.
+      if (pageParam === null) outdateBackupRuns(client, queryKey)
+      return getBackupRunsPage({
         data: { ...query, cursor: pageParam },
         signal,
-      }),
+      })
+    },
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.nextCursor,
     placeholderData: (previousData, previousQuery) => {
       const previousInput = previousQuery
         ? backupRunsInputFromQueryKey(previousQuery.queryKey)
         : null
-      return backupRunScopesEqual(previousInput?.scope, query.scope)
+      // Whole Apps have no target scope. Keep previous rows only within
+      // the same App, never when crossing into or out of its results.
+      return previousInput?.app?.appId === query.app?.appId &&
+        previousInput?.app?.relayId === query.app?.relayId &&
+        backupRunScopesEqual(previousInput?.scope, query.scope)
         ? previousData
         : undefined
     },
@@ -540,6 +654,14 @@ export function backupUsageQueryOptions(relayId: string, target: BackupTarget) {
     queryFn: () => getBackupUsage({ data: { relayId, target } }),
     retry: false,
     staleTime: Infinity,
+  })
+}
+
+export function tagRetentionQueryOptions() {
+  return queryOptions({
+    queryKey: queryKeys.backups.tagRetention,
+    queryFn: () => getTagRetention(),
+    staleTime: 5000,
   })
 }
 
@@ -714,10 +836,16 @@ export function managedDatabaseDirectoryQueryOptions() {
   })
 }
 
-export function serverDirectoryQueryOptions() {
+// A small set of known IDs can be resolved without shipping the fleet.
+// Keep selections under the same prefix so every directory change reaches them.
+export function serverDirectoryQueryOptions(ids?: string[]) {
+  const selected = ids?.slice().sort()
   return queryOptions({
-    queryKey: queryKeys.servers.directory,
-    queryFn: ({ signal }) => getInfraServerDirectory({ signal }),
+    queryKey: selected
+      ? ([...queryKeys.servers.directory, selected] as const)
+      : queryKeys.servers.directory,
+    queryFn: ({ signal }) =>
+      getInfraServerDirectory({ signal, data: selected }),
     refetchOnWindowFocus: false,
     staleTime: 30_000,
   })
@@ -816,17 +944,56 @@ export function accessCapabilitiesQueryOptions() {
   })
 }
 
-export function activityQueryOptions(from?: string, to?: string) {
+/**
+ * One page of Activity. The server reads only so far back at a time for what
+ * it's asked for; a page that found nothing yet goes on from there, so a list
+ * never looks empty before all of it was read. A Relay that didn't answer for
+ * part of that is missing from the page.
+ */
+export async function readActivityPage(
+  filters: ActivityFilters,
+  cursor: string | null,
+  signal?: AbortSignal
+): Promise<ActivityPage> {
+  let read: ActivityPage | undefined
+  while (true) {
+    const page = await getActivityPage({
+      data: { ...filters, cursor },
+      ...(signal ? { signal } : {}),
+    })
+    read = read ? joinActivityPages(read, page) : page
+    if (read.items.length > 0 || read.nextCursor === null) return read
+    cursor = read.nextCursor
+  }
+}
+
+// Kept current by `refreshActivity`, which reads only what's new: a refetch
+// would read every page someone has scrolled through again.
+export function activityInfiniteQueryOptions(filters: ActivityFilters) {
+  const query = normalizeActivityFilters(filters)
+  return infiniteQueryOptions({
+    queryKey: queryKeys.activity.page(query),
+    queryFn: ({ pageParam, signal }) =>
+      readActivityPage(query, pageParam, signal),
+    initialPageParam: null as string | null,
+    getNextPageParam: (page) => page.nextCursor,
+    placeholderData: keepPreviousData,
+    // New events shift every row, so comparing by position would make each a
+    // new object. A refresh compares them by ID.
+    structuralSharing: false,
+    // Going back to a list, as when a search is cleared, is no refetch either.
+    staleTime: "static",
+  })
+}
+
+/** Who Activity can be narrowed to, for what happened in a range. */
+export function activityPeopleQueryOptions({ from, to }: ActivityRange) {
+  const range = { ...(from ? { from } : {}), ...(to ? { to } : {}) }
   return queryOptions({
-    queryKey: queryKeys.activity(from, to),
-    queryFn: () =>
-      getActivity({
-        data: {
-          ...(from ? { from } : {}),
-          ...(to ? { to } : {}),
-        },
-      }),
-    staleTime: 10_000,
+    queryKey: queryKeys.activity.people(range),
+    queryFn: () => getActivityPeople({ data: range }),
+    placeholderData: keepPreviousData,
+    staleTime: 60_000,
   })
 }
 
@@ -857,6 +1024,12 @@ export function iconDetailsQueryOptions(subject: IconSubject) {
     staleTime: 30_000,
   })
 }
+
+export const tagsQuery = queryOptions({
+  queryKey: queryKeys.instanceTags,
+  queryFn: ({ signal }) => getTags({ signal }),
+  staleTime: 5_000,
+})
 
 export function instanceFavoritesQueryOptions() {
   return queryOptions({
@@ -1041,7 +1214,8 @@ export function relayControlDialQueryOptions(relayId: string) {
   return queryOptions({
     queryFn: () => getRelayConnection({ data: { id: relayId } }),
     queryKey: queryKeys.relayControlDial(relayId),
-    refetchInterval: 30_000,
+    // Reachability is pushed. Sample the ping and route diagnostics while visible.
+    refetchInterval: 10_000,
     staleTime: 10_000,
   })
 }
@@ -1082,12 +1256,82 @@ export function kilnPlatformQueryOptions() {
   })
 }
 
+/**
+ * Kiln's settings, one row each, as the installation's settings table and
+ * the Relays' answers have them. Read again whenever Hearth says one
+ * changed, so a row someone else saved shows at once.
+ */
+export function kilnSettingsQueryOptions() {
+  return queryOptions({
+    queryKey: queryKeys.kilnSettings.rows,
+    queryFn: () => getKilnSettings(),
+    refetchOnReconnect: false,
+    refetchOnWindowFocus: false,
+    staleTime: Infinity,
+  })
+}
+
+/**
+ * How the heartbeat is getting there. Hearth says when that changes; it's
+ * read again meanwhile for when the last one was sent.
+ */
+export function kilnHeartbeatQueryOptions() {
+  return queryOptions({
+    queryKey: queryKeys.kilnSettings.heartbeat,
+    queryFn: () => getKilnHeartbeat(),
+    refetchInterval: 60_000,
+    staleTime: 30_000,
+  })
+}
+
+/** How Kiln looks to the Relays that watch it, asked of them while shown. */
+export function kilnWatchQueryOptions() {
+  return queryOptions({
+    queryKey: queryKeys.kilnSettings.watch,
+    queryFn: () => getKilnWatch(),
+    refetchInterval: 15_000,
+    retry: false,
+    staleTime: 5_000,
+  })
+}
+
 /** This installation's ID, which never changes while Hearth runs. */
 export function kilnInstallationIdQueryOptions() {
   return queryOptions({
     queryKey: queryKeys.kilnSettings.installationId,
     queryFn: () => getKilnInstallationId(),
     staleTime: Infinity,
+  })
+}
+
+/** Where the installation's logs go. Read again when Hearth says it changed. */
+export function logDrainQueryOptions() {
+  return queryOptions({
+    queryKey: queryKeys.logDrain.state,
+    queryFn: () => getLogDrain(),
+    refetchOnReconnect: false,
+    refetchOnWindowFocus: false,
+    staleTime: Infinity,
+  })
+}
+
+/** How each Relay's logs are getting there, asked of them while it's shown. */
+export function logDrainRelaysQueryOptions() {
+  return queryOptions({
+    queryKey: queryKeys.logDrain.relays,
+    queryFn: () => getLogDrainRelays(),
+    refetchInterval: 5_000,
+    retry: false,
+    staleTime: 3_000,
+  })
+}
+
+/** The Apps the drain could be. */
+export function logDrainAppsQueryOptions() {
+  return queryOptions({
+    queryKey: queryKeys.logDrain.apps,
+    queryFn: () => getLogDrainApps(),
+    staleTime: 10_000,
   })
 }
 
@@ -1101,6 +1345,15 @@ export function recoveryCodeStatusQueryOptions() {
     queryFn: () => getRecoveryCodeStatus(),
     retry: false,
     staleTime: 5 * 60_000,
+  })
+}
+
+export function tunnelRootQueryOptions(id: string) {
+  return queryOptions({
+    queryKey: ["tunnel-root", id],
+    queryFn: () => getTunnelRoot({ data: id }),
+    retry: false,
+    staleTime: 10_000,
   })
 }
 
@@ -1305,6 +1558,13 @@ export function brickVersionsQueryOptions(type: string, variant: string) {
   })
 }
 
+export function routeDomainSuffixesQueryOptions() {
+  return queryOptions({
+    queryKey: [...queryKeys.domains.settings, "route-suffixes"] as const,
+    queryFn: ({ signal }) => getRouteDomainSuffixes({ signal }),
+  })
+}
+
 export function domainSettingsQueryOptions() {
   return queryOptions({
     queryKey: queryKeys.domains.settings,
@@ -1439,6 +1699,24 @@ export function githubSourcesQueryOptions() {
   return queryOptions({
     queryKey: queryKeys.github.sources,
     queryFn: () => getGitHubSources(),
+  })
+}
+
+/** The saved registry logins the viewer may use or manage. */
+export function registryLoginsQueryOptions() {
+  return queryOptions({
+    queryKey: queryKeys.registryLogins.list,
+    queryFn: ({ signal }) => getRegistryLogins({ signal }),
+    staleTime: 30_000,
+  })
+}
+
+/** The registry logins an App uses, for those who manage it. */
+export function appRegistryLoginsQueryOptions(relayId: string, appId: string) {
+  return queryOptions({
+    queryKey: queryKeys.registryLogins.app(relayId, appId),
+    queryFn: ({ signal }) =>
+      getAppRegistryLogins({ data: { appId, relayId }, signal }),
   })
 }
 
@@ -1716,5 +1994,84 @@ export function relayFileActivityQueryOptions(
         getRelayFileActivity({ data: { instanceId, relayId }, signal })
       ),
     staleTime: 15_000,
+  })
+}
+
+// Checks go by every minute, and only a change of state wakes the page.
+const uptimeRefreshMs = 60_000
+
+/** How reachable each App and Relay this person can see is. */
+export function uptimeQueryOptions() {
+  return queryOptions({
+    queryKey: queryKeys.uptime.list,
+    queryFn: () => getUptime({ data: {} }),
+    refetchInterval: uptimeRefreshMs,
+    staleTime: uptimeRefreshMs,
+  })
+}
+
+/** How the signed-in person wants the Apps they own checked. */
+export function uptimePreferencesQueryOptions() {
+  return queryOptions({
+    queryKey: queryKeys.uptime.preferences,
+    queryFn: () => getUptimePreferences(),
+    staleTime: Infinity,
+  })
+}
+
+/** How reachable one App is, or null when it isn't checked. */
+export function appUptimeQueryOptions(appId: string) {
+  return queryOptions({
+    queryKey: queryKeys.uptime.instance(appId),
+    queryFn: async () =>
+      (await getUptime({ data: { instanceId: appId } })).apps[0] ?? null,
+    refetchInterval: uptimeRefreshMs,
+    staleTime: uptimeRefreshMs,
+  })
+}
+
+/** How reachable one Relay is, or null for someone who can't see it. */
+export function relayUptimeQueryOptions(relayId: string) {
+  return queryOptions({
+    queryKey: queryKeys.uptime.instance(relayId),
+    queryFn: async () =>
+      (await getUptime({ data: { instanceId: relayId } })).relays[0] ?? null,
+    refetchInterval: uptimeRefreshMs,
+    staleTime: uptimeRefreshMs,
+  })
+}
+
+/** What was wrong and is over, newest first. */
+export function resolvedAlertsQueryOptions(scope: AlertScope | undefined) {
+  return infiniteQueryOptions({
+    queryKey: queryKeys.alerts.resolved(scope),
+    queryFn: ({ pageParam }) =>
+      getAlerts({ data: { before: pageParam, scope, state: "resolved" } }),
+    getNextPageParam: (page) => {
+      const last = page.length < alertPageSize ? undefined : page.at(-1)
+      return last && { alertId: last.alertId, openedAt: last.openedAt }
+    },
+    initialPageParam: undefined as
+      | { alertId: string; openedAt: number }
+      | undefined,
+    staleTime: Infinity,
+  })
+}
+
+/** Where alerts are sent for everyone, for those who run Kiln. */
+export function alertChannelsQueryOptions() {
+  return queryOptions({
+    queryKey: queryKeys.alertChannels,
+    queryFn: () => getAlertChannels(),
+    staleTime: Infinity,
+  })
+}
+
+/** Everything wrong now that this person can see. */
+export function openAlertsQueryOptions() {
+  return queryOptions({
+    queryKey: queryKeys.alerts.open,
+    queryFn: () => getAlerts({ data: { state: "open" } }),
+    staleTime: Infinity,
   })
 }

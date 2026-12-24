@@ -47,6 +47,7 @@ import type {
   RelayControlResponse,
   RelayControlOperation,
   RelayDialBinding,
+  RelayDialIssue,
   RelayOperationLookup,
   RelaySnapshot,
 } from "@workspace/contracts"
@@ -168,6 +169,8 @@ export interface ControlSocketOptions {
    * control connection (`auth.response`'s `dial`), or forgets it on null.
    */
   readonly saveDial?: (clientId: string, url: string | null) => void
+  readonly dialIssue?: (clientId: string) => RelayDialIssue
+  readonly hearthDisconnected?: (clientId: string) => void
   readonly server: Server
   readonly state: RelayStateStore["Service"]
 }
@@ -705,6 +708,7 @@ function authenticateSocket(
   socket.once("close", (code, reason) => {
     if (authenticatedClient) {
       logSessionClosed(code, reason.toString())
+      if (!dial) options.hearthDisconnected?.(authenticatedClient.id)
     }
     authenticationTimeoutFiber.interruptUnsafe()
     authenticationAttempt?.interruptUnsafe()
@@ -1338,7 +1342,26 @@ function authenticateSocket(
       }
       send(socket, snapshot)
       if (socket.readyState !== WebSocket.OPEN) return
+      // Reuse the snapshot cadence, keeping this client's reachability out
+      // of the node snapshot shared with other Hearths.
+      let lastIssue: RelayDialIssue | undefined
+      const reportDial = () => {
+        const issue = options.dialIssue?.(client.id)
+        if (issue === undefined || issue === lastIssue) return
+        lastIssue = issue
+        const event: RelayControlEvent = {
+          event: "relay.dial",
+          id: randomUUID(),
+          payload: issue,
+          seq: ++eventSequence,
+          type: "event",
+          v: 1,
+        }
+        send(socket, event)
+      }
+      reportDial()
       unsubscribeSnapshots = options.subscribeSnapshots((payload) => {
+        reportDial()
         const previous = previousSnapshot
         const next = payload as RelaySnapshot
         previousSnapshot = next
@@ -1772,12 +1795,19 @@ function actionForRequest(request: RelayControlRequest): RelayAction | null {
     case "relay.update.status":
     case "relay.resources.read":
     case "relay.capacity.read":
+    case "relay.kiln-watch.read":
+    case "relay.log-drain.read":
       return "relay.read"
     case "relay.update.apply":
       return "relay.update"
     // Updating already restarts the Relay.
     case "relay.restart":
       return "relay.update"
+    // Whatever asking for what waits takes.
+    case "relay.restart.wait.end":
+      return objectString(request.payload, "before") === "hostRestart"
+        ? "relay.terminal"
+        : "relay.update"
     case "relay.rename":
       return "relay.rename"
     // Holding the Relay paused freezes it for every Hearth.
@@ -1785,6 +1815,10 @@ function actionForRequest(request: RelayControlRequest): RelayAction | null {
       return "relay.configure"
     // Only a Hearth of the Relay's installation, which the handler checks.
     case "relay.settings.write":
+    case "relay.kiln-watch.write":
+    case "relay.kiln-watch.hold":
+    case "relay.kiln-watch.test":
+    case "relay.log-drain.write":
       return "relay.configure"
     case "relay.audit.list":
       return "relay.audit.read"
@@ -1811,14 +1845,17 @@ function actionForRequest(request: RelayControlRequest): RelayAction | null {
     case "relay.desktop.heartbeat":
     case "relay.desktop.detach":
       return "relay.terminal"
-    // A root shell on the host could reboot it anyway, or update it.
+    // These actions use the same root access as the host terminal.
     case "relay.host.restart":
+    case "relay.host.filesystem.inspect":
+    case "relay.host.filesystem.expand":
     case "relay.host.packages.read":
     case "relay.host.packages.update":
       return "relay.terminal"
     case "relay.host.read":
     case "relay.proxy.read":
     case "relay.web.reach":
+    case "relay.uptime.check":
     case "relay.security.targets":
     case "relay.security.inventory":
       return "relay.read"
@@ -2007,6 +2044,7 @@ function actionForRequest(request: RelayControlRequest): RelayAction | null {
     case "schedule.remove":
       return "schedule.write"
     case "schedule.overview":
+    case "schedule.outcomes":
       return "schedule.read"
     case "instance.create":
     case "instance.provision.prepare":

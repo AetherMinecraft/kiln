@@ -19,12 +19,9 @@ import { Button } from "@workspace/ui/components/button"
 
 import { socialLinks } from "@/lib/social-links"
 
+import { KilnFileExample } from "~/components/kiln-file-example"
 import { CyclingWord } from "~/components/cycling-word"
-import { ComingSoon } from "~/components/coming-soon"
-import {
-  InstallCommand,
-  useInstallCommand,
-} from "~/components/install-command"
+import { InstallCommand, useInstallCommand } from "~/components/install-command"
 import { ClientDemo } from "~/components/demos/client-demo"
 import { BrandSvg } from "~/components/brand-svg"
 import { KindsSection } from "~/components/kinds-section"
@@ -35,7 +32,6 @@ import {
 import { signUpUrl } from "~/lib/plans"
 import { brandMarks } from "~/lib/brand-marks"
 import { comingSoon } from "~/lib/coming-soon"
-import { newTab } from "~/lib/new-tab"
 import { pageHead, siteName, siteStructuredData, siteUrlOf } from "~/lib/seo"
 import { useSiteConfig } from "~/lib/use-site-config"
 
@@ -45,8 +41,15 @@ const OverviewDemo = React.lazy(
 )
 
 export const Route = createFileRoute("/")({
+  // The console demo's first frame is in the HTML; its clock starts here so
+  // the browser draws the same one.
+  loader: () => ({ now: Date.now() }),
   head: ({ matches }) => ({
-    ...pageHead({ matches, path: "/", title: siteName }),
+    ...pageHead({
+      matches,
+      path: "/",
+      title: `${siteName} — Self-Hosted App Deployment & Game Server Management`,
+    }),
     scripts: [
       {
         type: "application/ld+json",
@@ -67,6 +70,7 @@ function HomePage() {
       <Kinds />
       <Editor />
       <Relays />
+      <KilnFile />
       <Features />
       <SelfHost />
     </>
@@ -83,7 +87,8 @@ const heroWords = [
 ]
 
 function Hero() {
-  const { docsUrl, hearthUrl } = useSiteConfig()
+  const { hearthUrl } = useSiteConfig()
+  const { now } = Route.useLoaderData()
   return (
     <section className="relative overflow-hidden">
       <div
@@ -114,24 +119,21 @@ function Hero() {
                 <Button asChild className="h-11 px-5 text-[0.9375rem]">
                   <a href={signUpUrl(hearthUrl)}>Get started</a>
                 </Button>
-                <ComingSoon soon={comingSoon.docs} label="Read the docs">
-                  <Button
-                    asChild
-                    variant="outline"
-                    className="h-11 px-5 text-[0.9375rem]"
-                  >
-                    <a href={docsUrl} {...newTab}>
-                      Read the docs
-                    </a>
-                  </Button>
-                </ComingSoon>
+
+                <Button
+                  asChild
+                  variant="outline"
+                  className="h-11 px-5 text-[0.9375rem]"
+                >
+                  <Link to="/docs">Read the docs</Link>
+                </Button>
               </div>
             )}
           </div>
         </div>
 
         <figure className="-mx-3 mt-12 sm:mx-0 sm:mt-16">
-          <ClientDemo
+          <React.Suspense
             fallback={
               <div className="flex flex-col gap-3">
                 <DemoFrame
@@ -142,8 +144,8 @@ function Hero() {
               </div>
             }
           >
-            <HearthDemo view="console" />
-          </ClientDemo>
+            <HearthDemo view="console" now={now} />
+          </React.Suspense>
         </figure>
       </div>
     </section>
@@ -206,9 +208,10 @@ const editorFeatures: Array<{
 ]
 
 function Editor() {
+  const { now } = Route.useLoaderData()
   return (
-    <section className="border-t border-border">
-      <div className="site-container py-20 sm:py-28">
+    <section className="border-t border-border py-20 sm:py-28">
+      <div id="editor" className="site-container">
         <SectionHeading title="A file editor in your browser">
           Browse, edit, and share every file on your servers.
         </SectionHeading>
@@ -241,9 +244,8 @@ function Editor() {
                 className="h-[40rem] sm:h-[44rem]"
               />
             }
-            whenVisible
           >
-            <HearthDemo view="files" />
+            <HearthDemo view="files" now={now} />
           </ClientDemo>
         </div>
       </div>
@@ -290,6 +292,40 @@ function Relays() {
             how it connects, or drag to look around.
           </figcaption>
         </figure>
+      </div>
+    </section>
+  )
+}
+
+function KilnFile() {
+  return (
+    <section className="border-t border-border py-16 sm:py-20">
+      <div
+        id="kiln-file"
+        className="site-container grid gap-10 lg:grid-cols-12 lg:items-center lg:gap-16"
+      >
+        <div className="lg:col-span-5">
+          <SectionHeading title="Host your site with just one file">
+            Add <code className="font-mono">kiln.yaml</code> beside your
+            Dockerfile. Kiln builds your site, serves it on your domain, and
+            connects MySQL and Redis.
+          </SectionHeading>
+          <p className="site-copy mt-5 text-muted-foreground">
+            Push to GitHub and choose{" "}
+            <strong className="font-medium text-foreground">Follow</strong> when
+            you add the App. Kiln reads the file on every deploy.
+          </p>
+          <Link
+            to="/docs/$slug"
+            params={{ slug: "kiln-file" }}
+            className="mt-6 inline-block font-medium underline underline-offset-4 hover:text-primary-ink"
+          >
+            Kiln file reference
+          </Link>
+        </div>
+        <div className="min-w-0 lg:col-span-7">
+          <KilnFileExample />
+        </div>
       </div>
     </section>
   )
@@ -378,9 +414,9 @@ function Features() {
 }
 
 function SelfHost() {
-  const { docsUrl } = useSiteConfig()
   const installCommand = useInstallCommand()
-  const cliCommand = useInstallCommand({ cli: true })
+  const cliCommand = useInstallCommand("--cli")
+  const skillCommand = useInstallCommand("--skill")
   return (
     <section className="border-t border-border">
       <div className="site-container grid gap-12 py-20 sm:py-28 lg:grid-cols-12 lg:items-center lg:gap-16">
@@ -390,13 +426,10 @@ function SelfHost() {
             panel.
           </SectionHeading>
           <div className="mt-8 flex flex-wrap gap-3">
-            <ComingSoon soon={comingSoon.docs} label="Install Kiln">
-              <Button asChild className="h-11 px-5 text-[0.9375rem]">
-                <a href={docsUrl} {...newTab}>
-                  Install Kiln
-                </a>
-              </Button>
-            </ComingSoon>
+            <Button asChild className="h-11 px-5 text-[0.9375rem]">
+              <Link to="/docs">Install Kiln</Link>
+            </Button>
+
             <Button
               asChild
               variant="outline"
@@ -419,8 +452,18 @@ function SelfHost() {
             title="On your computer, for the kiln command"
             command={cliCommand}
           >
-            Then sign in with <code className="font-mono">kiln login</code> and
-            your Kiln’s address. Linux and macOS.
+            On Linux or macOS, sign in with{" "}
+            <code className="font-mono">kiln login</code> and your Kiln’s
+            address. Run <code className="font-mono">kiln about</code> for the
+            guides bundled with your version.
+          </InstallStep>
+          <InstallStep
+            title="In your project, for coding agents"
+            command={skillCommand}
+          >
+            Install the Kiln skill on Linux or macOS. Add{" "}
+            <code className="font-mono">--global</code> for all your projects or{" "}
+            <code className="font-mono">--cli</code> to keep the CLI too.
           </InstallStep>
         </div>
       </div>

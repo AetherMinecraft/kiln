@@ -2,7 +2,7 @@
 
 Kiln checks the software it runs against known vulnerabilities, says plainly
 whether each image and host is safe, and offers what fixes it. Kiln's
-**Security** page (`/kiln/info/security`, for platform administrators) lists every
+**Security** page (`/kiln/security`, for platform administrators) lists every
 image and Relay host, worst first, narrowed with the instance picker. A
 resource's Info rail has a **Security** row with the same word on what it runs,
 for anyone who can see it. It never moves the page, and for administrators it
@@ -84,12 +84,14 @@ Relay stays covered:
    producing an SBOM (a Syft JSON document). An image is identified by its
    content-addressed ID, so each one is inventoried once; redeploying to a new
    image inventories that image. The host's packages change outside Kiln, so
-   its inventory is collected again once a day, or when someone scans now.
+   Kiln's **Security inventory** [automation](schedules.md#kiln-automations)
+   asks for a new host inventory daily by default, as does scanning now.
 2. **Matching, in Hearth.** Hearth keeps every inventory in its database and
    checks each against [Grype](https://github.com/anchore/grype)'s
    vulnerability database: when it arrives, and all of them again whenever
-   that database changes, which Hearth looks for every six hours. Anchore
-   rebuilds it daily from distribution advisories (Debian, Ubuntu, Alpine,
+   that database changes. Kiln's **Vulnerability database refresh**
+   [automation](schedules.md#kiln-automations) looks for a new one every six
+   hours by default. Anchore rebuilds it daily from distribution advisories (Debian, Ubuntu, Alpine,
    Red Hat, and others), GitHub's advisories for language packages, NVD (which
    catches software built from source, like PHP in the official `php`
    images), CISA's known exploited list, and EPSS.
@@ -170,6 +172,9 @@ keeps in `KILN_VULNERABILITY_DB_DIR` (`/var/lib/kiln/vulnerability-db` in the
 image). A platform Relay mounts the `kiln-hearth-data` volume at `/var/lib/kiln`
 so it survives Hearth's updates; a Hearth run any other way without a volume
 there downloads it again each time its container is recreated.
+To clear this cache, remove only the vulnerability database directory.
+The volume can also hold a private [profile signing key](private-https.md#optional-apple-profile-signing)
+in `profile-signing/` that Kiln cannot recreate.
 
 | Variable                     | Where  | Default                                                    |
 | ---------------------------- | ------ | ---------------------------------------------------------- |

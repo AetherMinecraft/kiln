@@ -13,8 +13,8 @@ import { publishRealtimeChange } from "@/lib/realtime-source.server"
 
 // An instance group keeps instances together: a name, and members of any
 // kind on any Relay. It is its own record, not a feature of one kind. An
-// instance is in one group at most, and a group with no members left is
-// gone.
+// instance is in one group at most. A group with no members or variables
+// left is gone.
 
 /** The kinds of instance a group keeps, as the rest of Hearth names them. */
 export type InstanceGroupMemberKind = ResourceKind
@@ -227,6 +227,7 @@ export const addInstanceGroupMemberEffect = Effect.fn(
        (instance_id, group_id, instance_kind, relay_id, member, created_at)
      VALUES (?, ?, ?, ?, ?, ?)
      ON DUPLICATE KEY UPDATE
+       created_at = IF(group_id = VALUES(group_id), created_at, VALUES(created_at)),
        group_id = VALUES(group_id),
        instance_kind = VALUES(instance_kind),
        relay_id = VALUES(relay_id),
@@ -281,27 +282,36 @@ const membersOf = Effect.fn("instanceGroups.members")(function* (
   return rows.map(named)
 })
 
-/** Every group, each with its members, by name. */
+/** Groups with their members, by name. An empty selection reads nothing. */
 export const listInstanceGroupsEffect = Effect.fn("instanceGroups.list")(
-  function* () {
+  function* (ids?: string[]) {
+    if (ids?.length === 0) return []
     const database = yield* Database
-    const [groups, members] = yield* Effect.all([
-      database.queryRows<GroupRow>(
-        "instance_group_list",
-        `SELECT ${groupColumns} FROM ${databaseTable("instance_group")}
-          ORDER BY name ASC, id ASC`
-      ),
-      database.queryRows<MemberRow>(
-        "instance_group_list_members",
-        memberRows("")
-      ),
-    ])
-    return groups.map((group) =>
-      groupOf(
-        group,
-        members.filter((member) => member.group_id === group.id).map(named)
-      )
+    const where = (column: "id" | "member.group_id") =>
+      ids ? `WHERE ${column} IN (${ids.map(() => "?").join(",")})` : ""
+    const [groups, members] = yield* Effect.all(
+      [
+        database.queryRows<GroupRow>(
+          "instance_group_list",
+          `SELECT ${groupColumns} FROM ${databaseTable("instance_group")}
+          ${where("id")} ORDER BY name ASC, id ASC`,
+          ids
+        ),
+        database.queryRows<MemberRow>(
+          "instance_group_list_members",
+          memberRows(where("member.group_id")),
+          ids
+        ),
+      ],
+      { concurrency: 2 }
     )
+    const byGroup = new Map<string, NamedInstanceGroupMember[]>()
+    for (const member of members) {
+      const group = byGroup.get(member.group_id)
+      if (group) group.push(named(member))
+      else byGroup.set(member.group_id, [named(member)])
+    }
+    return groups.map((group) => groupOf(group, byGroup.get(group.id) ?? []))
   }
 )
 
@@ -335,9 +345,12 @@ export const instanceGroupOfEffect = Effect.fn("instanceGroups.of")(function* (
   return membership ? yield* loadInstanceGroupEffect(membership.group_id) : null
 })
 
-// A group is its members: without any, nothing keeps it. Only a group that
-// just lost a member is looked at: one being installed has none yet.
-const dropIfEmpty = (transaction: DatabaseTransaction, groupId: string) =>
+// A group may outlive its last member while it owns variables. Only
+// check groups losing a member or variable, never one being installed.
+export const dropEmptyGroup = (
+  transaction: DatabaseTransaction,
+  groupId: string
+) =>
   transaction
     .execute(
       `DELETE FROM ${databaseTable("instance_group")}
@@ -345,20 +358,37 @@ const dropIfEmpty = (transaction: DatabaseTransaction, groupId: string) =>
           AND NOT EXISTS (
             SELECT 1 FROM ${databaseTable("instance_group_member")}
              WHERE group_id = ?
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM ${databaseTable("shared_variable")}
+             WHERE scope_kind = 'group' AND scope_id = ?
           )`,
-      [groupId, groupId]
+      [groupId, groupId, groupId]
     )
-    .pipe(Effect.andThen(forgetIconIfGone(transaction, groupId)))
+    .pipe(Effect.andThen(forgetDetachedGroupIcon(transaction, groupId)))
 
-// A group's icon goes with it.
-const forgetIconIfGone = (transaction: DatabaseTransaction, groupId: string) =>
+// A group's own image goes with it. Following a member ends when it leaves,
+// even if it joins the group again later.
+const forgetDetachedGroupIcon = (
+  transaction: DatabaseTransaction,
+  groupId: string
+) =>
   transaction.execute(
     `DELETE FROM ${databaseTable("icon")}
       WHERE subject_kind = 'group' AND relay_id = '' AND subject_id = ?
-        AND NOT EXISTS (
-          SELECT 1 FROM ${databaseTable("instance_group")} WHERE id = ?
+        AND (
+          NOT EXISTS (
+            SELECT 1 FROM ${databaseTable("instance_group")} WHERE id = ?
+          ) OR (
+            JSON_UNQUOTE(JSON_EXTRACT(origin, '$.type')) = 'member'
+            AND NOT EXISTS (
+              SELECT 1 FROM ${databaseTable("instance_group_member")}
+               WHERE group_id = ?
+                 AND instance_id = JSON_UNQUOTE(JSON_EXTRACT(origin, '$.instanceId'))
+            )
+          )
         )`,
-    [groupId, groupId]
+    [groupId, groupId, groupId]
   )
 
 /** Gives a group another name. */
@@ -378,7 +408,7 @@ export const renameInstanceGroupEffect = Effect.fn("instanceGroups.rename")(
 
 /**
  * Puts instances in a group, taking each out of the group it was in, as
- * one change: a group they leave with no members left is gone. One already
+ * one change: empty groups without variables are removed. One already
  * in the group stays as it is, keeping what its Brick calls it. What a
  * Brick called one that moves is its old group's, so it leaves that behind.
  */
@@ -419,7 +449,7 @@ export const moveInstanceGroupMembersEffect = Effect.fn(
           WHERE id = ?`,
         [now, groupId]
       )
-      for (const old of left) yield* dropIfEmpty(transaction, old)
+      for (const old of left) yield* dropEmptyGroup(transaction, old)
     })
   )
 })
@@ -513,7 +543,7 @@ export const removeInstanceGroupMemberEffect = Effect.fn(
           WHERE instance_id = ?`,
         [instanceId]
       )
-      yield* dropIfEmpty(transaction, membership.group_id)
+      yield* dropEmptyGroup(transaction, membership.group_id)
     })
   )
 })
@@ -533,7 +563,7 @@ export const deleteInstanceGroupEffect = Effect.fn("instanceGroups.delete")(
           `DELETE FROM ${databaseTable("instance_group")} WHERE id = ?`,
           [groupId]
         )
-        yield* forgetIconIfGone(transaction, groupId)
+        yield* forgetDetachedGroupIcon(transaction, groupId)
       })
     )
   }
@@ -561,6 +591,6 @@ export const removeRelayFromInstanceGroups = (
       [relayId]
     )
     for (const { group_id: groupId } of left) {
-      yield* dropIfEmpty(transaction, groupId)
+      yield* dropEmptyGroup(transaction, groupId)
     }
   })

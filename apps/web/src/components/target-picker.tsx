@@ -1,6 +1,11 @@
-import { instanceKind, type ResourceType } from "@workspace/contracts"
+import { tagPickerItem, useTagCreation, useTags } from "@/components/tags"
+import { resourceMembers } from "@/lib/tags"
+import {
+  instanceKind,
+  type ResourceType,
+} from "@workspace/contracts/instance-kind"
 import * as React from "react"
-import { ChevronsUpDown } from "lucide-react"
+import { ChevronsUpDown, Layers } from "lucide-react"
 
 import { Button } from "@workspace/ui/components/button"
 
@@ -10,10 +15,15 @@ import {
   DrawerPopoverTrigger,
 } from "@/components/drawer-popover"
 import { GroupPickerCard } from "@/components/group-picker-card"
+import { IdentityName } from "@/components/identity-name"
 import { InstanceCard } from "@/components/instance-card"
 import { InstancePickerContent } from "@/components/instance-picker"
 import { VolumePickerCard } from "@/components/volumes/volume-field"
-import type { AnyInstancePickerItem } from "@/lib/instance-picker-filters"
+import {
+  isInstanceIdentity,
+  type AnyInstancePickerItem,
+  type AnyPickerItem,
+} from "@/lib/instance-picker-filters"
 
 // The one picker of what a backup or a schedule runs on. New Backup and the
 // schedule editor both draw it, so a row, a group, and what is chosen look
@@ -24,8 +34,11 @@ import type { AnyInstancePickerItem } from "@/lib/instance-picker-filters"
 export interface PickerTarget {
   id: string
   key: string
-  /** `platform` is Kiln itself, kept on the Relay `relayId`. */
-  kind: ResourceType | "platform" | "volume"
+  /**
+   * `platform` is Kiln itself, kept on the Relay `relayId`; `all` is every
+   * game server, database and App, as they are when it runs.
+   */
+  kind: ResourceType | "all" | "platform" | "volume" | "relay"
   name: string
   relayId: string
   relayName: string
@@ -53,7 +66,7 @@ export interface PickerGroup {
   description: string
   id: string
   key: string
-  kind: "app" | "group"
+  kind: "app" | "group" | "tag"
   /** The targets it stands for, by key. None when it can't be chosen. */
   members: ReadonlyArray<string>
   name: string
@@ -63,10 +76,23 @@ export interface PickerGroup {
 
 const noGroups: ReadonlyArray<PickerGroup> = []
 
+export function liveTagPickerItem(
+  tag: { id: string; name: string },
+  matches: number
+) {
+  return tagPickerItem(tag, `${matches} matching · Follows tag`)
+}
+
+export interface LiveTags {
+  ids: string[]
+  onChange: (ids: string[]) => void
+}
+
 export const TargetPicker = React.memo(function TargetPicker({
   ariaLabel,
   emptyMessage,
   groups = noGroups,
+  liveTags,
   onToggle,
   placeholder,
   selectedKeys,
@@ -77,19 +103,35 @@ export const TargetPicker = React.memo(function TargetPicker({
   emptyMessage: string
   /** Rows that stand for several of `targets`, listed first. */
   groups?: ReadonlyArray<PickerGroup>
+  liveTags?: LiveTags | undefined
   onToggle: (keys: ReadonlyArray<string>, selected: boolean) => void
   placeholder: string
   selectedKeys: ReadonlySet<string>
   targets: ReadonlyArray<PickerTarget>
 }) {
   const [open, setOpen] = React.useState(false)
+  const { tags, admin } = useTags()
+  const live = admin ? liveTags : undefined
+  const create = useTagCreation(tags, (id) => live?.onChange([...live.ids, id]))
+  const tagRows = React.useMemo(
+    () =>
+      live
+        ? tags.map((t) => liveTagPickerItem(t, resourceMembers(t).length))
+        : [],
+    [tags, !!live]
+  )
+  const selected = React.useMemo(
+    () => (live ? new Set([...selectedKeys, ...live.ids]) : selectedKeys),
+    [selectedKeys, live?.ids]
+  )
   // Groups first: each is a quick way to what follows it.
   const items = React.useMemo(
     () => [
+      ...tagRows,
       ...groups.map(targetPickerGroupItem),
       ...targets.map(targetPickerItem),
     ],
-    [groups, targets]
+    [groups, targets, tagRows]
   )
   // One that's gone stays removable while chosen. Only those rows change
   // with what is chosen; the rest are the same rows every time.
@@ -107,23 +149,29 @@ export const TargetPicker = React.memo(function TargetPicker({
   }, [items, selectedKeys, targets])
   // What is chosen, in the order it is listed.
   const chosen = React.useMemo(
-    () => targets.filter((target) => selectedKeys.has(target.key)),
-    [selectedKeys, targets]
+    () => items.filter((item) => !item.stands && selected.has(item.key)),
+    [items, selected]
   )
-  const [only] = chosen.length === 1 ? chosen : []
-  const onlyItem = React.useMemo(
-    () => (only ? targetPickerItem(only) : null),
-    [only]
-  )
+  const [onlyItem] = chosen.length === 1 ? chosen : []
   // Several can be chosen, so the list stays open as each is ticked. A
   // row that stands for others only ticks them: all of them, or none when
   // they all are already.
   const toggleItem = React.useCallback(
-    (item: AnyInstancePickerItem) => {
+    (item: AnyPickerItem) => {
+      if (live && item.identity.kind === "tag") {
+        if (item.key === "new") create.create(item.name)
+        else
+          live.onChange(
+            live.ids.includes(item.key)
+              ? live.ids.filter((id) => id !== item.key)
+              : [...live.ids, item.key]
+          )
+        return
+      }
       const keys = item.stands ?? [item.key]
       onToggle(keys, !keys.every((key) => selectedKeys.has(key)))
     },
-    [onToggle, selectedKeys]
+    [onToggle, selectedKeys, live, create]
   )
 
   return (
@@ -135,18 +183,21 @@ export const TargetPicker = React.memo(function TargetPicker({
           role="combobox"
           aria-expanded={open}
           aria-label={ariaLabel}
-          disabled={targets.length === 0}
+          disabled={!live && targets.length === 0}
           // One height whatever is chosen, and no wider than its field.
           className="h-12.5 w-full min-w-0 justify-between gap-3 px-2 py-1.5 font-normal"
         >
-          {onlyItem?.identity.kind === "volume" ? (
+          {onlyItem?.identity.kind === "tag" ||
+          onlyItem?.identity.kind === "group" ? (
+            onlyItem.card
+          ) : onlyItem?.identity.kind === "volume" ? (
             <VolumePickerCard
               className="min-w-0 flex-1 gap-2 text-left"
               iconClassName="size-7 border-0 bg-muted/55"
               meta={onlyItem.meta}
               name={onlyItem.name}
             />
-          ) : onlyItem && onlyItem.identity.kind !== "group" ? (
+          ) : onlyItem && isInstanceIdentity(onlyItem.identity) ? (
             <InstanceCard
               className="min-w-0 flex-1 gap-2 text-left"
               iconClassName="size-7 border-0 bg-muted/55"
@@ -168,7 +219,7 @@ export const TargetPicker = React.memo(function TargetPicker({
             </span>
           ) : (
             <span className="truncate px-1 text-muted-foreground">
-              {targets.length === 0 ? emptyMessage : placeholder}
+              {!live && targets.length === 0 ? emptyMessage : placeholder}
             </span>
           )}
           <ChevronsUpDown className="size-3.5 shrink-0 text-muted-foreground" />
@@ -179,14 +230,29 @@ export const TargetPicker = React.memo(function TargetPicker({
         align="start"
         className="z-[70] w-(--radix-popover-trigger-width) min-w-72 overflow-hidden p-0"
       >
-        <InstancePickerContent
+        <InstancePickerContent<AnyPickerItem>
+          {...(live
+            ? {
+                searchPrompt: create.prompt,
+                searchItem: create.search,
+                searchPlaceholder: "Find a target or create a tag",
+                ...(create.pending ? { pendingKey: "new" } : {}),
+              }
+            : {})}
           ariaLabel={ariaLabel}
           emptyMessage={emptyMessage}
           items={shown}
           multiple
-          selectedKeys={selectedKeys}
+          selectedKeys={selected}
           onSelect={toggleItem}
-          onSelectMany={onToggle}
+          onSelectMany={(keys, checked) => {
+            if (!checked && live && keys.some((key) => live.ids.includes(key)))
+              live.onChange(live.ids.filter((id) => !keys.includes(id)))
+            onToggle(
+              keys.filter((key) => !live?.ids.includes(key)),
+              checked
+            )
+          }}
         />
       </DrawerPopoverContent>
     </DrawerPopover>
@@ -194,10 +260,12 @@ export const TargetPicker = React.memo(function TargetPicker({
 })
 
 const kindLabels: Record<PickerTarget["kind"], string> = {
+  all: "All instances",
   app: "App",
   database: "Database",
   instance: "Game Server",
   platform: "Kiln",
+  relay: "Relay",
   volume: "Volume",
 }
 
@@ -207,6 +275,41 @@ export function targetPickerItem(target: PickerTarget): AnyInstancePickerItem {
   const row = {
     disabled: target.disabled === true || unavailable,
     key: target.key,
+  }
+  if (target.kind === "relay")
+    return {
+      ...row,
+      identity: {
+        id: target.relayId,
+        kind: "relay",
+        relayId: target.relayId,
+        source: "fleet",
+      },
+      meta: unavailable ? "Unavailable" : `Relay · ${target.relayId}`,
+      name: target.name,
+      searchText: `relay ${target.name} ${target.id}`,
+    }
+  if (target.kind === "all") {
+    const meta = unavailable
+      ? "Unavailable"
+      : "Every game server, database and App, as they are when it runs"
+    return {
+      ...row,
+      card: (
+        <IdentityName
+          className="min-w-0 flex-1 gap-2 text-left"
+          icon={<Layers aria-hidden className="size-4" />}
+          iconClassName="border-0 bg-muted/55"
+          meta={meta}
+          name={target.name}
+          nameClassName="type-control-sm"
+        />
+      ),
+      identity: { id: target.key, kind: "group" },
+      meta,
+      name: target.name,
+      searchText: "all instances every game server database app",
+    }
   }
   if (target.kind === "platform") {
     return {
@@ -256,7 +359,15 @@ export function targetPickerItem(target: PickerTarget): AnyInstancePickerItem {
 }
 
 // A group's row: an App's own card, or a group's, saying what it stands for.
-function targetPickerGroupItem(group: PickerGroup): AnyInstancePickerItem {
+function targetPickerGroupItem(group: PickerGroup): AnyPickerItem {
+  if (group.kind === "tag")
+    return {
+      ...tagPickerItem(group, `Current matches · ${group.description}`),
+      key: group.key,
+      disabled: group.members.length === 0,
+      stands: group.members,
+      searchText: group.searchText ?? "",
+    }
   const row = {
     disabled: group.members.length === 0,
     key: group.key,
@@ -272,7 +383,13 @@ function targetPickerGroupItem(group: PickerGroup): AnyInstancePickerItem {
       }
     : {
         ...row,
-        card: <GroupPickerCard meta={group.description} name={group.name} />,
+        card: (
+          <GroupPickerCard
+            groupId={group.id}
+            meta={group.description}
+            name={group.name}
+          />
+        ),
         identity: { id: group.id, kind: "group" },
       }
 }

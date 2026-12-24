@@ -65,10 +65,26 @@ Meanwhile Hearth checks for newer releases, asking GitHub at most every five
 minutes however many people open it, and the dialog shows "Checking for
 updates…" until that answers, or that the check failed. The check button asks
 GitHub now, then reads everything the dialog shows again. The changelog reads
-Hearth's copy too, and reloads when the check finds a newer release. Hearth
-also checks by itself every 15 minutes, so the sidebar's update button shows a
-new release without anyone opening the dialog. Hearth refuses to start an update when its latest
-release is no longer the one the person confirmed.
+Hearth's copy too, and reloads when the check finds a newer release. The
+[Kiln release checks](schedules.md#kiln-automations) automation also checks
+every 15 minutes by default, so the sidebar's update button shows a new
+release without anyone opening the dialog. Hearth refuses to start an update
+when its latest release is no longer the one the person confirmed.
+
+The [Update Kiln](schedules.md#kiln-automations) automation installs a new
+release by itself, daily at 00:30 UTC by default: Hearth first, then every
+Relay behind it, under the rules below for one-click updates. It stays on
+the channel Kiln follows by its image tag: with Hearth on `:latest` it
+installs only stable releases, the newest one Hearth knows of however many
+nightlies have shipped since, and nothing before the first stable release;
+on `:latest-nightly` it installs the newest release of either kind. When Hearth's container
+is out of sight or pinned, the tag every updatable Relay shares decides, and
+when that can't be told the run fails without installing anything. An
+administrator's scheduled Update Kiln action does the same. Administrators who
+would rather update by hand can turn Update Kiln off in Automations →
+Schedules. It does
+nothing when Kiln is current, or on a development build. When a target can't
+be updated, the run fails with the reason and nothing is installed.
 
 One-click updates are enabled only when all of these are true:
 
@@ -118,6 +134,59 @@ refuses to start their updates.
   build first, and a page built for another one is running code, and asking
   for chunks, that the new Hearth no longer has.
 - If Hearth's update fails, the other Relays aren't updated.
+
+## Waiting for deployments
+
+Replacing or restarting a Relay cuts off what it's deploying or restoring.
+Backups being made or deleted go back in their queue instead. So an update,
+**Restart Relay** and **Restart host** first let that work finish, for a while
+(`apps/relay/src/restart-wait.ts`):
+
+- The Relay counts deployments of every kind, first installs included, and
+  restores, by the names of what runs in its
+  [operation lanes](relay-operations.md). It reports the counts to Hearth in
+  its snapshot (`node.work`), with what waits for them and until when.
+- An update pulls and checks its images first, then waits, then replaces the
+  Relay. Meanwhile its phase is `waitForWork`, and the Relay carries on as
+  usual. A restart of the Relay ends the wait, and the update as failed.
+- Hearth says how long at most (`apps/web/src/server/relay-work.server.ts`):
+  half as long again as the longest of the instance's last 10 successful
+  deployments, counted from when the one running started, and at least 2
+  minutes. An instance with none, and a restore, get 10 minutes, the longest
+  anything is waited for.
+- A host that hasn't rebooted 5 minutes after the Relay told it to is taken
+  not to have: the Relay carries on, and deployments start again.
+- From the start of an update or a restart until the Relay is back, Hearth
+  starts no App deployment there. Pushes and people's deploys wait in the
+  [App's queue](app-deployments.md#how-deployments-queue), the newest ask
+  winning as usual, and start as soon as the Relay has reconnected. Deploying
+  a game server, database or tunnel again is refused with why, and Kiln's own
+  updates of them wait for the next check.
+- From the last look at what runs until it's back, or the restart fails, the
+  Relay begins nothing that can't be made again once it's cut off
+  (`RestartWait.admit`): restores of backups and first
+  installs keep their place in their queues on disk, a transfer's files wait to
+  be installed, and a restore of Kiln itself is refused.
+
+Before an update or a restart, its confirmation says what runs on the chosen
+Relays and how long Kiln can wait, links to the deployments, and offers **Update
+now** or **Restart now** to skip the wait. While a Relay waits, the updater and
+its **Restart Relay** dialog offer the same, which ends the wait
+(`relay.restart.wait.end`), and say what it cuts off, warning of a restore. That
+takes the permission asking for what waits does: for the host's restart,
+`relay.terminal` and the account password. Asking for an update its Relay
+already waits to begin, as one a schedule started, joins it, and **Update now**
+then ends its wait too. In an **Update all** that also updates Hearth, the
+confirmation speaks of the Relays that update with it. Those whose turn comes
+after always wait for what they're doing by then. When Kiln can't read what a
+Relay does, it says so, and asks again before going ahead at once.
+
+What still runs when the time is up is cut off. An App's deployment is then
+[made again](app-deployments.md#recording), once.
+
+Updating the Panel alone waits for nothing: deployments carry on without it,
+and it [catches up](github-sync.md#webhooks-or-polling) on pushes made while it
+was away. A Relay from before it reported its work is replaced at once.
 
 ## Container replacement
 

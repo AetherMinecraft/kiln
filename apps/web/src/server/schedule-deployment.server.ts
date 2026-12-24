@@ -1,3 +1,9 @@
+import { waitingSchedule } from "@/lib/schedule-tags"
+import {
+  systemHistoryLimit,
+  systemOwner,
+  systemSchedules,
+} from "@/lib/system-schedules"
 import { randomUUID } from "node:crypto"
 
 import { Clock, Effect, Exit, Result } from "effect"
@@ -6,6 +12,9 @@ import { z } from "zod"
 
 import {
   relayScheduleDeploymentSchema,
+  runsInHearth,
+  nextScheduleOccurrence,
+  relayScheduleActionSchema,
   relayScheduleOverviewSchema,
   SCHEDULED_APP_BACKUP_GROUP_MAX,
   scheduleActionAppliesToTarget,
@@ -37,10 +46,8 @@ import { databaseTable } from "@/lib/database-config"
 import { publishRealtimeChange } from "@/lib/realtime-source.server"
 import { relayRpc } from "@/lib/relay-connection"
 import { listPersistedRelays, type PersistedRelay } from "@/lib/relay-registry"
-import {
-  readRelayVolumes,
-  scheduledAppTargets,
-} from "@/server/app-backups.server"
+import { readRelayVolumes } from "@/lib/volume-reads.server"
+import { scheduledAppTargets } from "@/server/app-backups.server"
 import {
   backupTargetSupportsIncremental,
   type BackupTargetKind,
@@ -99,19 +106,9 @@ interface SettingValueRow extends RowDataPacket {
  */
 export async function seedDefaultKilnBackupSchedule(): Promise<string | null> {
   if (!(await defaultKilnBackupsPending())) return null
-  // Only a Relay that reports this installation backs it up: another Kiln
-  // can run beside it.
+  const relayId = await kilnHostRelayId()
+  if (!relayId) return null
   const installationId = kilnInstallationId()
-  const [{ kilnPlatformHosts }, { selectKilnHost }] = await Promise.all([
-    import("@/server/platform-access.server"),
-    import("@/lib/kiln-host"),
-  ])
-  const own = (await kilnPlatformHosts()).filter(
-    (host) => host.status?.installationId === installationId
-  )
-  const kilnHost = selectKilnHost({ hosts: own, installationId })
-  if (!kilnHost) return null
-  const { relayId } = kilnHost
   const schedule = scheduleDefinitionSchema.parse({
     actions: [
       {
@@ -200,6 +197,23 @@ export async function seedDefaultKilnBackupSchedule(): Promise<string | null> {
   return schedule.id
 }
 
+/**
+ * The Relay on Kiln's own host, which a schedule's Kiln target names, or
+ * null until it's connected. Only a Relay that reports this installation
+ * counts: another Kiln can run beside it.
+ */
+export async function kilnHostRelayId(): Promise<string | null> {
+  const installationId = kilnInstallationId()
+  const [{ kilnPlatformHosts }, { selectKilnHost }] = await Promise.all([
+    import("@/server/platform-access.server"),
+    import("@/lib/kiln-host"),
+  ])
+  const own = (await kilnPlatformHosts()).filter(
+    (host) => host.status?.installationId === installationId
+  )
+  return selectKilnHost({ hosts: own, installationId })?.relayId ?? null
+}
+
 async function defaultKilnBackupsPending(): Promise<boolean> {
   const [rows] = await databasePool.query<SettingValueRow[]>(
     `SELECT setting_value FROM ${databaseTable("setting")} WHERE id = ?`,
@@ -231,6 +245,17 @@ export function insertScheduleParts(
     if (!options.keepTargetsBeingDeleted) {
       yield* refuseResourcesBeingDeleted(transaction, schedule.targets)
     }
+    // NULL belongs to a Relay, zero is a disabled Hearth clock. Saving
+    // changes the clock and its definition in the same transaction.
+    const next = runsInHearth(schedule.actions)
+      ? schedule.enabled
+        ? nextScheduleOccurrence(schedule.cron, now).getTime()
+        : 0
+      : null
+    yield* transaction.execute(
+      `UPDATE ${databaseTable("schedule")} SET hearth_next_run_at = ? WHERE id = ?`,
+      [next, schedule.id]
+    )
     for (const [position, action] of schedule.actions.entries()) {
       yield* transaction.execute(
         `INSERT INTO ${databaseTable("schedule_action")}
@@ -309,6 +334,7 @@ export async function deploySchedule(
   schedule: ScheduleDefinition,
   subject?: string
 ) {
+  if (runsInHearth(schedule.actions)) return
   const relays = new Map(
     (await listPersistedRelays()).map((relay) => [relay.id, relay])
   )
@@ -329,6 +355,13 @@ export async function deployScheduleToRelay(
 ) {
   const relayId = targets[0]?.relayId
   if (!relayId) return
+  if (runsInHearth(schedule.actions))
+    return removeRelayProjections(
+      schedule.id,
+      schedule.revision,
+      [relayId],
+      subject
+    )
   await upsertDeployment(schedule.id, relayId, schedule.revision, "pending")
   // Claimed before anything it sends is read, so a change committed after
   // this, which raises the generation too, is never undone by it arriving
@@ -363,7 +396,13 @@ export async function deployScheduleToRelay(
           id: schedule.id,
           name: schedule.name,
           revision: schedule.revision,
-          targets: [...targets],
+          targets: targets.map((target) => {
+            if (target.kind === "node" || target.kind === "all")
+              throw new Error(
+                `${target.name} cannot be a target of an offline schedule`
+              )
+            return { ...target, kind: target.kind }
+          }),
         }
         const result = relayScheduleDeploymentSchema.parse(
           await relayRpc(relay, "schedule.apply", projection, 15_000, subject)
@@ -442,6 +481,8 @@ async function prepareRelayScheduleActions(
   let listing: Promise<RelayVolumes> | null = null
   const planned = new Map<string, Promise<TargetMembers>>()
   const membersOf = (target: ScheduleTarget) => {
+    if (target.kind === "node" || target.kind === "all")
+      throw new Error(`${target.name} cannot be backed up as an instance`)
     if (target.kind !== "app") {
       return Promise.resolve({
         appId: null,
@@ -482,7 +523,8 @@ async function prepareRelayScheduleActions(
     Effect.forEach(
       actions.map((action) => forRelayTargets(action, targets)),
       (action): Effect.Effect<RelayScheduleAction, unknown> => {
-        if (action.type !== "backup") return Effect.succeed(action)
+        if (action.type !== "backup")
+          return Effect.succeed(relayScheduleActionSchema.parse(action))
         return promiseEffect(async () => {
           const taken = await Promise.all(
             targets
@@ -708,7 +750,7 @@ interface BackupMember {
   /** For a volume: the step's Apps whose backups take it. */
   readonly appIds?: ReadonlyArray<string>
   readonly id: string
-  readonly kind: Exclude<ScheduleTarget["kind"], "app"> | "volume"
+  readonly kind: Exclude<ScheduleTarget["kind"], "all" | "app" | "node">
   readonly relayId: string
 }
 
@@ -768,10 +810,7 @@ export async function scheduledBucketBackupStep(
   )
   if (!schedule || targets.length === 0 || !stored.success) return null
   const action = stored.data
-  if (
-    action.type !== "backup" ||
-    action.destination.kind !== "storage"
-  ) {
+  if (action.type !== "backup" || action.destination.kind !== "storage") {
     return null
   }
   const named = new Set(
@@ -921,6 +960,7 @@ export function errorMessage(cause: unknown) {
 }
 
 export interface ScheduleRow extends RowDataPacket {
+  hearth_next_run_at: number | null
   continue_on_failure: number
   created_at: number
   created_by: string
@@ -941,6 +981,7 @@ export interface ScheduleActionRow extends RowDataPacket {
 }
 
 export interface ScheduleTargetRow extends RowDataPacket {
+  via_tag: number
   relay_id: string
   schedule_id: string
   target_id: string
@@ -959,7 +1000,7 @@ export interface ScheduleDeploymentRow extends RowDataPacket {
 }
 
 export interface ScheduleRunRow extends RowDataPacket {
-  relay_id: string
+  relay_id: string | null
   run_json: unknown
   schedule_id: string
 }
@@ -980,7 +1021,7 @@ function readScheduleDefinitions() {
           )
           await connection.query("START TRANSACTION WITH CONSISTENT SNAPSHOT")
           const schedules = await connection.query<ScheduleRow[]>(
-            `SELECT id, name, cron_expression, enabled,
+            `SELECT id, name, cron_expression, enabled, hearth_next_run_at,
                     continue_on_failure, revision, created_by, created_at,
                     updated_at
                FROM ${databaseTable("schedule")}
@@ -993,12 +1034,17 @@ function readScheduleDefinitions() {
               ORDER BY schedule_id, position`
           )
           const targets = await connection.query<ScheduleTargetRow[]>(
-            `SELECT schedule_id, relay_id, target_kind, target_id, target_name
+            `SELECT schedule_id, relay_id, target_kind, target_id, target_name, via_tag
                FROM ${databaseTable("schedule_target")}
               ORDER BY schedule_id, relay_id, target_kind, target_name`
           )
+          const bindings = await connection.query<
+            Array<RowDataPacket & { schedule_id: string; tag_id: string }>
+          >(
+            `SELECT schedule_id,tag_id FROM ${databaseTable("schedule_tag")} ORDER BY schedule_id,tag_id`
+          )
           await connection.query("COMMIT")
-          return [schedules, actions, targets] as const
+          return [schedules, actions, targets, bindings] as const
         }),
       (connection, exit) =>
         Effect.sync(() =>
@@ -1009,21 +1055,39 @@ function readScheduleDefinitions() {
 }
 
 export async function loadSchedules() {
-  const [[scheduleRows, actionRows, targetRows], deploymentRows, runRows] =
-    await Promise.all([
-      readScheduleDefinitions(),
-      databasePool.query<ScheduleDeploymentRow[]>(
-        `SELECT schedule_id, relay_id, desired_revision,
+  const [
+    [scheduleRows, actionRows, targetRows, bindingRows],
+    deploymentRows,
+    runRows,
+  ] = await Promise.all([
+    readScheduleDefinitions(),
+    databasePool.query<ScheduleDeploymentRow[]>(
+      `SELECT schedule_id, relay_id, desired_revision,
                 acknowledged_revision, status, next_run_at, last_error
            FROM ${databaseTable("schedule_deployment")}`
-      ),
-      databasePool.query<ScheduleRunRow[]>(
-        `SELECT schedule_id, relay_id, run_json
-           FROM ${databaseTable("schedule_run")}
-          ORDER BY scheduled_at DESC
-          LIMIT 1000`
-      ),
-    ])
+    ),
+    // Kiln's own frequent automations keep their own few runs, so they
+    // never push a person's runs out of history.
+    databasePool.query<ScheduleRunRow[]>(
+      `(SELECT run.schedule_id, run.relay_id, run.run_json
+           FROM ${databaseTable("schedule_run")} run
+           LEFT JOIN ${databaseTable("schedule")} schedule
+             ON schedule.id = run.schedule_id
+          WHERE schedule.created_by IS NULL OR schedule.created_by <> ?
+          ORDER BY run.scheduled_at DESC
+          LIMIT 1000)
+       UNION ALL
+       (SELECT run.schedule_id, run.relay_id, run.run_json
+           FROM ${databaseTable("schedule_run")} run
+           JOIN ${databaseTable("schedule")} schedule
+             ON schedule.id = run.schedule_id
+          WHERE schedule.created_by = ?
+          ORDER BY run.scheduled_at DESC
+          LIMIT ${systemSchedules.length * systemHistoryLimit})`,
+      [systemOwner, systemOwner]
+    ),
+  ])
+  const tagsBySchedule = groupRows(bindingRows[0], (row) => row.schedule_id)
   const actionsBySchedule = groupRows(actionRows[0], (row) => row.schedule_id)
   const targetsBySchedule = groupRows(targetRows[0], (row) => row.schedule_id)
   const deploymentsBySchedule = groupRows(
@@ -1032,7 +1096,10 @@ export async function loadSchedules() {
   )
   const runsBySchedule = groupRows(runRows[0], (row) => row.schedule_id)
   return scheduleRows[0].map((row) => {
-    const definition = scheduleDefinitionSchema.parse({
+    const tagIds = (tagsBySchedule.get(row.id) ?? []).map((b) => b.tag_id)
+    const definition = (
+      tagIds.length ? waitingSchedule : scheduleDefinitionSchema
+    ).parse({
       actions: (actionsBySchedule.get(row.id) ?? []).map((action) =>
         scheduleActionSchema.parse(jsonValue(action.action_config))
       ),
@@ -1051,6 +1118,17 @@ export async function loadSchedules() {
     })
     return {
       ...definition,
+      hearthNextRunAt: row.hearth_next_run_at,
+      tagIds,
+      directKeys: (targetsBySchedule.get(row.id) ?? [])
+        .filter((t) => !t.via_tag)
+        .map((t) =>
+          scheduleTargetKey({
+            id: t.target_id,
+            kind: t.target_kind,
+            relayId: t.relay_id,
+          })
+        ),
       createdAt: new Date(row.created_at).toISOString(),
       createdBy: row.created_by,
       deployments: (deploymentsBySchedule.get(row.id) ?? []).map(
@@ -1126,7 +1204,7 @@ export async function oweLostSchedules(): Promise<void> {
        FROM ${databaseTable("schedule_deployment")} deployment
        JOIN ${databaseTable("schedule")} schedule
          ON schedule.id = deployment.schedule_id
-      WHERE deployment.status = 'applied' AND schedule.deleted_at IS NULL
+      WHERE deployment.status = 'applied' AND schedule.deleted_at IS NULL AND schedule.hearth_next_run_at IS NULL
         AND EXISTS (
           SELECT 1 FROM ${databaseTable("schedule_target")} target
            WHERE target.schedule_id = deployment.schedule_id

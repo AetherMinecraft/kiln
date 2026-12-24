@@ -1,43 +1,17 @@
 import { createServerFn, createServerOnlyFn } from "@tanstack/react-start"
 import { z } from "zod"
 
-import {
-  accountChangedMessage,
-  rendersOtherAccount,
-} from "@/lib/browser-accounts"
-
-export const getCurrentUser = createServerOnlyFn(async () => {
-  const [{ getRequest }, { getAuthenticatedUserFromHeaders }] =
-    await Promise.all([
-      import("@tanstack/react-start/server"),
-      import("@/lib/auth-session"),
-    ])
-  const request = getRequest()
-  const user = await getAuthenticatedUserFromHeaders(request.headers)
-  requireRenderedAccount(request, user?.id ?? null)
-  return user
-})
-
-// The shared session cookie may have moved to another account since the
-// calling tab loaded; refuse to act as that account on the tab's behalf.
-function requireRenderedAccount(request: Request, userId: string | null) {
-  if (rendersOtherAccount(request, userId))
-    throw new Error(accountChangedMessage)
-}
-
 const getCurrentIdentity = createServerOnlyFn(async () => {
-  const [{ getRequest }, { getAuthenticatedRealtimeIdentityFromHeaders }] =
-    await Promise.all([
-      import("@tanstack/react-start/server"),
-      import("@/lib/auth-session"),
-    ])
-  const request = getRequest()
-  const identity = await getAuthenticatedRealtimeIdentityFromHeaders(
-    request.headers
-  )
-  requireRenderedAccount(request, identity?.user.id ?? null)
-  return identity
+  const [{ getRequest }, { requestIdentity }] = await Promise.all([
+    import("@tanstack/react-start/server"),
+    import("@/server/request-identity.server"),
+  ])
+  return requestIdentity(getRequest())
 })
+
+export const getCurrentUser = createServerOnlyFn(
+  async () => (await getCurrentIdentity())?.user ?? null
+)
 
 const setDevelopmentBypass = createServerOnlyFn(async (enabled: boolean) => {
   const [{ deleteCookie, setCookie }, { DEV_BYPASS_COOKIE }] =
@@ -58,20 +32,34 @@ const setDevelopmentBypass = createServerOnlyFn(async (enabled: boolean) => {
   }
 })
 
+const readSetupState = createServerOnlyFn(async () => {
+  const [{ installationState }, { traceAuthRead }] = await Promise.all([
+    import("@/lib/auth-bootstrap"),
+    import("@/observability/auth-reads.server"),
+  ])
+  return traceAuthRead("Auth.installation", installationState)
+})
+
 export const getAuthState = createServerFn({ method: "GET" }).handler(
   async () => {
-    const [
-      { installationState },
-      { developmentBypassEnabled, publicSignupEnabled },
-    ] = await Promise.all([
-      import("@/lib/auth-bootstrap"),
-      import("@/lib/environment"),
-    ])
+    const {
+      developmentBypassEnabled,
+      emailDeliveryConfig,
+      publicSignupEnabled,
+    } = await import("@/lib/environment")
+    const user = await getCurrentUser()
+    // A database session proves setup is complete. The development
+    // bypass also works on an empty installation.
+    const setup =
+      user && !user.isDevelopmentBypass
+        ? { setupRequired: false, setupTokenRequired: false }
+        : await readSetupState()
     return {
-      ...(await installationState()),
+      ...setup,
+      emailDeliveryEnabled: emailDeliveryConfig() !== null,
       developmentBypassEnabled: developmentBypassEnabled(),
       signupEnabled: publicSignupEnabled(),
-      user: await getCurrentUser(),
+      user,
     }
   }
 )

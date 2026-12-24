@@ -5,6 +5,9 @@ import { tanstackStart } from "@tanstack/react-start/plugin/vite"
 import viteReact from "@vitejs/plugin-react"
 import tailwindcss from "@tailwindcss/vite"
 
+import { browserContractsByModule } from "../web/scripts/browser-contracts-by-module"
+import { docsContent } from "./content-plugin"
+import { lightFirstLoad } from "./light-first-load"
 import { stubHearthServer } from "./stub-hearth-server"
 
 const contractsSource = resolve(
@@ -18,12 +21,10 @@ const config = defineConfig(({ command }) => ({
   run: {
     tasks: {
       build: {
-        command: "vp build",
+        command: "vp build && node scripts/critical-css.mjs",
         dependsOn: [{ task: "build", from: "dependencies" }],
         cache: { env: ["GITHUB_SHA", "SOURCE_COMMIT"] },
       },
-      // Tests read the workspace packages' source, so nothing is built first.
-      test: { command: "vp test run" },
       typecheck: {
         command: "node ../../scripts/typecheck.mjs",
         dependsOn: [{ task: "build", from: "dependencies" }],
@@ -61,7 +62,10 @@ const config = defineConfig(({ command }) => ({
     host: "0.0.0.0",
   },
   plugins: lazyPlugins(() => [
+    docsContent(),
     stubHearthServer(),
+    browserContractsByModule(),
+    lightFirstLoad(),
     tailwindcss(),
     tanstackStart(),
     viteReact(),

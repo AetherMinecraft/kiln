@@ -2,6 +2,7 @@ import * as React from "react"
 import { useQuery } from "@tanstack/react-query"
 
 import { InfoRailGroup } from "@/components/info-page"
+import { RelayUptimeCard } from "@/components/monitoring/relay-uptime-card"
 import { OwnerCard } from "@/components/owner-card"
 import {
   RelayNodeCard,
@@ -35,6 +36,7 @@ export function RelayInfoRail({ relay }: { relay: RelayDirectoryEntry }) {
         ownerEmail={relay.ownerEmail}
         ownerName={relay.ownerName}
       />
+      <RelayUptimeCard relay={relay} />
       <RelayNodeCard facts={node} relay={relay} />
       <RelayNotifications relay={relay} />
     </>
@@ -58,13 +60,18 @@ const RelayNotifications = React.memo(function RelayNotifications({
     canAccessRelayPermission(capabilities, id, "relay.update")
   return (
     <ResourceNotificationsCard
-      kinds={canUpdate ? resourceNotificationKinds.relay : noKinds}
+      kinds={canUpdate ? resourceNotificationKinds.relay : readerKinds}
       resource={resource}
     />
   )
 })
 
-const noKinds: ReadonlyArray<NotificationKind> = []
+// What reaches everyone who can see the Relay, not only who runs it.
+const readerKinds: ReadonlyArray<NotificationKind> = [
+  "relay.offline",
+  "relay.disk-low",
+  "relay.memory-low",
+]
 
 // Who owns the Relay; its email only reaches platform admins.
 const RelayOwnerCard = React.memo(function RelayOwnerCard({

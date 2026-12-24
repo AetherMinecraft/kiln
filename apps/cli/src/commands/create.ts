@@ -12,7 +12,14 @@ import { Argument, Command, Flag } from "effect/cli"
 
 import { asking, Hearth, longRequest, RequestTimeout } from "../api.js"
 import { usageError } from "../errors.js"
-import { kilnDatabaseFlag, readText, variableFlag } from "../inputs.js"
+import {
+  bindFlag,
+  sharedVariableFlag,
+  kilnDatabaseFlag,
+  readText,
+  registryLoginFlag,
+  variableFlag,
+} from "../inputs.js"
 import { answer, line, lines } from "../output.js"
 import { brickArgument, brickFlag, instanceName, relayId } from "../params.js"
 
@@ -79,7 +86,14 @@ const created = (
     // Made either way: what didn't happen after is a warning.
     (made) =>
       lines(
-        [made.sourceError, made.routeError, made.groupError, made.deployError]
+        [
+          made.aliasWarning ?? null,
+          made.tagWarning ?? null,
+          made.sourceError,
+          made.routeError,
+          made.groupError,
+          made.deployError,
+        ]
           .filter((error) => error !== null)
           .map((error) => `Warning: ${error}`)
       )
@@ -94,6 +108,13 @@ export const createApp = Command.make(
       "A Brick's ID, as `kiln bricks list` shows it, or its HTTPS address; left out with --kiln-file"
     ).pipe(Argument.optional),
     name: instanceName,
+    alias: Flag.String("alias").pipe(
+      Flag.withDescription("Instance alias used by variable references"),
+      Flag.optional
+    ),
+    bind: bindFlag,
+    sharedVariable: sharedVariableFlag,
+    registryLogin: registryLoginFlag,
     variable: variableFlag,
     repo: Flag.String("repo").pipe(
       Flag.withDescription(
@@ -229,6 +250,16 @@ export const createApp = Command.make(
               payload: {
                 relayId: input.relayId,
                 name: input.name,
+                ...(input.bind.length ? { references: input.bind } : {}),
+                ...(input.sharedVariable.length
+                  ? { sharedVariables: input.sharedVariable }
+                  : {}),
+                ...(input.registryLogin.length
+                  ? { registryLogins: input.registryLogin }
+                  : {}),
+                ...(Option.isSome(input.alias)
+                  ? { alias: input.alias.value }
+                  : {}),
                 repository: input.repo.value,
                 mode: input.kilnFile.value,
                 ...(input.noDeploy ? { deploy: false } : {}),
@@ -304,6 +335,16 @@ export const createApp = Command.make(
               relayId: input.relayId,
               brick: input.brick.value,
               name: input.name,
+              ...(input.bind.length ? { references: input.bind } : {}),
+              ...(input.sharedVariable.length
+                ? { sharedVariables: input.sharedVariable }
+                : {}),
+              ...(input.registryLogin.length
+                ? { registryLogins: input.registryLogin }
+                : {}),
+              ...(Option.isSome(input.alias)
+                ? { alias: input.alias.value }
+                : {}),
               ...(input.noDeploy ? { deploy: false } : {}),
               ...(Object.keys(input.variable).length > 0
                 ? { variables: input.variable }
@@ -322,7 +363,7 @@ export const createApp = Command.make(
 ).pipe(
   Command.withShortDescription("Create an App on a Relay from a Brick"),
   Command.withDescription(
-    "Create an App on a Relay from a Brick. The Brick decides what it runs, and --variable sets its inputs: `kiln bricks list --kind app` shows each Brick's. A Brick that builds a file takes it from a repository with --repo, or from a local file with --file. A repository with a Kiln file (kiln.yaml) needs no Brick: --repo with --kiln-file makes the App the file describes. Pass --no-deploy to skip the first deployment and run `kiln deploy <app-id>` when ready."
+    "Run `kiln skill show apps` for a deployment walkthrough. Choose a Relay with `kiln relays list`, a GitHub source with `kiln sources list` and Brick inputs with `kiln bricks list --kind app`. A Brick that builds a file takes it from a repository with --repo, or from a local file with --file. Only --repo includes the repository build context. A repository with a Kiln file (kiln.yaml) needs no Brick: --repo with --kiln-file makes the App the file describes. Pass --no-deploy to skip the first deployment and run `kiln deploy <app-id>` when ready."
   ),
   Command.withExamples([
     {
@@ -332,13 +373,19 @@ export const createApp = Command.make(
     },
     {
       command:
+        "kiln apps create <relay-id> docker-image --name web --variable image=ghcr.io/acme/web:1 --registry-login <login-id>",
+      description: "A private image, with a login from `kiln registries list`",
+    },
+    {
+      command:
         "kiln apps create <relay-id> compose --name stack --file ./compose.yml",
       description: "A local Compose file",
     },
     {
       command:
-        "kiln apps create <relay-id> dockerfile --name api --repo owner/api --source <source-id> --branch main",
-      description: "A Dockerfile from a selected GitHub source",
+        "kiln apps create <relay-id> dockerfile --name api --repo owner/api --source <source-id> --branch main --variable port=3000",
+      description:
+        "An HTTP App listening on port 3000, built from a GitHub Dockerfile",
     },
     {
       command:
@@ -368,6 +415,10 @@ export const createDatabase = Command.make(
       "One of Kiln's database Bricks, by its ID as `kiln bricks list --kind database` shows it"
     ),
     name: instanceName,
+    alias: Flag.String("alias").pipe(
+      Flag.withDescription("Instance alias used by variable references"),
+      Flag.optional
+    ),
     variable: variableFlag,
     databaseName: textFlag(
       "database-name",
@@ -384,6 +435,7 @@ export const createDatabase = Command.make(
             relayId: input.relayId,
             brick: input.brick,
             name: input.name,
+            ...(Option.isSome(input.alias) ? { alias: input.alias.value } : {}),
             ...(Object.keys(input.variable).length > 0
               ? { variables: input.variable }
               : {}),
@@ -400,8 +452,16 @@ export const createDatabase = Command.make(
           },
         })
         .pipe(Effect.provideService(RequestTimeout, longRequest))
-      return answer(created, (database) =>
-        line(`Created ${database.name} (${database.id}).`)
+      return answer(
+        created,
+        (database) => line(`Created ${database.name} (${database.id}).`),
+        undefined,
+        (database) =>
+          lines(
+            [database.aliasWarning, database.tagWarning].flatMap((message) =>
+              message ? ["Warning: " + message] : []
+            )
+          )
       )
     })
   )

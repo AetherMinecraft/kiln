@@ -1,6 +1,8 @@
+import { securityNotifyPermissions } from "@/lib/security"
 import { instancePowerPermission } from "@workspace/contracts"
 import {
   scheduleActionAppliesToTarget,
+  scheduleRequiresAdmin,
   type ScheduleAction,
   type ScheduleTarget,
 } from "@workspace/contracts/schedules"
@@ -11,6 +13,11 @@ import { isPlatformAdmin } from "@/lib/access-control"
 import type { AccessPermission } from "@/lib/permissions"
 import { appBackupPermission } from "@/lib/backup-target-permissions"
 import { grantHasPermission } from "@/lib/permissions"
+
+type ScheduleViewer = Pick<
+  AuthenticatedUser,
+  "adminView" | "isDevelopmentBypass" | "role"
+>
 
 type SchedulePowerAction = Extract<ScheduleAction, { type: "power" }>
 
@@ -30,6 +37,18 @@ export function scheduleActionPermission(
   action: ScheduleActionPermissionInput,
   target: Pick<ScheduleTarget, "kind">
 ): AccessPermission | null {
+  if (action.type === "deploy") return "instance.deploy"
+  if (action.type === "check_updates") return "instance.deploy"
+  if (action.type === "security_scan")
+    return target.kind === "volume" || target.kind === "all"
+      ? null
+      : securityNotifyPermissions[
+          target.kind === "node" ? "relay" : target.kind
+        ]
+  if (action.type === "docker_cleanup") return "relay.configure"
+  if (action.type === "sync") return null
+  if (action.type === "run_schedule") return null
+  if (action.type === "update_kiln") return null
   if (action.type === "wait") return null
   if (action.type === "console_command") {
     if (target.kind === "instance") return "instance.console.write"
@@ -78,7 +97,7 @@ export function hasScheduleTargetPermission(input: {
   grants: ReadonlyArray<AccessGrant>
   permission: AccessPermission
   target: ScheduleTarget
-  user: AuthenticatedUser
+  user: ScheduleViewer
 }): boolean {
   if (isPlatformAdmin(input.user)) return true
   return input.grants.some((grant) => {
@@ -96,18 +115,53 @@ export function hasScheduleTargetPermission(input: {
   })
 }
 
+/**
+ * Whether someone sees a schedule and how it went: with `schedule.read` on
+ * all it targets. What follows a tag is platform administrators' alone.
+ */
+export function canReadSchedule({
+  grants,
+  tagged,
+  targets,
+  user,
+}: {
+  grants: ReadonlyArray<AccessGrant>
+  tagged: boolean
+  targets: ReadonlyArray<ScheduleTarget>
+  user: ScheduleViewer
+}): boolean {
+  if (isPlatformAdmin(user)) return true
+  return (
+    !tagged &&
+    targets.length > 0 &&
+    scheduleAuthorizationFailure({
+      actions: [],
+      grants,
+      schedulePermission: "schedule.read",
+      targets,
+      user,
+    }) === null
+  )
+}
+
 export function scheduleAuthorizationFailure(input: {
   actions: ReadonlyArray<ScheduleAction>
   grants: ReadonlyArray<AccessGrant>
   schedulePermission: AccessPermission
   targets: ReadonlyArray<ScheduleTarget>
-  user: AuthenticatedUser
+  user: ScheduleViewer
 }): string | null {
+  if (
+    !isPlatformAdmin(input.user) &&
+    input.actions.some((action) => scheduleRequiresAdmin(action.type))
+  )
+    return "Only platform administrators can schedule this action."
   for (const target of input.targets) {
-    // A Relay target backs Kiln itself up, which only a platform
-    // administrator may do, as with Kiln's other backups.
     if (target.kind === "relay" && !isPlatformAdmin(input.user)) {
-      return "Only a platform administrator can schedule Kiln's backups"
+      return "Only a platform administrator can schedule actions for Kiln"
+    }
+    if (target.kind === "all" && !isPlatformAdmin(input.user)) {
+      return "Only a platform administrator can schedule actions for All instances"
     }
     if (
       !hasScheduleTargetPermission({

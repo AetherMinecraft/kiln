@@ -47,7 +47,7 @@ import {
   publishAppChange,
   updateAppConfigHandler,
 } from "@/server/app-access"
-import { readRelayVolumes } from "@/server/app-backups.server"
+import { readRelayVolumes } from "@/lib/volume-reads.server"
 import type { AppPortChange } from "@/server/app-ports.server"
 
 import {
@@ -254,6 +254,10 @@ export const apps = {
     })
     const app = yield* savedApp(target)
     yield* requireDeleteConfirmationEffect({
+      instance: target,
+      credentialId: input.credentialId,
+      finalBackup: input.createBackup,
+      headers: input.headers,
       confirmation: input.confirmation,
       name: app.name,
       password: input.password,

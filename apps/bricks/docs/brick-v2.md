@@ -14,8 +14,7 @@ things:
 The format is defined once, in
 [`packages/contracts/src/brick-recipe.ts`](../../../packages/contracts/src/brick-recipe.ts).
 [`schema/brick-v2.schema.json`](../schema/brick-v2.schema.json) is generated
-from it for editors. The official Bricks are in [`bricks/`](../bricks), listed
-by [`bricks.yml`](../bricks.yml).
+from it for editors. The [official index](../index.yml) lists the available revisions.
 
 ## What Kiln runs today
 
@@ -101,6 +100,7 @@ game-server:
 | `kind`        | required      | `game-server`, `database`, `app`, `tunnel` or `group`  |
 | `type`        |               | Within a kind; see [Kinds and types](#kinds-and-types) |
 | `metadata`    | required      | Who it is                                              |
+| `tags`        |               | Instance tags to add at installation                   |
 | `inputs`      |               | The install form, in order                             |
 | `deploy`      | all but group | How it runs                                            |
 | `game-server` | game servers  | What only a game server has                            |
@@ -108,6 +108,28 @@ game-server:
 | `tunnel`      | tunnels       | What only a tunnel has                                 |
 | `minecraft`   | by type       | Which of the type's extras it uses                     |
 | `group`       | groups        | Its members                                            |
+
+## Instance tags
+
+Kiln applies default tags for platform administrators. Other installers
+get a warning and the instances are created without tags. Put `tags` at
+the top level. A group adds those tags to every instance it creates. Each
+member can also specify its own tags, including when it references another
+Brick. Kiln combines those names with the referenced Brick’s defaults.
+
+```yaml
+tags: [production]
+group:
+  members:
+    main:
+      brick: mysql
+      tags: [nightly]
+```
+
+Kiln reuses names regardless of case and creates missing tags. Each list
+can have up to 64 names of 1–48 characters. Start with a letter or digit.
+Spaces, dots, dashes, underscores and colons are also allowed after it.
+Updating a Brick leaves installed instances’ tags alone.
 
 ## Metadata
 
@@ -120,9 +142,12 @@ game-server:
 | `author`    | required |                                                                     |
 | `icon`      |          | A path beside the recipe, or an `https://` link.                    |
 | `color`     |          | `#rrggbb`. Kiln derives one from the ID without it.                 |
-| `tags`      |          | For search.                                                         |
+| `keywords`  |          | For catalog search and categories.                                                         |
 | `links`     |          | `homepage`, `source`, `docs`, `support`.                            |
 | `platforms` |          | `amd64`, `arm64`. Any, without it.                                  |
+
+Use `metadata.keywords` for catalog search. Older recipes’ `metadata.tags`
+stay searchable and never assign instance tags.
 
 `revision` says which version of the recipe this is. Its author raises it
 when a change is one that instances already installed from the Brick should
@@ -226,6 +251,26 @@ asked for it, in Hearth before the form is sent and again by the Relay. It
 is never swapped for the default: a Minecraft release that needs a Java this
 Brick doesn't offer fails at install, not after it starts.
 
+## Instance aliases
+
+Give a Brick a default alias alongside its kind.
+
+```yaml
+kind: game-server
+alias: velocity
+```
+
+An App Brick can request a field in `deploy.env`, for example
+`PROXY_HOST: "{{ velocity.host }}"`. Choose the game server when installing
+the App. A person installing another copy can override its alias in Hearth
+or with `--alias` in the CLI. Aliases can repeat.
+
+For a group, use a member's key inside the recipe. With
+`store: { brick: mysql, alias: stats-db }`, an App member can use
+`DB_HOST: "{{ store.host }}"`. Changing the database's alias outside the
+group leaves the recipe intact. The existing `connect` format also works
+for composed strings. See [Shared variables](../../../docs/shared-variables.md).
+
 ## Templates
 
 A deployment's `image`, `runtime`, `env` and `memory`, the `database`
@@ -235,8 +280,8 @@ section, and a group member's `connect` can use `{{ name }}`:
 | ----------------------------------------------- | -------------------------------------- |
 | `{{ <input key> }}`                             | An answer                              |
 | `{{ brick.id }}`, `{{ brick.name }}`            | The Brick's own                        |
-| `{{ database.name }}`, `.username`, `.password` | A database Brick: the login Kiln makes |
-| `{{ database.host }}`, `{{ database.port }}`    | A database Brick: where it is reached  |
+| `{{ self.database }}`, `.username`, `.password` | A database Brick: the login Kiln makes |
+| `{{ self.host }}`, `{{ self.port }}`    | A database Brick: where it is reached  |
 | `{{ connection }}`, `host`, `port`, `name`, …   | In `connect`: the member connected to  |
 
 Templates are literal replacement: no expressions, escaping or shell. A
@@ -364,8 +409,8 @@ which publishes only its first port and gives it an SRV record. Without a
 | `import`     |          | A command that reads a dump from stdin.                     |
 
 A database's name, login, host and port are Kiln's to give, not answers:
-its templates take them as `database.name`, `database.username`,
-`database.password`, `database.host` and `database.port`, in `deploy.env`
+its templates take them as `self.database`, `self.username`,
+`self.password`, `self.host` and `self.port`, in `deploy.env`
 and in `connection`.
 
 A database listens on its first port, keeps its data in its first volume,
@@ -399,8 +444,8 @@ them back inside the container:
 | `mysql`    | `MYSQL_DATABASE`, `MYSQL_USER`, `MYSQL_PASSWORD`, and `MYSQL_ROOT_PASSWORD` as a made secret |
 | `mariadb`  | `MARIADB_DATABASE`, `MARIADB_USER`, `MARIADB_PASSWORD`, and `MARIADB_ROOT_PASSWORD` likewise |
 
-The name, user and password are `{{ database.name }}`,
-`{{ database.username }}` and `{{ database.password }}`; a root password is
+The name, user and password are `{{ self.database }}`,
+`{{ self.username }}` and `{{ self.password }}`; a root password is
 a `secret` input with `generate: true` and no `default` or `suggest`, so
 that it is always one Kiln made.
 
@@ -504,12 +549,10 @@ is one too long to be a Brick's.
 
 An App made from such a Brick needs no source and deploys at once. The
 file is the Brick's while the App follows it, as an image is: a revision
-replaces it, and its owner can't edit it without detaching. Installing one
-takes `app.manage` on the Relay, as writing a Compose file in an App's
-settings does, since a Compose file can bind the node's own files and
-network. A revision that would change what the App deploys (an image where
-it had a Compose file), or that stops or starts carrying the file, is
-refused: install it again to take it.
+replaces it, and its owner can't edit it without detaching. A revision that
+would change what the App deploys (an image where it had a Compose file), or
+that stops or starts carrying the file, is refused: install it again to take
+it.
 
 Following such a Brick trusts its later revisions as much as the one that
 was installed: a revision replaces the whole file, and so can change what
@@ -541,9 +584,8 @@ would take the same port on the Relay are refused. They become the App's
 published ports, which are its owner's to change from then on; a fixed
 port already in use is reported by Docker when the App deploys. A Compose
 project publishes its ports in its own file. The install form lists what
-a Brick publishes before it is installed, and installing one takes
-`app.manage` on the Relay, as publishing a port in an App's settings does,
-since a published port is reached without the proxy.
+a Brick publishes before it is installed, since a published port is reached
+without the proxy.
 
 An input can answer a port (`port: "{{ port }}"`); an optional one left
 blank means the App has no website there, or publishes nothing. Later
@@ -657,8 +699,9 @@ it sees, and refuses a group Brick that does more:
   templates `{{ connection }}` is the URL Kiln builds for the database's
   type, and `host`, `port`, `name`, `username` and `password` are its parts;
   the group's answers are there too.
-- Those variables are written once, when the group is installed. Rotating
-  a database's password afterwards doesn't change what its App was given.
+- Whole database fields refresh on each deployment unless the App owner
+  saves a fixed copy. Composed values, such as a URL with other text
+  around a field, keep the value written when the recipe was applied.
 - The databases are made first, then the Apps, all on one Relay. A member
   takes the group's name unless it has one of its own, or shares its kind
   with another member.
@@ -678,14 +721,44 @@ not a Brick.
 
 ## Catalogs
 
-A catalog lists Bricks at a URL:
+A catalog lists Bricks at a URL. In `kiln.catalog/v2` each entry describes
+one recipe revision. Kiln chooses the highest compatible revision per ID
+before fetching the recipe. A new ID with no compatible revision stays
+out of the install picker. An installation keeps the snapshot it already
+has until an update is applied.
+
+```yaml
+format: kiln.catalog/v2
+name: Kiln
+recipes:
+  - id: paper
+    name: Paper
+    revision: 2
+    recipe: current/paper.yml
+  - id: paper
+    name: Paper
+    revision: 3
+    recipe: versions/3/paper.yml
+    minKilnVersion: "0.1.0-nightly.20261216.034036"
+```
+
+The ID, revision (default 1) and optional `metadata.minKilnVersion` in
+each recipe must match the index. Omit the minimum to allow any build
+that understands the recipe. A minimum is inclusive and uses Kiln release
+ordering. Timestamped nightlies sort by UTC date and time, then the stable
+version follows all nightlies on its line. Use the first compatible build's
+full version, without a leading `v`. See [publishing](../CONTRIBUTING.md)
+for how to keep the older readers working.
+
+Kiln also accepts the original path list. It has no version information
+until Kiln reads each file, and supports one recipe per ID.
 
 ```yaml
 format: kiln.catalog/v1
 name: Kiln
 author: QarthO
 recipes:
-  - bricks/paper.yml
+  - current/paper.yml
 ```
 
 Entries are paths relative to the catalog, or `https://` links.
@@ -719,10 +792,9 @@ privileged mode or the Docker socket.
 
 An App Brick that carries a Compose file is held to none of that: a Compose
 file can bind the node's files, join its network and mount the Docker
-socket, which is the node itself however it is mounted. So installing one
-takes `app.manage` on the Relay, which is what writing that file into an App
-by hand takes, whichever catalog the Brick is in. A catalog's author decides
-what its Bricks run, and what their later revisions run: read a Compose
+socket, which is the node itself however it is mounted. So making an App,
+from any Brick in any catalog, takes `app.create` and `app.manage` on its
+Relay. A catalog's author decides what its Bricks run, and what their later revisions run: read a Compose
 Brick's file before installing it, as you would one you were handed.
 
 A custom Brick's link must use HTTPS, and one on GitHub names a branch or a
@@ -757,6 +829,7 @@ reinstalled.
 | ------------------------------------------------ | -------------------------------------------------------------- |
 | No kind                                          | `kind: game-server`                                            |
 | `metadata.description`                           | `metadata.summary`                                             |
+| `metadata.tags`                                  | `metadata.keywords`                                            |
 | `metadata.game`                                  | `game-server.game`                                             |
 | `metadata.documentation`                         | `metadata.links.docs`                                          |
 | `constraints.architectures`                      | `metadata.platforms`                                           |

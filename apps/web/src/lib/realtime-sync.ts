@@ -1,9 +1,14 @@
-import type { QueryClient } from "@tanstack/react-query"
+import { kilnDocument } from "@/lib/admin-view"
+import type { Query, QueryClient } from "@tanstack/react-query"
 import { withRenderedAccount } from "@/lib/browser-accounts"
 
-import { ensuringPromise, recoverPromise } from "@/effect/promise"
+import {
+  ensuringPromise,
+  recoverPromise,
+  tapPromiseError,
+} from "@/effect/promise"
+import { refreshAccessQueries } from "@/lib/access-refresh"
 import { recheckServerWorkspaces } from "@/lib/server-workspace"
-import type { RelayInstancesCollection } from "@/lib/collections/relay-instances"
 import {
   authStateQueryOptions,
   type RelayConnection,
@@ -24,6 +29,8 @@ import {
   recheckPushedState,
   recheckRelayProxyState,
   parseRealtimeEventData,
+  type RecheckPushedStateOptions,
+  rereadByStreamRecovery,
   resetRealtimeEpoch,
 } from "@/lib/realtime-client"
 import {
@@ -42,20 +49,74 @@ const maximumBufferedEvents = 256
 const maximumRememberedEvents = 512
 const maximumRecoveryRetryDelayMs = 30_000
 
+export interface RealtimeSyncOptions {
+  renderCursor?: { epoch: string; sequence: number } | null
+  /**
+   * Runs during each access refresh, once the viewer's session and
+   * capabilities are reread and before shown reads refetch: revalidate
+   * routes here so a page the viewer lost leaves before its reads fail.
+   */
+  onAccessChange?: () => Promise<void> | void
+}
+
+export interface RefreshViewerAccessOptions {
+  /**
+   * Reopen the realtime stream first, so it projects events through the
+   * viewer's new access, as after a session cookie that changes the view.
+   */
+  reconnectStream?: boolean
+}
+
+interface RunningRealtimeSync {
+  queryClient: QueryClient
+  refreshAccess: (options: RefreshViewerAccessOptions) => Promise<void>
+}
+
+let runningSync: RunningRealtimeSync | null = null
+
+// Changes to the same thing share one refresh.
+const scopeKey = (scope: HearthRealtimeScope, backup = scope.backupId) =>
+  [scope.relayId, scope.instanceId, scope.databaseId, backup]
+    .map((id) => id ?? "*")
+    .join(":")
+
+const skipStreamRecoveryReads = (query: Query) =>
+  rereadByStreamRecovery(query.queryKey)
+
 /**
- * Applies Hearth's realtime stream to the Query and DB caches, recovering
+ * Rereads everything the viewer's access decides, in place, the way an
+ * `access.changed` event from the stream does: the fleet authoritatively,
+ * Hearth's reads through {@link refreshAccessQueries}, and the Relay
+ * credentials this browser holds. Resolves once Hearth's reads are current;
+ * rejects if the viewer's own session could not be reread, which the
+ * running stream retries on its own.
+ */
+export function refreshViewerAccess(
+  queryClient: QueryClient,
+  options: RefreshViewerAccessOptions = {}
+): Promise<void> {
+  if (runningSync?.queryClient === queryClient) {
+    return runningSync.refreshAccess(options)
+  }
+  notifyRelayBrowserAuthorizationChanged()
+  return refreshAccessQueries(queryClient)
+}
+
+/**
+ * Applies Hearth's realtime stream to the Query cache, recovering
  * with authoritative reads when the stream resets or events cannot apply.
  * Returns a function that closes the stream and clears every timer.
  */
 export function startRealtimeSync(
   queryClient: QueryClient,
-  instances: RelayInstancesCollection
+  options: RealtimeSyncOptions = {}
 ): () => void {
   let source: EventSource | null = null
   let closed = false
   let resetRequested = false
   let hearthRefetchRequested = false
   let authorizationRefreshRequested = false
+  let observationRecheckRequested = false
   let resetting: Promise<void> | null = null
   let recoveryRetry: ReturnType<typeof setTimeout> | null = null
   let recoveryFailures = 0
@@ -68,9 +129,16 @@ export function startRealtimeSync(
   let hearthRefreshFailures = 0
   let lastStreamActivityAt = Date.now()
   let streamWatchdog: ReturnType<typeof setInterval> | null = null
+  let accessRefresh: Promise<void> = Promise.resolve()
+  let queuedAccessRefresh: Promise<void> | null = null
+  let reconnectAccess: ((sequence?: number) => void) | null = null
+  let recheckAccessOnOpen = false
+  let accessRefreshRetry: ReturnType<typeof setTimeout> | null = null
+  let accessRefreshFailures = 0
   const pendingHearthRefreshes = new Map<
     string,
     {
+      recovery: boolean
       scope?: HearthRealtimeScope
       topic: (typeof hearthRealtimeTopics)[number]
     }
@@ -82,7 +150,8 @@ export function startRealtimeSync(
   const rememberedEventOrder: Array<string> = []
 
   const applyRecoveryConnection = async (
-    connection: RelayConnection
+    connection: RelayConnection,
+    options?: RecheckPushedStateOptions
   ): Promise<boolean> => {
     if (closed) return false
     const recoveredConnection =
@@ -92,7 +161,11 @@ export function startRealtimeSync(
             snapshot: reconcilePendingPowerSnapshot(connection.snapshot),
           }
         : connection
-    await applyRecoveredRelayConnection(queryClient, recoveredConnection)
+    await applyRecoveredRelayConnection(
+      queryClient,
+      recoveredConnection,
+      options
+    )
     return true
   }
 
@@ -110,24 +183,39 @@ export function startRealtimeSync(
     return true
   }
 
+  // Recovery rereads Relay state itself just before refreshing Hearth's
+  // reads, so its refresh leaves those alone: refreshing them again would
+  // cancel each reread and repeat it. Any other request refreshes them.
   const requestHearthRefresh = (
     topics: ReadonlyArray<(typeof hearthRealtimeTopics)[number]>,
-    scope?: HearthRealtimeScope
+    scope?: HearthRealtimeScope,
+    recovery = false
   ): Promise<void> => {
     for (const topic of topics) {
       const unscopedKey = `${topic}:*`
       if (!scope) {
-        for (const key of pendingHearthRefreshes.keys()) {
-          if (key.startsWith(`${topic}:`)) pendingHearthRefreshes.delete(key)
+        let replacesRequest = false
+        for (const [key, pending] of pendingHearthRefreshes) {
+          if (!key.startsWith(`${topic}:`)) continue
+          replacesRequest ||= !pending.recovery
+          pendingHearthRefreshes.delete(key)
         }
-        pendingHearthRefreshes.set(unscopedKey, { topic })
+        pendingHearthRefreshes.set(unscopedKey, {
+          recovery: recovery && !replacesRequest,
+          topic,
+        })
         continue
       }
-      if (pendingHearthRefreshes.has(unscopedKey)) continue
-      pendingHearthRefreshes.set(
-        `${topic}:${scope.relayId}:${scope.instanceId ?? "*"}:${scope.databaseId ?? "*"}`,
-        { scope, topic }
-      )
+      const unscoped = pendingHearthRefreshes.get(unscopedKey)
+      if (unscoped) {
+        unscoped.recovery = false
+        continue
+      }
+      pendingHearthRefreshes.set(`${topic}:${scopeKey(scope)}`, {
+        recovery: false,
+        scope,
+        topic,
+      })
     }
     if (refreshingHearth) return refreshingHearth
     if (hearthRefreshRetry) return Promise.resolve()
@@ -140,26 +228,42 @@ export function startRealtimeSync(
       const grouped = new Map<
         string,
         {
+          backupIds?: Array<string>
+          recovery: boolean
           scope?: HearthRealtimeScope
           topics: Array<(typeof hearthRealtimeTopics)[number]>
         }
       >()
       for (const refresh of next) {
+        const backupId = refresh.scope?.backupId
+        // Backups that changed together are patched in one refresh, so what
+        // else they touch is reread once.
         const key = refresh.scope
-          ? `${refresh.scope.relayId}:${refresh.scope.instanceId ?? "*"}:${refresh.scope.databaseId ?? "*"}`
-          : "*"
+          ? scopeKey(refresh.scope, backupId && "each")
+          : refresh.recovery
+            ? "recovery"
+            : "*"
         const group = grouped.get(key) ?? {
+          recovery: refresh.recovery,
           ...(refresh.scope ? { scope: refresh.scope } : {}),
           topics: [],
         }
         group.topics.push(refresh.topic)
+        if (backupId) (group.backupIds ??= []).push(backupId)
         grouped.set(key, group)
       }
       return recoverPromise(
         () =>
           Promise.all(
-            [...grouped.values()].map(({ scope: nextScope, topics }) =>
-              refreshHearthRealtimeTopics(queryClient, topics, nextScope)
+            [...grouped.values()].map(
+              ({ backupIds, recovery: recovered, scope: nextScope, topics }) =>
+                refreshHearthRealtimeTopics(
+                  queryClient,
+                  topics,
+                  nextScope,
+                  recovered ? skipStreamRecoveryReads : undefined,
+                  backupIds
+                )
             )
           ).then(() => {
             hearthRefreshFailures = 0
@@ -193,10 +297,57 @@ export function startRealtimeSync(
     return refreshingHearth
   }
 
+  // Hearth's reads refresh as soon as access changes, beside the fleet's
+  // recovery rather than after it: they never wait on a Relay. One request
+  // made while a refresh runs queues one more, since that refresh may have
+  // read before the change.
+  const requestAccessRefresh = (): Promise<void> => {
+    if (accessRefreshRetry) {
+      clearTimeout(accessRefreshRetry)
+      accessRefreshRetry = null
+    }
+    if (queuedAccessRefresh) return queuedAccessRefresh
+    const previous = accessRefresh
+    const refresh: Promise<void> = tapPromiseError(
+      async () => {
+        await previous
+        if (queuedAccessRefresh === refresh) queuedAccessRefresh = null
+        if (closed) return
+        await refreshAccessQueries(queryClient, {
+          beforeRefetch: options.onAccessChange,
+          skip: skipStreamRecoveryReads,
+        })
+        accessRefreshFailures = 0
+      },
+      (cause) => {
+        if (queuedAccessRefresh === refresh) queuedAccessRefresh = null
+        if (closed || accessRefreshRetry) return
+        console.warn("[Kiln realtime] Access refresh failed", cause)
+        const delay = Math.min(
+          1_000 * 2 ** accessRefreshFailures,
+          maximumRecoveryRetryDelayMs
+        )
+        accessRefreshFailures += 1
+        accessRefreshRetry = setTimeout(() => {
+          accessRefreshRetry = null
+          void requestAccessRefresh()
+        }, delay)
+      }
+    )
+    queuedAccessRefresh = refresh
+    // The next refresh waits for this one, failed or not.
+    accessRefresh = recoverPromise(
+      () => refresh,
+      () => undefined
+    )
+    return refresh
+  }
+
   const requestReset = (
     sequence = 0,
     refetchHearth = false,
-    refreshAuthorization = false
+    refreshAuthorization = false,
+    recheckObservations = true
   ) => {
     if (recoveryRetry) {
       clearTimeout(recoveryRetry)
@@ -204,8 +355,11 @@ export function startRealtimeSync(
     }
     recoveryFloor = Math.max(recoveryFloor, sequence)
     resetRequested = true
-    hearthRefetchRequested ||= refetchHearth
+    // An access refresh rereads every Hearth read the topics would.
+    if (refreshAuthorization) void requestAccessRefresh()
+    hearthRefetchRequested ||= refetchHearth && !refreshAuthorization
     authorizationRefreshRequested ||= refreshAuthorization
+    observationRecheckRequested ||= recheckObservations
     if (resetting) return
     resetting = ensuringPromise(
       () =>
@@ -215,8 +369,10 @@ export function startRealtimeSync(
               resetRequested = false
               const shouldRefetchHearth = hearthRefetchRequested
               const shouldRefreshAuthorization = authorizationRefreshRequested
+              const observations = observationRecheckRequested
               hearthRefetchRequested = false
               authorizationRefreshRequested = false
+              observationRecheckRequested = false
               if (shouldRefreshAuthorization) {
                 notifyRelayBrowserAuthorizationChanged()
               }
@@ -226,21 +382,25 @@ export function startRealtimeSync(
               // With nothing on this page reading the fleet, nothing can be
               // stale: its first reader fetches it fresh. Skip the fleet
               // request and recheck the pushed state that is mounted.
-              const connection = fleetCacheInUse(queryClient, instances)
+              const connection = fleetCacheInUse(queryClient)
                 ? await getFreshRelayConnectionState()
                 : null
               if (recoveryEpoch !== activeEpoch) continue
               if (resetRequested) {
                 hearthRefetchRequested ||= shouldRefetchHearth
                 authorizationRefreshRequested ||= shouldRefreshAuthorization
+                observationRecheckRequested ||= observations
                 activeRecoveryHearth = false
                 continue
               }
               if (connection) {
-                if (!(await applyRecoveryConnection(connection))) return
+                if (
+                  !(await applyRecoveryConnection(connection, { observations }))
+                )
+                  return
               } else {
                 if (closed) return
-                recheckPushedState(queryClient)
+                recheckPushedState(queryClient, { observations })
               }
               // Game server pages read their own server, not the fleet. A
               // failed reread fails recovery, so it is retried.
@@ -250,18 +410,24 @@ export function startRealtimeSync(
               if (resetRequested) {
                 hearthRefetchRequested ||= shouldRefetchHearth
                 authorizationRefreshRequested ||= shouldRefreshAuthorization
+                observationRecheckRequested ||= observations
                 activeRecoveryHearth = false
                 continue
               }
               if (shouldRefetchHearth) {
-                await requestHearthRefresh(hearthRealtimeTopics)
+                await requestHearthRefresh(
+                  hearthRealtimeTopics,
+                  undefined,
+                  observations
+                )
               }
               activeRecoveryHearth = false
               // A page may have started reading the fleet while this
               // recovery skipped it. Read it authoritatively before replay
               // so that first read cannot overwrite the replayed changes.
-              if (!connection && fleetCacheInUse(queryClient, instances)) {
+              if (!connection && fleetCacheInUse(queryClient)) {
                 resetRequested = true
+                observationRecheckRequested ||= observations
                 continue
               }
               // A newer reset supersedes events captured while this snapshot
@@ -309,7 +475,6 @@ export function startRealtimeSync(
     applyRealtimeEventSafely(
       {
         event,
-        instances,
         queryClient,
         refreshTopics: requestHearthRefresh,
       },
@@ -344,6 +509,7 @@ export function startRealtimeSync(
       resetRequested = false
       hearthRefetchRequested = false
       authorizationRefreshRequested = false
+      observationRecheckRequested = false
       bufferedEvents = []
       rememberedEvents.clear()
       rememberedEventOrder.length = 0
@@ -356,10 +522,33 @@ export function startRealtimeSync(
           status: "unconfigured",
         })
       }
+      // A grant might have changed while the stream was offline. The
+      // first reset on reconnect also needs to rerun the route guards.
+      const reauthorize = recheckAccessOnOpen || event.authorization === true
+      recheckAccessOnOpen = false
+      if (reconnectAccess) {
+        reconnectAccess(event.sequence)
+        return
+      }
+      // The opening reset consumes one sequence number. If it immediately
+      // follows the server render, no change was published during the gap.
+      // Still recover the fleet, but keep the Relay reachability and the
+      // game server and Relay observations this page read after rendering:
+      // rereading them would cancel and repeat each one. Every reconnect,
+      // gap or restart takes the usual refresh path, as does a page opened
+      // without SSR.
+      const cursor = options.renderCursor
+      const uninterrupted =
+        initialEpoch &&
+        !reauthorize &&
+        !event.clear &&
+        cursor?.epoch === event.epoch &&
+        cursor.sequence + 1 === event.sequence
       requestReset(
         event.sequence,
-        event.hearth || (epochChanged && !initialEpoch),
-        event.authorization === true
+        (event.hearth && !uninterrupted) || (epochChanged && !initialEpoch),
+        reauthorize,
+        !uninterrupted
       )
       return
     }
@@ -378,7 +567,7 @@ export function startRealtimeSync(
     const fleetLoading =
       !resetting &&
       !resetRequested &&
-      fleetEventNeedsRecovery(queryClient, instances, event)
+      fleetEventNeedsRecovery(queryClient, event)
     if (epochChanged || resetting || resetRequested || fleetLoading) {
       if (bufferedEvents.length >= maximumBufferedEvents) {
         bufferedEvents = []
@@ -402,6 +591,8 @@ export function startRealtimeSync(
     if (!closed && isOtherHearthBuild(event.data)) hearthUpdateReload.start()
   }
   const handleError = () => {
+    recheckAccessOnOpen = true
+    reconnectAccess?.()
     if (closed || checkingAuthentication) return
     checkingAuthentication = ensuringPromise(
       () =>
@@ -422,8 +613,10 @@ export function startRealtimeSync(
     )
   }
   const disconnectSource = () => {
+    reconnectAccess?.()
     const activeSource = source
     if (!activeSource) return
+    recheckAccessOnOpen = true
     source = null
     activeSource.removeEventListener("kiln", handleEvent)
     activeSource.removeEventListener(hearthBuildEvent, handleHearthBuild)
@@ -434,7 +627,11 @@ export function startRealtimeSync(
   }
   const connectSource = () => {
     if (closed) return
-    const nextSource = new EventSource(withRenderedAccount("/api/realtime"))
+    const nextSource = new EventSource(
+      withRenderedAccount(
+        kilnDocument ? "/api/realtime?kilnWorkspace=kiln" : "/api/realtime"
+      )
+    )
     source = nextSource
     lastStreamActivityAt = Date.now()
     nextSource.addEventListener("kiln", handleEvent)
@@ -447,6 +644,32 @@ export function startRealtimeSync(
     open: connectSource,
     close: disconnectSource,
   })
+  const refreshAccess = (sequence = 0) => {
+    const refresh = requestAccessRefresh()
+    requestReset(sequence, false, true)
+    return refresh
+  }
+  const sync: RunningRealtimeSync = {
+    queryClient,
+    refreshAccess: ({ reconnectStream = false }) => {
+      if (!reconnectStream || !source) return refreshAccess()
+      disconnectSource()
+      connectSource()
+      // Each connection begins with a reset. Upgrade that reset to an
+      // access change so it cannot cancel and repeat the new view's reads.
+      // A stalled connection must never hold up a change of view.
+      return new Promise<void>((resolve) => {
+        const resume = (sequence = 0) => {
+          clearTimeout(timer)
+          reconnectAccess = null
+          resolve(refreshAccess(sequence))
+        }
+        const timer = setTimeout(resume, 1_000)
+        reconnectAccess = resume
+      })
+    },
+  }
+  runningSync = sync
   streamWatchdog = setInterval(() => {
     if (
       closed ||
@@ -461,8 +684,10 @@ export function startRealtimeSync(
   }, realtimeHeartbeatIntervalMs)
   return () => {
     closed = true
+    if (runningSync === sync) runningSync = null
     if (recoveryRetry) clearTimeout(recoveryRetry)
     if (hearthRefreshRetry) clearTimeout(hearthRefreshRetry)
+    if (accessRefreshRetry) clearTimeout(accessRefreshRetry)
     if (streamWatchdog) clearInterval(streamWatchdog)
     releaseSource()
   }

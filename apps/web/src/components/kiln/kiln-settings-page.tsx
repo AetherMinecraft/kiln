@@ -1,5 +1,4 @@
 import * as React from "react"
-import { useLiveQuery } from "@tanstack/react-db"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { Link } from "@tanstack/react-router"
 import {
@@ -11,7 +10,12 @@ import {
   TriangleAlert,
 } from "lucide-react"
 
-import { kilnSettings, type KilnSetting } from "@workspace/contracts"
+import {
+  kilnSettings,
+  privateNetworkPool,
+  PRIVATE_NETWORK_RANGE,
+  type KilnSetting,
+} from "@workspace/contracts/kiln-settings"
 import { Badge } from "@workspace/ui/components/badge"
 import { Button } from "@workspace/ui/components/button"
 import { Input } from "@workspace/ui/components/input"
@@ -28,18 +32,31 @@ import {
   TooltipTrigger,
 } from "@workspace/ui/components/tooltip"
 
+import { HeartbeatStatus } from "@/components/kiln/heartbeat-status"
+import {
+  KilnWatchSection,
+  kilnWatchSearchText,
+} from "@/components/kiln/kiln-watch-section"
+import {
+  LogDrainSection,
+  logDrainSearchText,
+} from "@/components/kiln/log-drain-section"
+import { usePersonalViewOutsideKiln } from "@/components/use-personal-view"
 import { HearthMark } from "@/components/hearth-mark"
 import { CopyMetaRow } from "@/components/info-card"
 import { RelayKindIcon } from "@/components/instance-kind-icon"
-import { messageFrom } from "@/components/relay/relay-actions"
 import {
   SettingsEmptyState,
   SettingsPage,
   SettingsPanel,
 } from "@/components/settings-panel"
 import { settlePromises } from "@/effect/promise"
-import { kilnSettingsCollectionOptions } from "@/lib/collections/kiln-settings"
-import { kilnInstallationIdQueryOptions, queryKeys } from "@/lib/query-options"
+import { messageFrom } from "@/lib/error-message"
+import {
+  kilnInstallationIdQueryOptions,
+  kilnSettingsQueryOptions,
+  queryKeys,
+} from "@/lib/query-options"
 import {
   saveKilnSetting,
   syncKilnSetting,
@@ -49,15 +66,13 @@ import {
 
 // Kiln's settings, kept for the whole installation in Hearth's database. A
 // row is one setting, named as the environment variable that gives it its
-// first value. The rows are a live collection, so one someone else saves
+// first value. Hearth says when a row changes, so one someone else saves
 // shows here at once. See docs/kiln-settings.md.
 
 export const KilnSettingsPage = React.memo(function KilnSettingsPage() {
   const queryClient = useQueryClient()
   const { data: installationId } = useQuery(kilnInstallationIdQueryOptions())
-  const { data: rows } = useLiveQuery((query) =>
-    query.from({ setting: kilnSettingsCollectionOptions })
-  )
+  const { data: rows } = useQuery(kilnSettingsQueryOptions())
   const [search, setSearch] = React.useState("")
   // The rows filter behind the typing, which stays immediate.
   const deferredSearch = React.useDeferredValue(search)
@@ -80,6 +95,7 @@ export const KilnSettingsPage = React.memo(function KilnSettingsPage() {
     () => groupsMatching(deferredSearch),
     [deferredSearch]
   )
+  const words = wordsOf(deferredSearch)
 
   const sent = React.useCallback(
     async (send: () => Promise<KilnSettingsSent>, done: string) => {
@@ -87,6 +103,8 @@ export const KilnSettingsPage = React.memo(function KilnSettingsPage() {
       await queryClient.invalidateQueries({
         queryKey: queryKeys.kilnSettings.all,
       })
+      // Whether Kiln can send email is read with who is signed in.
+      void queryClient.invalidateQueries({ queryKey: queryKeys.auth.state })
       if (settled?.status !== "fulfilled") {
         showToast({
           type: "error",
@@ -154,14 +172,26 @@ export const KilnSettingsPage = React.memo(function KilnSettingsPage() {
         ) : (
           groups.map(([group, settings]) => (
             <SettingsPanel key={group} icon={<Settings2 />} title={group}>
+              {group === LOGS && matches(logDrainSearchText, words) ? (
+                <LogDrainSection />
+              ) : null}
+              {group === OUTAGES && matches(kilnWatchSearchText, words) ? (
+                <KilnWatchSection />
+              ) : null}
               {settings.map((setting) => (
-                <SettingRow
-                  key={setting.name}
-                  row={byName.get(setting.name)}
-                  setting={setting}
-                  onSave={save}
-                  onSync={sync}
-                />
+                <React.Fragment key={setting.name}>
+                  <SettingRow
+                    row={byName.get(setting.name)}
+                    setting={setting}
+                    onSave={save}
+                    onSync={sync}
+                  />
+                  {setting.name === "KILN_HEARTBEAT_URL" ? (
+                    <HeartbeatStatus
+                      set={byName.get(setting.name)?.set === true}
+                    />
+                  ) : null}
+                </React.Fragment>
               ))}
             </SettingsPanel>
           ))
@@ -179,25 +209,30 @@ function PendingNotice({
   hearth: boolean
   relays: KilnSettingState["restarting"]
 }) {
+  const personal = usePersonalViewOutsideKiln()
   const link = "font-medium text-foreground underline"
   const waiting = [
     ...(hearth
       ? [
-          <Link key="hearth" className={link} to="/kiln/info">
+          <Link key="hearth" className={link} to="/kiln/system">
             Hearth
           </Link>,
         ]
       : []),
-    ...relays.map((relay) => (
-      <Link
-        key={relay.relayId}
-        className={link}
-        params={{ relayId: relay.relayId }}
-        to="/relay/$relayId"
-      >
-        {relay.relay}
-      </Link>
-    )),
+    ...relays.map((relay) =>
+      personal ? (
+        <span key={relay.relayId}>{relay.relay}</span>
+      ) : (
+        <Link
+          key={relay.relayId}
+          className={link}
+          params={{ relayId: relay.relayId }}
+          to="/relay/$relayId"
+        >
+          {relay.relay}
+        </Link>
+      )
+    ),
   ]
   return (
     <p className="rounded-lg border bg-card/45 px-3 py-2 text-xs leading-5 text-muted-foreground">
@@ -209,6 +244,9 @@ function PendingNotice({
         </React.Fragment>
       ))}{" "}
       {waiting.length === 1 ? "restarts" : "restart"}.
+      {personal && relays.length
+        ? " Turn off Personal view to open Relay settings."
+        : null}
     </p>
   )
 }
@@ -234,6 +272,11 @@ const SettingRow = React.memo(function SettingRow({
   const [draft, setDraft] = React.useState<string | null>(null)
   const [busy, setBusy] = React.useState(false)
   const dirty = draft !== null && draft !== (current ?? "")
+  const range = (draft ?? current)?.trim() || setting.fallback
+  const pool =
+    setting.name === "KILN_RELAY_NETWORK_POOL" && range
+      ? privateNetworkPool(range === "auto" ? PRIVATE_NETWORK_RANGE : range)
+      : null
 
   const save = async (value: string | null) => {
     setBusy(true)
@@ -263,6 +306,12 @@ const SettingRow = React.memo(function SettingRow({
         <p className="mt-1 text-xs leading-5 text-muted-foreground">
           {setting.description}
         </p>
+        {pool && (
+          <p className="mt-1 text-xs text-muted-foreground" aria-live="polite">
+            Up to {pool.size.toLocaleString()} private /24 networks per Relay,
+            before existing networks and routes, when Kiln assigns subnets.
+          </p>
+        )}
       </div>
       <div className="flex max-w-full min-w-0 items-center gap-2">
         {dirty ? (
@@ -432,15 +481,34 @@ function DifferingNotice({
   )
 }
 
+const LOGS = "Logs"
+const OUTAGES = "Outages"
+
+// What a group holds beside its settings, which may match alone.
+const sectionSearchText: Partial<Record<string, string>> = {
+  [LOGS]: logDrainSearchText,
+  [OUTAGES]: kilnWatchSearchText,
+}
+
+const wordsOf = (search: string) =>
+  search.toLowerCase().split(/\s+/u).filter(Boolean)
+
+const matches = (text: string, words: ReadonlyArray<string>) =>
+  words.every((word) => text.includes(word))
+
 // The groups in the catalog's order, keeping the settings that match the
 // search by variable, description or group.
 function groupsMatching(search: string): Array<[string, Array<KilnSetting>]> {
-  const words = search.toLowerCase().split(/\s+/u).filter(Boolean)
+  const words = wordsOf(search)
   const groups = new Map<string, Array<KilnSetting>>()
   for (const setting of kilnSettings) {
+    const section = sectionSearchText[setting.group]
+    if (section && matches(section, words)) {
+      groups.set(setting.group, groups.get(setting.group) ?? [])
+    }
     const text =
       `${setting.name} ${setting.name.replaceAll("_", " ")} ${setting.description} ${setting.group}`.toLowerCase()
-    if (!words.every((word) => text.includes(word))) continue
+    if (!matches(text, words)) continue
     const group = groups.get(setting.group)
     if (group) group.push(setting)
     else groups.set(setting.group, [setting])

@@ -31,8 +31,10 @@ import {
   deleteDomainConnectionHandler,
   discoverCloudflareDomainsHandler,
   getDomainSettingsHandler,
+  getRouteDomainSuffixesHandler,
   getManualWebHostnamesHandler,
   manualDomainInputSchema,
+  refreshCloudflareDomainsHandler,
   removeManualDomainHandler,
   removeManualDomainInputSchema,
   resyncDomainAssignmentsHandler,
@@ -49,6 +51,7 @@ import {
   getWebRoutesHandler,
   removeWebRoute,
   setPrimaryWebRoute,
+  setWebRoutesCompression,
   updateWebRoute,
 } from "@/server/web-routes.server"
 
@@ -58,6 +61,8 @@ const domainIdSchema = z.uuid()
 const connectionIdSchema = z.string().regex(/^[a-z0-9]{1,32}$/u)
 
 const saveDomainConnectionInputSchema = z.object({
+  /** Reconnect identical, unmarked copies in the transfers shown at save. */
+  reconnectZoneIds: z.array(zoneIdSchema).optional(),
   apiToken: apiTokenSchema.optional(),
   /** A shared connection's reserved names; omitted to keep them. */
   blacklistPatterns: domainBlacklistPatternsSchema.optional(),
@@ -150,6 +155,7 @@ const saveWebRouteInputSchema = webRoutesResourceSchema.extend({
     .object({
       hostname: routeShape.hostname.optional(),
       httpsRedirect: z.boolean().optional(),
+      compress: z.boolean().optional(),
       name: relayInstanceWebRouteNameSchema.optional(),
       path: routeShape.path.optional(),
       proxied: z.boolean().optional(),
@@ -169,6 +175,10 @@ const saveWebRouteInputSchema = webRoutesResourceSchema.extend({
     })
     .strict(),
   id: relayInstanceWebRouteIdSchema,
+})
+
+const compressWebRoutesInputSchema = webRoutesResourceSchema.extend({
+  compress: z.boolean(),
 })
 
 const deleteWebRouteInputSchema = webRoutesResourceSchema.extend({
@@ -401,10 +411,13 @@ export interface ManualDomainOverview {
   platform: boolean
 }
 
-export interface DiscoveredCloudflareZone {
-  id: string
-  name: string
-}
+export const refreshCloudflareDomains = createServerFn({
+  method: "POST",
+}).handler(() => refreshCloudflareDomainsHandler())
+
+export const getRouteDomainSuffixes = createServerFn({ method: "GET" }).handler(
+  () => getRouteDomainSuffixesHandler()
+)
 
 export const getDomainSettings = createServerFn({ method: "GET" }).handler(() =>
   getDomainSettingsHandler()
@@ -492,6 +505,15 @@ export const saveWebRoute = createServerFn({ method: "POST" })
       { ...change, route: { id } },
       { user: await requireEligibleResourceUser() }
     )
+  )
+
+/** Turns compression on or off for every web route an instance serves. */
+export const compressWebRoutes = createServerFn({ method: "POST" })
+  .validator(compressWebRoutesInputSchema)
+  .handler(async ({ data }) =>
+    runOperationPromise(setWebRoutesCompression, data, {
+      user: await requireEligibleResourceUser(),
+    })
   )
 
 /** Removes one web route, by its ID. */

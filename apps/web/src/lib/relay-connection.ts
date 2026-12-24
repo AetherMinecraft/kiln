@@ -1,3 +1,5 @@
+import { getCACertificates } from "node:tls"
+import { cloudflareRayAttributes } from "@workspace/telemetry"
 import { randomUUID, sign, verify } from "node:crypto"
 import {
   Cause,
@@ -16,6 +18,7 @@ import {
   RelayControlServerMessageSchema,
   applyRelaySnapshotDelta,
   createRelaySnapshotDelta,
+  gameServerHealth,
   isAuditedRelayControlOperation,
   relayAuthenticationWindowMs,
   relayBackupFailureCodesV1Feature,
@@ -28,14 +31,20 @@ import {
   RelayOperationLookupSchema,
   relayControlRequestTimeoutMs,
   relayControlProtocol,
+  relayDialIssueSchema,
+  relayDialIssue,
+  type RelayDialIssue,
   relayDialCloseCodes,
+  relayDialGraceMs,
   relaySnapshotControlDelta,
   relaySnapshotDeltaFeature,
   relaySnapshotDeltaSchema,
   relaySnapshotNodeResourcesFeature,
   relaySnapshotSchema,
+  updateWaitingPhase,
 } from "@workspace/contracts"
 import type {
+  InstanceHealth,
   RelayAuthChallenge,
   RelayControlOperation,
   RelayControlRequest,
@@ -46,6 +55,7 @@ import type {
   RelaySnapshot,
   RelaySnapshotDelta,
   RelaySystemUpdate,
+  RelayWork,
 } from "@workspace/contracts"
 import {
   backupRepositoryAccessRequestSchema,
@@ -53,10 +63,17 @@ import {
 } from "@workspace/contracts"
 import { scheduledBucketBackupRequestSchema } from "@workspace/contracts/schedules"
 
+import { normalizeRemoteAddress } from "@/lib/public-remote-address.server"
 import {
-  hearthDialUrl,
-  relayControlEndpoint,
+  allowsControlDial,
+  controlOrder,
   type RelayControlDirection,
+} from "@/lib/relay-routes"
+import {
+  formatHost,
+  hearthDialUrl,
+  relayControlSocketUrl,
+  relayControlEndpoint,
   type RelayEndpoint,
 } from "@/lib/relay-control-endpoint"
 import type { Database } from "@/effect/database"
@@ -76,7 +93,7 @@ import type { RelayConnectionCredentials } from "@/lib/relay-registry"
 import { resolveSftpAuthorization } from "@/lib/sftp-authorization"
 import { relayControlFailureError } from "@/lib/relay-control-errors"
 import { publishRealtimeChange } from "@/lib/realtime-source.server"
-import { CurrentOperation } from "@/operations/current"
+import { CurrentOperation, outsideOperation } from "@/operations/current"
 import { shownInActivity } from "@/lib/activity"
 import { publishActivity } from "@/lib/activity-realtime.server"
 import { relayPausedError } from "@/lib/relay-availability"
@@ -124,6 +141,7 @@ interface ReportedRelayUpdates {
 
 declare global {
   var kilnRelayConnections: Map<string, RelayConnection> | undefined
+  var kilnRelayWork: Map<string, RelayWork> | undefined
   var kilnRelayUpdates: Map<string, ReportedRelayUpdates> | undefined
 }
 
@@ -133,6 +151,10 @@ const connections = (globalThis.kilnRelayConnections ??= new Map())
 // went from the Relays. They outlive the connection, so a Relay replacing
 // itself is still shown updating while it's away, for a while.
 const relayUpdates = (globalThis.kilnRelayUpdates ??= new Map())
+// What each Relay said a restart of it would cut off, in its latest
+// snapshot.
+const relaysWork: Map<string, RelayWork> = (globalThis.kilnRelayWork ??=
+  new Map())
 const ABSENT_RELAY_UPDATE_MS = 15 * 60_000
 
 /** Which journal of a Relay's changes a command is meant for. */
@@ -246,7 +268,6 @@ function connectionFor(relay: RelayEndpoint): RelayConnection {
     connection = new RelayConnection(effectiveRelay)
     connections.set(relay.id, connection)
   }
-  if (relay.controlDial) connection.prefer(relay.controlDial)
   return connection
 }
 
@@ -320,10 +341,33 @@ export function adoptRelayControlSocket(
   return connectionFor(relay).adopt(socket, challenge, nonce, ingress)
 }
 
-/**
- * Who opened the Relay's control connection, while it's connected: Hearth,
- * or the Relay dialing Hearth.
- */
+// Only outcomes of actual control attempts. In particular, never contact
+// a standby or blocked endpoint for the sake of drawing a map.
+interface RouteCheck {
+  cloudflare: string | null
+  issue: string | null
+  address: string | null
+}
+
+const dialFailures: Record<NonNullable<RelayDialIssue>, string> = {
+  dns: "DNS failed",
+  refused: "Refused",
+  timeout: "Timed out",
+  tls: "TLS failed",
+  unreachable: "Unreachable",
+}
+
+export function relayRouteChecks(id: string): Record<string, RouteCheck> {
+  return Object.fromEntries(connections.get(id)?.routeChecks ?? [])
+}
+
+export function activeRelayRoute(id: string) {
+  const connection = connections.get(id)
+  return connection?.state.status === "authenticated"
+    ? connection.activeRoute
+    : null
+}
+
 export function relayConnectionOpener(
   relayId: string
 ): RelayControlDirection | null {
@@ -390,11 +434,42 @@ async function relaySend(
   return result
 }
 
+/**
+ * Whether a Relay is being replaced by its update. One whose update still
+ * waits for its deployments carries on as usual (`isRelayUpdateStarted`).
+ */
 export function isRelayUpdating(relayId: string): boolean {
   const reported = relayUpdates.get(relayId)
   return (
     reported?.expired === undefined &&
     reported?.updates.some(isRunningRelayUpdate) === true
+  )
+}
+
+/** Whether a Relay's own update was started, waiting or not. */
+export function isRelayUpdateStarted(relayId: string): boolean {
+  const reported = relayUpdates.get(relayId)
+  return (
+    reported?.expired === undefined &&
+    reported?.updates.some(
+      ({ component, status }: RelaySystemUpdate) =>
+        component === "relay" && status === "running"
+    ) === true
+  )
+}
+
+/** What a connected Relay would cut off by restarting, or null. */
+export function relayWork(relayId: string): RelayWork | null {
+  return relayConnected(relayId) ? (relaysWork.get(relayId) ?? null) : null
+}
+
+/**
+ * Whether a Relay is about to restart, for an update or because someone
+ * asked, so nothing new is deployed there until it's back.
+ */
+export function relayHoldsDeployments(relayId: string): boolean {
+  return (
+    isRelayUpdating(relayId) || (relaysWork.get(relayId)?.wait ?? null) !== null
   )
 }
 
@@ -435,9 +510,23 @@ export function relayUpdateReportState(
   return relayUpdates.has(relayId) ? "reporting" : "unsupported"
 }
 
+/**
+ * How every instance on a Relay is, of every kind, as it last reported over
+ * its current connection. Null while this process doesn't know: the Relay
+ * is away, or hasn't looked at its containers yet.
+ */
+export function relayInstanceHealth(
+  relayId: string
+): ReadonlyArray<InstanceHealth> | null {
+  return connections.get(relayId)?.instanceHealth ?? null
+}
+
 function rememberRelayUpdates(relayId: string, node: RelayNode): void {
   const wasUpdating = isRelayUpdating(relayId)
   const wasHearthUpdating = isHearthUpdating()
+  const held = relayHoldsDeployments(relayId)
+  if (node.work) relaysWork.set(relayId, node.work)
+  else relaysWork.delete(relayId)
   const previous = relayUpdates.get(relayId)
   clearTimeout(previous?.expiry)
   if (node.updates) {
@@ -447,6 +536,48 @@ function rememberRelayUpdates(relayId: string, node: RelayNode): void {
   }
   if (isRelayUpdating(relayId) !== wasUpdating) publishRelayState(relayId)
   if (isHearthUpdating() !== wasHearthUpdating) publishHearthUpdateState()
+  if (held && !relayHoldsDeployments(relayId)) startHeldDeployments()
+}
+
+let startingHeldDeployments = false
+
+// Deployments wait while their Relay is away or about to restart. The sweep
+// would find they can start within a minute; this has them start at once.
+function startHeldDeployments(): void {
+  // Every Relay connects as Hearth starts, and one pass does for all.
+  if (startingHeldDeployments) return
+  startingHeldDeployments = true
+  outsideOperation(() =>
+    forkAppEffect(
+      "relay.deployments.resume",
+      Effect.gen(function* () {
+        // Imported here, since operations reach their Relays through this.
+        const { readmitWaitingOperations } = yield* Effect.gen(function* () {
+          const [durable, { lanesOpen }] = yield* Effect.promise(() =>
+            Promise.all([
+              import("@/operations/durable"),
+              import("@/operations/lanes"),
+            ])
+          )
+          yield* lanesOpen
+          yield* Effect.sleep("100 millis")
+          return durable
+        }).pipe(
+          // One that connects from here on needs a pass of its own.
+          Effect.ensuring(
+            Effect.sync(() => {
+              startingHeldDeployments = false
+            })
+          )
+        )
+        yield* readmitWaitingOperations
+      }).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Held deployments weren't started", cause)
+        )
+      )
+    )
+  )
 }
 
 // A Relay that goes away mid-update, its own or Hearth's, stops counting as
@@ -456,7 +587,7 @@ function noteRelayUpdatesAbsent(relayId: string): void {
   if (
     !reported ||
     reported.expiry ||
-    (!isRelayUpdating(relayId) &&
+    (!isRelayUpdateStarted(relayId) &&
       !reported.updates.some(isRunningHearthUpdate))
   ) {
     return
@@ -471,18 +602,33 @@ function noteRelayUpdatesAbsent(relayId: string): void {
 }
 
 // Updates stay in Hearth's report cache: Hearth's own are only for platform
-// administrators, and a browser has no use for a phase change.
+// administrators, and a browser has no use for a phase change. So does what
+// the Relay is doing, which only those about to restart it ask for.
 function withoutUpdates(node: RelayNode): RelayNode {
-  const { updates: _updates, ...rest } = node
+  const { updates: _updates, work: _work, ...rest } = node
+  return rest
+}
+
+// Health names every instance on the Relay, so it stays in Hearth too:
+// `relayInstanceHealth` answers for it, and browsers are told what they may
+// read.
+function withoutHealth<T extends { health?: unknown }>(
+  value: T
+): Omit<T, "health"> {
+  const { health: _health, ...rest } = value
   return rest
 }
 
 function isRunningRelayUpdate(update: RelaySystemUpdate): boolean {
-  return update.component === "relay" && update.status === "running"
+  return update.component === "relay" && isReplacing(update)
 }
 
 function isRunningHearthUpdate(update: RelaySystemUpdate): boolean {
-  return update.component === "hearth" && update.status === "running"
+  return update.component === "hearth" && isReplacing(update)
+}
+
+function isReplacing(update: RelaySystemUpdate): boolean {
+  return update.status === "running" && update.phase !== updateWaitingPhase
 }
 
 function publishRelayState(relayId: string): void {
@@ -686,6 +832,7 @@ export function closeRelayConnection(relayId: string): void {
   connection?.close()
   clearTimeout(relayUpdates.get(relayId)?.expiry)
   relayUpdates.delete(relayId)
+  relaysWork.delete(relayId)
 }
 
 // The trace context the Relay's work for a request continues, so it joins
@@ -719,6 +866,8 @@ class RelayConnection {
   >()
   #hasPushedSnapshot = false
   #pushedSnapshot: RelaySnapshot | null = null
+  // Its Apps' and databases'; a game server's is read from the snapshot.
+  #workloadHealth: ReadonlyArray<InstanceHealth> | null = null
   #recordedVersion: string | null = null
   #recordingVersion = false
   #eventSequence = 0
@@ -780,7 +929,19 @@ class RelayConnection {
     readonly opener: RelayControlDirection
   } = { ingress: hearthOpened, opener: "hearth" }
   // Which of the two this Hearth keeps when both can connect.
-  #preference: RelayControlDirection
+  #preference: RelayControlDirection = "hearth"
+  readonly routeChecks = new Map<string, RouteCheck>()
+  #routeId = "hearth"
+  #latency: number | null = null
+
+  get activeRoute() {
+    return {
+      id: this.#routeId,
+      latencyMs: this.#latency,
+      cloudflare: this.#session.ingress["kiln.relay.control.cf_colo"],
+      since: this.#authenticatedAt,
+    }
+  }
   // Set while the connection moves to another socket, which isn't the
   // Relay going away.
   #swapping = false
@@ -792,7 +953,6 @@ class RelayConnection {
 
   constructor(relay: RelayEndpoint) {
     this.#relay = relay
-    this.#preference = relay.controlDial ?? "hearth"
   }
 
   get opener(): RelayControlDirection {
@@ -816,10 +976,6 @@ class RelayConnection {
         )
       }
     )
-  }
-
-  prefer(direction: RelayControlDirection): void {
-    this.#preference = direction
   }
 
   /**
@@ -846,13 +1002,10 @@ class RelayConnection {
       this.#credentialsEffect().pipe(
         Effect.flatMap((credentials) =>
           Effect.try({
-            try: () =>
-              checkRelayChallenge(
-                this.#relay.id,
-                credentials,
-                challenge,
-                nonce
-              ),
+            try: () => {
+              checkRelayChallenge(this.#relay.id, credentials, challenge, nonce)
+              return credentials
+            },
             catch: asError,
           })
         ),
@@ -860,9 +1013,17 @@ class RelayConnection {
           onFailure: () => {
             socket.close(4401, "Relay challenge isn't for this connection")
           },
-          onSuccess: () => {
+          onSuccess: (credentials) => {
+            if (!allowsControlDial(credentials, "relay")) {
+              socket.close(
+                relayDialCloseCodes.duplicate,
+                "Dial out is disabled"
+              )
+              return
+            }
             if (socket.readyState === WebSocket.OPEN) {
-              this.#takeDialed(socket, challenge, nonce, ingress)
+              this.#preference = credentials.controlDial
+              this.#takeDialed(socket, challenge, nonce, ingress, credentials)
             }
           },
         })
@@ -874,12 +1035,16 @@ class RelayConnection {
     socket: WebSocket,
     challenge: RelayAuthChallenge,
     nonce: string,
-    ingress: RelayControlIngress
+    ingress: RelayControlIngress,
+    credentials: RelayConnectionCredentials
   ): void {
     if (this.#closed) {
       socket.close(1001, "Hearth connection closed")
       return
     }
+    const order = controlOrder(credentials)
+    const outgoing = order.findIndex((route) => route.id === "relay")
+    const current = order.findIndex((route) => route.id === this.#routeId)
     const connected =
       this.#socket?.readyState === WebSocket.OPEN &&
       this.#state.status === "authenticated"
@@ -890,7 +1055,7 @@ class RelayConnection {
     if (
       connected &&
       this.#opener === "hearth" &&
-      (this.#preference === "hearth" || !idle)
+      (current < outgoing || !idle)
     ) {
       socket.close(
         relayDialCloseCodes.duplicate,
@@ -900,8 +1065,11 @@ class RelayConnection {
     }
     // Preferring its own connection, Hearth tries that first; the Relay
     // tries again shortly, and is taken once Hearth's try failed.
-    if (!connected && this.#preference === "hearth" && this.#attempt === 0) {
-      socket.close(1013, "Hearth is connecting to this Relay")
+    if (!connected && this.#attempt < outgoing) {
+      socket.close(
+        relayDialCloseCodes.connecting,
+        "Hearth is connecting to this Relay"
+      )
       if (!this.#connecting) {
         forkAppEffect(
           "relay.connection.preferred",
@@ -932,7 +1100,7 @@ class RelayConnection {
     }
     this.#forkConnecting(
       "relay.connection.adopt",
-      this.#adoptEffect(socket, challenge, nonce, ingress)
+      this.#adoptEffect(socket, challenge, nonce, ingress, credentials)
     )
   }
 
@@ -952,6 +1120,15 @@ class RelayConnection {
     return this.#state.status === "authenticated"
       ? (this.#pushedSnapshot?.node ?? null)
       : null
+  }
+
+  get instanceHealth(): ReadonlyArray<InstanceHealth> | null {
+    const snapshot = this.pushedSnapshot
+    if (!snapshot || !this.#workloadHealth) return null
+    return [
+      ...this.#workloadHealth,
+      ...snapshot.instances.map(gameServerHealth),
+    ]
   }
 
   get pushedSnapshot(): RelaySnapshot | null {
@@ -1496,6 +1673,7 @@ class RelayConnection {
     this.#eventSequence = 0
     this.#hasPushedSnapshot = false
     this.#pushedSnapshot = null
+    this.#workloadHealth = null
     this.#socket = null
     this.#browserAuthorizationAdvance = null
     this.#browserIssuerGeneration = 0
@@ -1533,17 +1711,18 @@ class RelayConnection {
     socket: WebSocket,
     challenge: RelayAuthChallenge,
     nonce: string,
-    ingress: RelayControlIngress
+    ingress: RelayControlIngress,
+    credentials: RelayConnectionCredentials
   ): Effect.Effect<void, RelayUnavailableError> {
     return Effect.gen({ self: this }, function* () {
       this.#beginSocket()
-      const credentials = yield* this.#credentialsEffect()
       if (this.#closed) {
         socket.close(1001, "Hearth connection closed")
         return
       }
       this.#credentials = credentials
       this.#opener = "relay"
+      this.#routeId = "relay"
       this.#ingress = ingress
       this.#socket = socket
       yield* this.#authenticateEffect(socket, { challenge, nonce }).pipe(
@@ -1589,36 +1768,102 @@ class RelayConnection {
     let socket: WebSocket | null = null
     return Effect.gen({ self: this }, function* () {
       this.#beginSocket()
-      // A Relay that dials this Hearth gets the first chance to, so
-      // Hearth's own connection doesn't take its place. Its connection
-      // interrupts this wait (`adopt`).
-      if (this.#preference === "relay") {
-        yield* Effect.sleep(RELAY_DIAL_GRACE_MS)
-      }
+      // The caller may hold an old endpoint. Check the saved policy on every
+      // attempt, including automatic retries, before opening any socket.
       const credentials = yield* this.#credentialsEffect()
+      this.#preference = credentials.controlDial
+      // Each unsuccessful dial advances to the next enabled address. A
+      // Relay-initiated route gets a grace window at its spot in the order.
+      const routes = controlOrder(credentials)
+      const direct = routes.filter((route) => route.id !== "relay")
+      const index = direct.length ? this.#attempt % direct.length : 0
+      const outgoing = routes.findIndex((route) => route.id === "relay")
+      // Give dial out one turn per outage. After reaching its slot we
+      // already accept a Relay-initiated socket throughout subsequent retries.
+      if (outgoing === this.#attempt || direct.length === 0) {
+        yield* Effect.sleep(relayDialGraceMs)
+      }
       if (this.#closed) return
+      const route = direct[index]
+      if (!route)
+        return yield* relayConnectionFailure(
+          "Waiting for the Relay to dial out"
+        )
+      const endpoint =
+        "hostname" in route
+          ? {
+              ...this.#relay,
+              hostname: route.hostname,
+              port: route.port,
+              useTls: true,
+            }
+          : this.#relay
+      this.#routeId = route.id
       this.#credentials = credentials
       this.#opener = "hearth"
       this.#ingress = hearthOpened
-      const protocol = this.#relay.useTls ? "wss" : "ws"
       const activeSocket = yield* Effect.try({
         try: () =>
-          new WebSocket(
-            `${protocol}://${formatHost(this.#relay.hostname)}:${this.#relay.port}/v1/socket`,
-            relayControlProtocol,
-            {
-              ca: credentials.caCertificatePem ?? undefined,
-              handshakeTimeout: 5_000,
-              maxPayload: relayControlMaxFrameBytes,
-              perMessageDeflate: false,
-              rejectUnauthorized: this.#relay.useTls,
-            }
-          ),
+          new WebSocket(relayControlSocketUrl(endpoint), relayControlProtocol, {
+            // A TLS proxy presents a publicly issued certificate. Keep
+            // validating its hostname and the signed Relay identity.
+            ca: credentials.caCertificatePem
+              ? "hostname" in route
+                ? [
+                    ...getCACertificates("default"),
+                    credentials.caCertificatePem,
+                  ]
+                : credentials.caCertificatePem
+              : undefined,
+            handshakeTimeout: 5_000,
+            maxPayload: relayControlMaxFrameBytes,
+            perMessageDeflate: false,
+            rejectUnauthorized: endpoint.useTls,
+          }),
         catch: (cause) =>
           RelayUnavailableError.make({
             message: asError(cause).message,
             cause,
           }),
+      })
+      // Observe the upgrade itself. A proxy can answer even when its
+      // upstream is down. No response body or arbitrary headers are saved.
+      this.routeChecks.delete(route.id)
+      activeSocket.once("error", (error) => {
+        if (this.#socket !== activeSocket || this.routeChecks.has(route.id))
+          return
+        this.routeChecks.set(route.id, {
+          issue: dialFailures[relayDialIssue(error)],
+          cloudflare: null,
+          address: null,
+        })
+      })
+      activeSocket.once("upgrade", (response) => {
+        if (this.#socket !== activeSocket) return
+        this.#ingress = cloudflareRayAttributes(response.headers["cf-ray"])
+        this.routeChecks.set(route.id, {
+          cloudflare: this.#ingress["kiln.relay.control.cf_colo"],
+          issue: null,
+          address: response.socket.remoteAddress
+            ? formatHost(normalizeRemoteAddress(response.socket.remoteAddress))
+            : null,
+        })
+      })
+      activeSocket.once("unexpected-response", (_request, response) => {
+        if (this.#socket === activeSocket) {
+          this.routeChecks.set(route.id, {
+            cloudflare: cloudflareRayAttributes(response.headers["cf-ray"])[
+              "kiln.relay.control.cf_colo"
+            ],
+            issue: response.statusCode
+              ? "HTTP " + response.statusCode
+              : "Upgrade failed",
+            address: null,
+          })
+        }
+        // A listener for this event takes responsibility for ending the upgrade.
+        activeSocket.terminate()
+        response.destroy()
       })
       socket = activeSocket
       this.#socket = activeSocket
@@ -1792,7 +2037,11 @@ class RelayConnection {
               new Error("Update this Relay to use it from the browser.")
             )
           } else {
-            synchronizeBrowserAuthorization(browserIssuerGeneration)
+            // The handshake wakes this worker without waiting for it. It
+            // takes the authorization lane independently of a settings save.
+            outsideOperation(() =>
+              synchronizeBrowserAuthorization(browserIssuerGeneration)
+            )
           }
           authenticated = true
           if (this.#hasPushedSnapshot) resume(Effect.void)
@@ -1815,6 +2064,18 @@ class RelayConnection {
             return
           }
           this.#eventSequence = message.seq
+          if (message.event === "relay.dial") {
+            const issue = relayDialIssueSchema.safeParse(message.payload)
+            if (!issue.success) return
+            if (issue.data)
+              this.routeChecks.set("relay", {
+                issue: dialFailures[issue.data],
+                cloudflare: null,
+                address: null,
+              })
+            else this.routeChecks.delete("relay")
+            return
+          }
           if (message.event === "relay.snapshot") {
             const snapshot = relaySnapshotSchema.safeParse(message.payload)
             if (!snapshot.success) {
@@ -1825,8 +2086,9 @@ class RelayConnection {
             const previousSnapshot = this.#pushedSnapshot
             this.#noticeCertificates(previousSnapshot, snapshot.data)
             rememberRelayUpdates(this.#relay.id, snapshot.data.node)
+            this.#workloadHealth = snapshot.data.health ?? null
             const pushed = {
-              ...snapshot.data,
+              ...withoutHealth(snapshot.data),
               node: withoutUpdates(snapshot.data.node),
             }
             this.#pushedSnapshot = pushed
@@ -1863,7 +2125,8 @@ class RelayConnection {
               activeSocket.close(4400, "Relay snapshot delta is invalid")
               return
             }
-            const { node, ...changes } = parsed.data
+            const { health, node, ...changes } = parsed.data
+            if (health) this.#workloadHealth = health
             if (node) rememberRelayUpdates(this.#relay.id, node)
             const delta = {
               ...changes,
@@ -1960,8 +2223,16 @@ class RelayConnection {
           resume(relayConnectionFailure(error.message, error))
           return
         }
+        const check = this.routeChecks.get(this.#routeId)
+        if (!authenticated && !dialed && !check?.issue) {
+          this.routeChecks.set(this.#routeId, {
+            issue: check ? "Auth failed" : "Unreachable",
+            cloudflare: check?.cloudflare ?? null,
+            address: null,
+          })
+        }
         this.#setState("unreachable", error.message)
-        this.#attempt += 1
+        this.#attempt = authenticated ? 0 : this.#attempt + 1
         this.#scheduleReconnect()
         resume(relayConnectionFailure(error.message, error))
       })
@@ -1992,7 +2263,19 @@ class RelayConnection {
     }
     socket.on("message", heard)
     socket.on("ping", heard)
-    socket.on("pong", heard)
+    this.#latency = null
+    // Match only our own ping on this session, without probing other routes.
+    let sent = performance.now()
+    const ping = () => {
+      sent = performance.now()
+      socket.ping(String(sent))
+    }
+    socket.on("pong", (payload: Buffer) => {
+      heard()
+      if (this.#socket === socket && payload.toString() === String(sent))
+        this.#latency = Math.round((performance.now() - sent) * 10) / 10
+    })
+    ping()
     this.#livenessFiber?.interruptUnsafe()
     this.#livenessFiber = Effect.runFork(
       Effect.sleep(LIVENESS_INTERVAL_MS).pipe(
@@ -2001,7 +2284,7 @@ class RelayConnection {
             if (socket.readyState !== WebSocket.OPEN) return
             silentIntervals += 1
             if (silentIntervals < LIVENESS_SILENT_INTERVALS) {
-              socket.ping()
+              ping()
               return
             }
             this.#unresponsiveSocket = socket
@@ -2070,7 +2353,7 @@ class RelayConnection {
         ...(installationId ? { installationId } : {}),
         ...(relayName ? { relayName } : {}),
         ...(hearthContainer ? { hearthContainer } : {}),
-        dial: dialTarget(),
+        dial: allowsControlDial(credentials, "relay") ? dialTarget() : null,
       })
     )
   }
@@ -2574,6 +2857,7 @@ class RelayConnection {
         updating: isRelayUpdating(this.#relay.id),
       })
       publishRelayUpdateIndicator(this.#relay.id)
+      if (isReachable) startHeldDeployments()
     }
     if (becameAuthenticated) {
       // The Relay keeps its own pause. Tell it whether this Hearth holds it
@@ -2634,6 +2918,34 @@ class RelayConnection {
         }).pipe(
           Effect.catch((cause) =>
             Effect.logWarning("Kiln's settings weren't sent after connect", {
+              cause,
+              relayId: this.#relay.id,
+            })
+          )
+        )
+      )
+      forkAppEffect(
+        "logDrain.offerOnConnect",
+        promiseEffect(async () => {
+          const { offerLogDrain } = await import("@/server/log-drain.server")
+          offerLogDrain(this.#relay.id)
+        }).pipe(
+          Effect.catch((cause) =>
+            Effect.logWarning("The log drain wasn't sent after connect", {
+              cause,
+              relayId: this.#relay.id,
+            })
+          )
+        )
+      )
+      forkAppEffect(
+        "kilnWatch.offerOnConnect",
+        promiseEffect(async () => {
+          const { offerKilnWatch } = await import("@/server/kiln-watch.server")
+          offerKilnWatch(this.#relay.id)
+        }).pipe(
+          Effect.catch((cause) =>
+            Effect.logWarning("A Relay wasn't told to watch Kiln", {
               cause,
               relayId: this.#relay.id,
             })
@@ -2886,12 +3198,6 @@ function dialTarget(): { readonly url: string } | null {
   return url ? { url } : null
 }
 
-function formatHost(hostname: string): string {
-  return hostname.includes(":") && !hostname.startsWith("[")
-    ? `[${hostname}]`
-    : hostname
-}
-
 function asError(cause: unknown): Error {
   return cause instanceof Error ? cause : new Error("Relay connection failed")
 }
@@ -2985,9 +3291,6 @@ const AUDIT_RECONCILE_PASSES = 6
 const PAUSE_RECHECK_MS = 30_000
 const AUDIT_START_WAIT_MS = 2_000
 // Hearth pings each Relay this often, and the Relay pings Hearth as often.
-// How long Hearth waits for a Relay that dials it before opening its own
-// connection instead.
-const RELAY_DIAL_GRACE_MS = 8_000
 const LIVENESS_INTERVAL_MS = 15_000
 // Intervals without a frame from the Relay before its socket is dropped, so a
 // stalled Relay reads as unreachable within 30-45 seconds.

@@ -1,4 +1,5 @@
 import * as React from "react"
+import { appEnvironmentVariables } from "@workspace/contracts/app-environment"
 import { useQuery } from "@tanstack/react-query"
 import { Link, useNavigate } from "@tanstack/react-router"
 import {
@@ -14,6 +15,7 @@ import {
 import { Button } from "@workspace/ui/components/button"
 import { cn } from "@workspace/ui/lib/utils"
 
+import type { EnvironmentLinks } from "@/lib/environment-document"
 import { AppDocumentDialog } from "@/components/app/app-config-dialogs"
 import {
   InstanceUpdatesStatus,
@@ -45,6 +47,7 @@ import {
 } from "@/components/info-page"
 import { InstanceGroupRailCard } from "@/components/instance-groups/group-rail-card"
 import { DatabaseKindIcon } from "@/components/instance-kind-icon"
+import { AppUptimeCard } from "@/components/monitoring/app-uptime-card"
 import { OwnerCard } from "@/components/owner-card"
 import { RelativeTime } from "@/components/relative-time"
 import {
@@ -54,9 +57,11 @@ import {
 import { StatusIndicator } from "@/components/status-indicator"
 import { warmSyntaxCodeEditorModule } from "@/lib/syntax-editor-module-preload"
 import {
+  accessCapabilitiesQueryOptions,
   appConfigQueryOptions,
   appDeploymentSummaryQueryOptions,
   appOwnerQueryOptions,
+  logDrainQueryOptions,
 } from "@/lib/query-options"
 
 // What the app is at a glance: the Relay it runs on, the databases it
@@ -121,18 +126,22 @@ export function AppInfoRail({ app }: { app: App }) {
           resourceType="app"
         />
         <AppEnvironmentRow app={app} />
+        <AppLogDrainRow appId={app.id} relayId={app.relayId} />
       </InfoRailGroup>
       <InstanceGroupRailCard
         canGroup={app.permissions.includes("app.manage")}
         instance={groupInstance}
       />
       <AppOwner appId={app.id} relayId={app.relayId} />
+      <AppUptimeCard appId={app.id} />
       <AppDeploymentCard app={app} />
       <ResourceNotificationsCard
         kinds={
           app.permissions.includes("app.manage")
             ? resourceNotificationKinds.app
-            : noNotificationKinds
+            : app.permissions.includes("app.read")
+              ? readerNotificationKinds
+              : noNotificationKinds
         }
         resource={notificationResource}
       />
@@ -140,7 +149,59 @@ export function AppInfoRail({ app }: { app: App }) {
   )
 }
 
+// On an App from one of Kiln's Bricks that take logs, the way to send the
+// installation's there, for those who decide where they go.
+const AppLogDrainRow = React.memo(function AppLogDrainRow({
+  appId,
+  relayId,
+}: {
+  appId: string
+  relayId: string
+}) {
+  const { data: takesLogs = false } = useQuery({
+    ...appConfigQueryOptions(relayId, appId),
+    select: appTakesLogs,
+  })
+  const { data: platformAdmin = false } = useQuery({
+    ...accessCapabilitiesQueryOptions(),
+    enabled: takesLogs,
+    select: selectPlatformAdmin,
+  })
+  const { data: drain } = useQuery({
+    ...logDrainQueryOptions(),
+    enabled: takesLogs && platformAdmin,
+  })
+  if (!takesLogs || !platformAdmin || !drain) return null
+  const inUse = drain.app?.id === appId
+  return (
+    <InfoRailLink
+      to="/kiln/settings"
+      search={inUse ? {} : { logDrain: appId }}
+      leading={<ScrollText />}
+      detail={
+        <span className="font-normal text-muted-foreground">
+          {inUse ? "In use" : "Send logs here"}
+        </span>
+      }
+    >
+      Log drain
+    </InfoRailLink>
+  )
+})
+
+const appTakesLogs = ({ brick }: { brick: { takesLogs: boolean } | null }) =>
+  brick?.takesLogs === true
+
+const selectPlatformAdmin = (capabilities: { isPlatformAdmin: boolean }) =>
+  capabilities.isPlatformAdmin
+
 const noNotificationKinds: ReadonlyArray<NotificationKind> = []
+// Its deployments, updates and vulnerabilities are for those who manage it.
+const readerNotificationKinds: ReadonlyArray<NotificationKind> = [
+  "instance.unhealthy",
+  "instance.unreachable",
+  "instance.backup-failed",
+]
 
 // The app's variables, counted, opening the .env editor. Only those who
 // manage the app get its environment at all.
@@ -198,6 +259,7 @@ const AppEnvironmentRow = React.memo(function AppEnvironmentRow({
           }
           deploying={app.deployment?.state === "running"}
           kind="environment"
+          environmentLinks={data.environmentLinks}
           notice={
             data.held ? (
               <p className="truncate" title={data.held.names.join(", ")}>
@@ -215,20 +277,21 @@ const AppEnvironmentRow = React.memo(function AppEnvironmentRow({
 })
 
 function environmentSummary({
+  environmentLinks,
   kilnFile,
   config,
   environmentHidden,
 }: {
   kilnFile: { environment: ReadonlyArray<string>; path: string } | null
   config: { environment: string }
+  environmentLinks: EnvironmentLinks
   environmentHidden: boolean
 }) {
-  const count = config.environment.split("\n").filter((line) => {
-    const trimmed = line.trim()
-    return trimmed && !trimmed.startsWith("#") && trimmed.includes("=")
-  }).length
+  const names = new Set(appEnvironmentVariables(config.environment).keys())
+  for (const link of environmentLinks) names.add(link.name)
   return {
-    count,
+    count: names.size,
+    environmentLinks,
     environment: config.environment,
     // The variables its Kiln file set, which stay as they are.
     held:

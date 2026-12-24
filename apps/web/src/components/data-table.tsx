@@ -4,6 +4,7 @@ import { useVirtualizer } from "@tanstack/react-virtual"
 import {
   FlexRender,
   Subscribe,
+  type Cell,
   type Row,
   type RowData,
   type SortingState,
@@ -12,6 +13,11 @@ import { ArrowDown, ArrowUp, ArrowUpDown, LoaderCircle } from "lucide-react"
 
 import { Button } from "@workspace/ui/components/button"
 import { Skeleton } from "@workspace/ui/components/skeleton"
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@workspace/ui/components/tooltip"
 import { useIsMobile } from "@workspace/ui/hooks/use-mobile"
 import { cn } from "@workspace/ui/lib/utils"
 import {
@@ -31,7 +37,11 @@ import {
   type DataTableSource,
   shouldRenderDataTableLoadMore,
 } from "@/lib/data-table-source"
+import { usePageTable } from "@/lib/page-timing"
 import { forkPromise } from "@/effect/promise"
+import { DataTableEmptyState } from "@/components/data-table-empty-state"
+
+export { DataTableEmptyState }
 
 export function DataTableLoadMoreTrigger({
   loadMoreSource,
@@ -127,6 +137,7 @@ export function DataTableCompactList<TItem>({
   scrollRootRef: React.RefObject<Element | null>
   source: DataTableSource<TItem>
 }) {
+  usePageTable(source.body.kind, source.rows.length)
   if (source.body.kind === "loading") {
     return <DataTableLoadingState rowCount={source.body.rowCount} />
   }
@@ -249,6 +260,7 @@ function DataTableRowModel<TData extends RowData>({
     return () => window.cancelAnimationFrame(frame)
   }, [source.resetKey, sortingResetKey])
 
+  usePageTable(source.body.kind, rows.length)
   return (
     <DataTableRowsContext.Provider value={rows}>
       <div
@@ -279,6 +291,8 @@ function DataTableRowModel<TData extends RowData>({
           </span>
         ) : null}
         <table
+          data-page-table={source.body.kind}
+          data-page-rows={rows.length}
           aria-colcount={columnCount}
           aria-label={definition.ariaLabel}
           aria-rowcount={
@@ -586,6 +600,53 @@ export const dataTableRowLinkClassName =
 export const dataTableRowMenuTriggerClassName =
   "max-md:size-full max-md:rounded-none"
 
+/** Leave space beside the menu for the tag picker on phone rows. */
+export const dataTableSharedMenuTriggerClassName =
+  "max-md:h-full max-md:w-10 max-md:rounded-none"
+
+export function DataTableIconAction({
+  children,
+  destructive = false,
+  disabled = false,
+  label,
+  tooltip,
+  onClick,
+}: {
+  children: React.ReactNode
+  destructive?: boolean
+  disabled?: boolean
+  label: string
+  tooltip: string
+  onClick: () => void
+}) {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        {/* A disabled button shows no tooltip, so the span takes the hover. */}
+        <span className="inline-flex">
+          <Button
+            aria-label={label}
+            className={cn(
+              disabled && "text-muted-foreground",
+              destructive &&
+                !disabled &&
+                "text-destructive hover:bg-destructive/10 hover:text-destructive light:hover:bg-destructive/20"
+            )}
+            disabled={disabled}
+            size="icon-sm"
+            type="button"
+            variant="ghost"
+            onClick={onClick}
+          >
+            {children}
+          </Button>
+        </span>
+      </TooltipTrigger>
+      <TooltipContent>{tooltip}</TooltipContent>
+    </Tooltip>
+  )
+}
+
 export function DataTableActionGroup({
   children,
   className,
@@ -648,29 +709,6 @@ export function useRowMenuDialogs() {
     open?.()
   }, [])
   return { onCloseAutoFocus, openAfterClose }
-}
-
-export function DataTableEmptyState({
-  action,
-  description,
-  icon,
-  title,
-}: {
-  action?: React.ReactNode
-  description: React.ReactNode
-  icon?: React.ReactNode
-  title: React.ReactNode
-}) {
-  return (
-    <div className="px-6 py-12 text-center">
-      {icon ? <div className="flex justify-center">{icon}</div> : null}
-      <p className="mt-3 text-sm font-semibold">{title}</p>
-      <div className="type-support mt-1 text-muted-foreground">
-        {description}
-      </div>
-      {action ? <div className="mt-4 flex justify-center">{action}</div> : null}
-    </div>
-  )
 }
 
 export function DataTableErrorState({ onRetry }: { onRetry?: () => void }) {
@@ -952,7 +990,7 @@ function VirtualDataTableBody<TData extends RowData>({
   virtualization: true | DataTableVirtualizationOptions
 }) {
   const showLoadMoreRow = shouldRenderDataTableLoadMore(loadMoreSource)
-  const virtualizationOptions =
+  const virtualizationOptions: DataTableVirtualizationOptions =
     virtualization === true ? defaultDataTableVirtualization : virtualization
   // Rows are sized in rem, and the root size follows the viewport, so the
   // server cannot know their pixel height. Until hydration, place rows with
@@ -961,9 +999,21 @@ function VirtualDataTableBody<TData extends RowData>({
   const rowHeight =
     virtualizationOptions.rowHeight ??
     `${virtualizationOptions.estimateRowHeight ?? defaultDataTableVirtualization.estimateRowHeight}px`
+  // Variable-height rows can wrap. Let the browser stack the initial
+  // window in normal flow until the virtualizer measures its actual heights.
+  const naturalLayout = !hydrated && rowHeight === "auto"
   const rowStart = (index: number, start: number) =>
-    hydrated ? `${start}px` : `calc(${index} * (${rowHeight}))`
+    naturalLayout
+      ? undefined
+      : hydrated
+        ? `${start}px`
+        : `calc(${index} * (${rowHeight}))`
+  // At the top, what joins above is what's new, so it's shown instead.
+  const isPlaceHeld =
+    virtualizationOptions.keepsPlace === true &&
+    (scrollElementRef.current?.scrollTop ?? 0) > 0
   const rowVirtualizer = useVirtualizer({
+    anchorTo: isPlaceHeld ? "end" : "start",
     count: rows.length + (showLoadMoreRow ? 1 : 0),
     estimateSize: () =>
       virtualizationOptions.estimateRowHeight ??
@@ -1004,9 +1054,11 @@ function VirtualDataTableBody<TData extends RowData>({
         className="pointer-events-none block w-full"
         role="presentation"
         style={{
-          height: hydrated
-            ? rowVirtualizer.getTotalSize()
-            : `calc(${rows.length + (showLoadMoreRow ? 1 : 0)} * (${rowHeight}))`,
+          height: naturalLayout
+            ? 0
+            : hydrated
+              ? rowVirtualizer.getTotalSize()
+              : `calc(${rows.length + (showLoadMoreRow ? 1 : 0)} * (${rowHeight}))`,
         }}
       >
         <td className="block p-0" role="presentation" />
@@ -1060,7 +1112,7 @@ function DataTableLoadMoreRow({
   dataIndex?: number
   loadMoreSource: DataTableLoadMoreSource
   /** A CSS length from the top of the body. */
-  virtualStart?: string
+  virtualStart?: string | undefined
   ref?: React.Ref<HTMLTableRowElement>
 }) {
   const triggerRef =
@@ -1109,7 +1161,7 @@ interface DataTableRowProps<TData extends RowData> {
   row: Row<typeof dataTableFeatures, TData>
   rowClassName?: string
   /** A CSS length from the top of the body. */
-  virtualStart?: string
+  virtualStart?: string | undefined
   ref?: React.Ref<HTMLTableRowElement>
 }
 
@@ -1154,6 +1206,21 @@ const DataTableRowSelectionBoundary = React.memo(
   areDataTableRowBoundaryPropsEqual
 ) as typeof DataTableRowSelectionBoundaryComponent
 
+/**
+ * Calls a column's `cell` rather than rendering it as a component. Columns are
+ * rebuilt when something they read changes, and React would take the new
+ * function for another component: every cell would remount, dropping what is
+ * typed or open in it and reading its live state again.
+ */
+function DataTableCell<TData extends RowData>({
+  cell,
+}: {
+  cell: Cell<typeof dataTableFeatures, TData>
+}) {
+  const content = cell.column.columnDef.cell
+  return typeof content === "function" ? content(cell.getContext()) : content
+}
+
 function DataTableRow<TData extends RowData>({
   ariaRowIndex,
   columns: _columns,
@@ -1193,7 +1260,7 @@ function DataTableRow<TData extends RowData>({
           className={dataTableCellClassName(cell.column.columnDef.meta)}
           role="cell"
         >
-          <FlexRender cell={cell} />
+          <DataTableCell cell={cell} />
         </td>
       ))}
     </tr>

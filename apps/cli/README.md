@@ -91,18 +91,67 @@ bootstrap version; `kiln --version` reports the executable's actual version.
 On Windows, the running executable is moved to a `.old` file until a later update
 can remove it. An interrupted download leaves the current executable in place.
 
-## Install the agent skill
+A version difference never blocks a command. When a release build of Hearth
+reports a newer version, the CLI prints one hint on stderr for that command.
+Run `kiln update` if the channels match. If one is stable and the other
+nightly, install the CLI matching Hearth's release. Local commands have
+no Hearth response to check.
 
-Install the Kiln skill globally so supported coding agents can discover and use
-the CLI across projects:
+Successful `--json` output stays clean, including streams. Errors can carry
+a version hint in `error.hint` when the request or response looks incompatible.
+The original error and exit code still apply. Check what took effect before
+retrying a change.
+
+## Offline guides
+
+Run `kiln about` to find this build's CLI reference, Kiln file format and
+source repository. Release builds link to their tag in the distribution's
+repository. `kiln about --json` includes the skill version, SHA-256 digest
+and available topics.
 
 ```sh
-npx skills@latest add kiln-site/kiln --skill kiln-cli --global
+kiln skill show
+kiln skill show apps
+kiln skill show files --json
 ```
 
-The installer detects supported agents and places the standard Agent Skill in
-their user-level skill directories. Omit `--global` to install it only in the
-current project.
+These commands read the guide built into the executable without signing
+in or contacting Hearth. Omit the topic for the overview. With `--json`,
+the selected guide has `topic`, `version` and Markdown `content`.
+
+## Install the agent skill
+
+The executable includes the complete skill for its release. No package
+manager, sign-in or network request is needed once the binary is installed.
+
+```sh
+kiln skill install --dry-run
+kiln skill install
+kiln skill status --json
+kiln skill update
+```
+
+The default scope is the current directory. Pass `--global` to any of
+these commands to use your home directory instead. Start a fresh agent
+session after installing. `kiln update` changes the executable. Run
+`kiln skill update` separately in each project or with `--global` to
+refresh its installed copy.
+
+Kiln writes `.agents/skills/kiln-cli` with its version and digest in
+`.kiln-skill.json`. It adds a Claude link and links for existing Cursor
+directories and global Codex installations. Existing unrelated links and
+redirected directories are left alone. Both install and update support
+`--dry-run` and refuse edits or unrecognized installations. Install can
+also refresh an unmodified copy or repair missing links. Status reports
+`missing`, `current`, `outdated`, `modified` or `unmanaged` for the copy,
+with separate states for agent links.
+
+If another tool installed the skill, keep using that manager or remove the
+old copy before installing with Kiln. For a copy from skills.sh, run
+`npx skills remove kiln-cli --global` (omit `--global` for a project), then
+`kiln skill install --global`.
+The [repository skill](../../.agents/skills/kiln-cli/SKILL.md) tracks the
+repository revision and may describe a different release.
 
 ## Build locally
 
@@ -220,6 +269,14 @@ grants. Supplying a token does not grant administrative access.
 
 ## Discover and operate
 
+`kiln variables list` shows the saved variables you can access across
+Personal, group, Relay and App scopes. Add `--json` for names, references,
+scope details, IDs and notes. The API never returns their values.
+For a Kiln file that requests `{{ var.TOKEN }}`, use the selected source's
+ID with `kiln apps create ... --shared-variable TOKEN=variable-id`.
+App-scoped variables stay with their App. Personal variables can only be
+granted to Apps you own.
+
 ```sh
 kiln relays list
 kiln relay info <relay-id>
@@ -245,15 +302,21 @@ kiln server console <server-id> "say deploy complete"
 kiln bricks list --kind app
 kiln sources list
 kiln sources repos [<source-id>]
+kiln registries list
+kiln registries add ghcr.io --username octocat --relay <relay-id>
+kiln registries update <login-id> --password-stdin < token.txt
+kiln registries remove <login-id>
 kiln apps create <relay-id> docker-image --name web --variable image=nginx:alpine --variable port=80
 kiln apps create <relay-id> compose --name stack --file ./compose.yml
 kiln apps create <relay-id> dockerfile --name api --repo owner/api --new-database postgres
 kiln apps create <relay-id> --name site --repo owner/site --source <source-id> --kiln-file follow
 kiln app auto-deploy <app-id> off
+kiln variables list --json
 kiln app env list <app-id>
 kiln app env set <app-id> --file - < secrets.env
 kiln app env unset <app-id> OLD_FLAG
 kiln app config <app-id> --image nginx:1.27-alpine
+kiln app config <app-id> --registry-login <login-id>
 kiln app source <app-id> --repo owner/site --branch main --deploy
 kiln app kiln-file follow <app-id>
 kiln databases create <relay-id> postgres --name app-db --variable version=16
@@ -465,10 +528,11 @@ An App's change takes effect when it next deploys (`deployRequired`), which
 the command says with what to run. An update that leaves the port as it is
 saves nothing.
 
-Deleting asks for the instance's exact name with `--confirm` and your account
-password, prompted for in a terminal or piped with `--password-stdin` (which
-`--json` requires), and
-either `--storage` for where its final backup goes or `--no-backup` to
+Deleting asks for the instance's exact name with `--confirm` and, by default,
+your account password. Use the terminal prompt or `--password-stdin`.
+Where a [policy](../../docs/security-policies.md) exempts your CLI link,
+pass `--no-password` instead. JSON mode requires one of these two flags.
+Choose `--storage` for where its final backup goes or `--no-backup` to
 delete it without one. A final backup Hearth can't take, such as an App's,
 is refused rather than skipped. A deletion that outlasts Hearth's wait goes
 on in the background; the CLI says so and succeeds.
@@ -536,6 +600,66 @@ staging data remain preserved. Managed deletion requires the separate
 
 Without `--atomic`, sync retains the Phase 1 direct-upload behavior and never
 deletes files.
+
+## Private HTTPS for Apps
+
+For an authenticated Tailscale tunnel, use the first suffix shown by
+`kiln info`. Deploy the App without a public web route or published port.
+Use its internal HTTP port and add `--service web` for a Compose service
+named web. Disconnect an existing all-ports membership in Hearth first.
+
+```sh
+kiln tunnels list
+kiln info <tunnel-id>
+kiln tunnel connect <tunnel-id> <app-id> --https notes.kiln --port 3000
+kiln tunnel trust
+kiln tunnel check notes.kiln
+```
+
+Run the last two commands on the device that will browse the App. Each
+Hearth has one root for all its users, tunnels and private suffixes. Trust
+it once per device. Adding a TLD to the same tunnel and giving a service
+an alias under **Connected** reuses its gateway, login and device trust.
+Each tailnet still needs its own access, DNS and subnet routes.
+
+A tunnel created by a Relay Creator needs platform admin approval before
+Hearth can issue HTTPS certificates. Ask the admin to review its TLDs on
+**Tunnel → Info → Approve private HTTPS**. Raw connections work without
+approval. Device trust is a separate step.
+
+Sign-in and connect can offer setup at a terminal. Verify the SHA-256
+fingerprint with the administrator. This root can certify any HTTPS site.
+Only install it if you trust the operator. Never approve for someone else
+without their permission. Upgrading from tunnel-specific roots requires
+one new approval. Remove old roots after verifying the new setup.
+
+For phones, use `kiln tunnel trust --links --json`. Share `hearth`
+(**Tunnels → Device setup**), `root.fingerprint` and the right download
+from `root.links.apple` or `root.links.android`. The links require a signed-in
+viewer of the selected tunnel. Pass its ID before `--links` if the recipient
+can only access certain tunnels. `root.tunnelId` selects that Info page
+(`root.links.hearth`), while `root.id` identifies the Hearth CA. If `root`
+is null, check tunnel visibility and connect the first HTTPS App. No
+credentials travel in these URLs. The command skips the local trust store.
+
+- iPhone or iPad · Open the Apple profile in Safari, install it in Settings
+  and enable full trust under General → About → Certificate Trust Settings.
+- Android · Download the certificate. In Settings, search for Install a
+  certificate, choose CA certificate and select the file.
+
+Verify from the phone on the tailnet. An agent’s own trust check only
+tests the device running the command.
+
+Use `kiln tunnel trust --check` for a read-only check (exit 1 if the root
+is missing or denied). Kiln respects explicit denial. Review a `denied`
+root in Keychain Access. JSON and non-interactive commands never install
+certificates.
+If a name resolves but times out, check subnet route acceptance on the client.
+For one request without installing a root, use
+`kiln tunnel trust --pem > tunnel.crt`, then
+`curl --cacert tunnel.crt https://notes.kiln`. Verify the response body.
+Check existing public routes and ports separately. Connecting a tunnel
+leaves them unchanged.
 
 ## Moving an existing App
 

@@ -1,5 +1,8 @@
-import { Outlet, createFileRoute, redirect } from "@tanstack/react-router"
+import { offerFullView } from "@/lib/route-access"
+import { createFileRoute, redirect } from "@tanstack/react-router"
 
+import { RelayWorkspaceShell } from "@/components/relay/relay-workspace"
+import { workspaceLayout } from "@/components/workspace-layout"
 import {
   relayConnectionQueryOptions,
   relaysQueryOptions,
@@ -9,8 +12,10 @@ import { renderRead } from "@/lib/render-reads"
 export const Route = createFileRoute("/_app/relay/$relayId")({
   staleTime: Infinity,
   beforeLoad: async ({ context, params }) => {
-    const relays =
-      await context.queryClient.ensureQueryData(relaysQueryOptions())
+    const relays = await context.queryClient.fetchQuery({
+      ...relaysQueryOptions(),
+      staleTime: Infinity,
+    })
     // A Relay paired moments ago may not be in the cached list yet.
     const relay =
       relays.find((candidate) => candidate.id === params.relayId) ??
@@ -20,7 +25,10 @@ export const Route = createFileRoute("/_app/relay/$relayId")({
           staleTime: 0,
         })
       ).find((candidate) => candidate.id === params.relayId)
-    if (!relay) throw redirect({ to: "/infra/relays", replace: true })
+    if (!relay) {
+      offerFullView(context.queryClient)
+      throw redirect({ to: "/infra/relays", replace: true })
+    }
     return { relay: { id: relay.id } }
   },
   loader: ({ context: { queryClient } }) => {
@@ -30,5 +38,5 @@ export const Route = createFileRoute("/_app/relay/$relayId")({
       renderRead("relay-connection", relayConnectionQueryOptions(queryClient))
     )
   },
-  component: Outlet,
+  component: workspaceLayout(RelayWorkspaceShell),
 })

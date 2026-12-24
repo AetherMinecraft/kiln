@@ -55,9 +55,11 @@ import {
   resticSnapshotIdSchema,
   ResourceKind,
   type ResourceLimits,
+  unlistedRelayAuditOperations,
 } from "@workspace/contracts"
 
 import { ProvisioningConflictError, RelayStateError } from "./errors.js"
+import { sharedBackups, type ScheduledBackupInput } from "../backup-sharing.js"
 import { BROWSER_AUTHORIZATION_FLOOR_RETENTION_MS } from "../browser-security.js"
 import {
   makeRelayScheduleState,
@@ -147,7 +149,12 @@ export interface RelayBrowserAuthorizationResult {
 export type RelayBrowserFileReplayReservation = "full" | "replayed" | "reserved"
 
 export interface RelayAuditQuery {
+  /** Goes on after this record, or with no ID, from before this time. */
+  readonly before?:
+    | { readonly id: string | null; readonly occurredAt: number }
+    | undefined
   readonly from?: number
+  readonly gameServersOnly?: boolean
   readonly instanceIds?: ReadonlyArray<string>
   readonly limit: number
   readonly to?: number
@@ -416,6 +423,7 @@ const RelayAuditRowSchema = Schema.Struct({
 })
 
 const RelayWebRouteRowSchema = Schema.Struct({
+  compress: Schema.Number,
   hostname: Schema.String,
   httpsRedirect: Schema.Number,
   id: Schema.String,
@@ -756,10 +764,25 @@ export class RelayStateStore extends Context.Service<
       input: BackupTaskInput,
       now: number
     ) => Effect.Effect<RelayBackupTask, RelayStateError>
-    readonly claimNextBackupTask: (
+    /**
+     * Queues the backups one step of a schedule takes, all of them at once.
+     * One already taken, or waiting to be, since the step was due is
+     * answered in place of its own (`sharedBackups`).
+     */
+    readonly takeScheduledBackups: (
+      inputs: ReadonlyArray<ScheduledBackupInput>,
+      dueAt: number,
       now: number
+    ) => Effect.Effect<ReadonlyArray<RelayBackupTask>, RelayStateError>
+    readonly claimNextBackupTask: (
+      now: number,
+      options?: { readonly holdRestores: boolean }
     ) => Effect.Effect<RelayBackupTask | null, RelayStateError>
-    /** Puts back a claimed task that never started, as when a pause withdrew it. */
+    /**
+     * Puts back a claimed task that never started, as when a pause withdrew
+     * it. `startedAt` stays, as it does over a restart: it is when a task may
+     * first have begun, and so how old what it has already taken may be.
+     */
     readonly returnBackupTask: (
       taskId: string,
       now: number
@@ -945,10 +968,9 @@ export class RelayStateStore extends Context.Service<
       ReadonlyArray<RelayStoredInstanceName>,
       RelayStateError
     >
-    readonly listVolumeNames: () => Effect.Effect<
-      ReadonlyArray<RelayStoredVolumeName>,
-      RelayStateError
-    >
+    readonly listVolumeNames: (
+      volumeIds?: ReadonlyArray<string>
+    ) => Effect.Effect<ReadonlyArray<RelayStoredVolumeName>, RelayStateError>
     /** Disk limits by instance ID; one without a row has no limit. */
     readonly listDiskLimits: (
       kind: RelayDiskLimitKind
@@ -1078,8 +1100,11 @@ export class RelayStateStore extends Context.Service<
     readonly deleteVolumeName: (
       volumeId: string
     ) => Effect.Effect<void, RelayStateError>
-    readonly listAppVolumeReferences: () => Effect.Effect<
-      ReadonlyArray<RelayAppVolumeReference>,
+    readonly listAppVolumeReferences: (
+      appId?: string
+    ) => Effect.Effect<ReadonlyArray<RelayAppVolumeReference>, RelayStateError>
+    readonly listVolumeClients: () => Effect.Effect<
+      ReadonlyArray<{ id: string; name: string }>,
       RelayStateError
     >
     readonly listVolumeReferenceImports: () => Effect.Effect<
@@ -2206,6 +2231,19 @@ const migrations = SqliteMigrator.fromRecord({
     yield* sql`ALTER TABLE relay_app_deployment_images
       ADD COLUMN failed INTEGER NOT NULL DEFAULT 0 CHECK (failed IN (0, 1))`
   }),
+  // Routes saved before Traefik compressed any are compressed like new ones.
+  "58_web_route_compress": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient
+    const columns = yield* sql<{ name: string }>`
+      SELECT name FROM pragma_table_info('relay_web_routes')
+    `
+    if (columns.some((column) => column.name === "compress")) return
+    yield* sql`
+      ALTER TABLE relay_web_routes
+      ADD COLUMN compress INTEGER NOT NULL DEFAULT 1
+        CHECK (compress IN (0, 1))
+    `
+  }),
 })
 
 // A public database's names, as saved; none when unreadable, which no
@@ -2762,6 +2800,115 @@ const makeRelayStateStore = Effect.gen(function* () {
     }
   )
 
+  // Queues a task inside a transaction the caller holds, or answers the one
+  // already under its ID.
+  const enqueueTask = Effect.fn("RelayStateStore.enqueueTask")(function* (
+    input: BackupTaskInput,
+    now: number
+  ) {
+    const existing = (yield* backupTasks({ taskId: input.taskId }))[0]
+    if (existing) {
+      if (
+        existing.backupId !== input.backupId ||
+        existing.kind !== input.kind ||
+        existing.input.target.kind !== input.target.kind ||
+        existing.input.target.id !== input.target.id
+      ) {
+        return yield* Effect.fail(
+          new Error("Backup task ID already has different input")
+        )
+      }
+      if (existing.inputRefreshRequired) {
+        yield* sql`
+          UPDATE relay_backup_tasks
+          SET input_json = ${JSON.stringify(input)},
+              input_refresh_required = 0,
+              error = NULL,
+              error_code = NULL,
+              phase = NULL,
+              current_artifact_id = NULL,
+              current_path = NULL,
+              updated_at = ${now}
+          WHERE task_id = ${input.taskId}
+            AND status = 'queued'
+            AND input_refresh_required = 1
+        `
+        return (yield* backupTasks({ taskId: input.taskId }))[0] ?? existing
+      }
+      return existing
+    }
+    // A create that arrives after its backup's delete, as one Hearth
+    // sent just before it was deleted, mustn't write what that delete
+    // already removed: it's recorded cancelled, never run.
+    const deleted =
+      input.kind === "create" &&
+      (yield* sql<{ taskId: string }>`
+        SELECT task_id AS taskId
+        FROM relay_backup_tasks
+        WHERE backup_id = ${input.backupId} AND kind = 'delete'
+        LIMIT 1
+      `).length > 0
+    yield* sql`
+      INSERT INTO relay_backup_tasks (
+        task_id,
+        backup_id,
+        kind,
+        status,
+        input_json,
+        error,
+        finished_at,
+        created_at,
+        updated_at
+      ) VALUES (
+        ${input.taskId},
+        ${input.backupId},
+        ${input.kind},
+        ${deleted ? "cancelled" : "queued"},
+        ${deleted ? scrubBackupTaskInputJson(JSON.stringify(input)) : JSON.stringify(input)},
+        ${deleted ? "The backup was deleted before this create arrived" : null},
+        ${deleted ? now : null},
+        ${now},
+        ${now}
+      )
+    `
+    if (input.kind === "export") {
+      yield* pruneSupersededExportTasks()
+    }
+    const created = (yield* backupTasks({ taskId: input.taskId }))[0]
+    return yield* created
+      ? Effect.succeed(created)
+      : Effect.fail(new Error("Backup task was not persisted"))
+  })
+
+  // The backups that waited or started since `dueAt`, oldest first, of what
+  // `inputs` back up. One since deleted is none.
+  const backupsSince = Effect.fn("RelayStateStore.backupsSince")(function* (
+    inputs: ReadonlyArray<ScheduledBackupInput>,
+    dueAt: number
+  ) {
+    const rows = yield* sql<{ taskId: string }>`
+      SELECT task_id AS taskId
+      FROM relay_backup_tasks AS task
+      WHERE kind = 'create'
+        AND status IN ('queued', 'running', 'succeeded')
+        AND (started_at IS NULL OR started_at >= ${dueAt})
+        AND json_extract(input_json, '$.target.id')
+          IN ${sql.in([...new Set(inputs.map(({ target }) => target.id))])}
+        AND NOT EXISTS (
+          SELECT 1
+          FROM relay_backup_tasks AS deletion
+          WHERE deletion.backup_id = task.backup_id
+            AND deletion.kind = 'delete'
+        )
+      ORDER BY created_at ASC, task_id ASC
+    `
+    // One that can't be read is the worker's to fail, and is none to share.
+    const tasks = yield* Effect.forEach(rows, ({ taskId }) =>
+      backupTasks({ taskId }).pipe(Effect.orElseSucceed(() => []))
+    )
+    return tasks.flat()
+  })
+
   const provisioningJobs = Effect.fn("RelayStateStore.provisioningJobs")(
     function* (
       filter:
@@ -3007,6 +3154,7 @@ const makeRelayStateStore = Effect.gen(function* () {
             target_port AS targetPort,
             www,
             https_redirect AS httpsRedirect,
+            compress,
             kiln_file AS kilnFile,
             redirect_to AS redirectTo,
             redirect_permanent AS redirectPermanent,
@@ -3027,6 +3175,7 @@ const makeRelayStateStore = Effect.gen(function* () {
             target_port AS targetPort,
             www,
             https_redirect AS httpsRedirect,
+            compress,
             kiln_file AS kilnFile,
             redirect_to AS redirectTo,
             redirect_permanent AS redirectPermanent,
@@ -3036,6 +3185,7 @@ const makeRelayStateStore = Effect.gen(function* () {
         `
     const decoded = yield* decodeWebRouteRows(rows)
     return decoded.map((row) => ({
+      compress: row.compress === 1,
       hostname: row.hostname,
       httpsRedirect: row.httpsRedirect === 1,
       id: row.id,
@@ -3614,88 +3764,32 @@ const makeRelayStateStore = Effect.gen(function* () {
         `.pipe(Effect.asVoid)
       ),
     enqueueBackupTask: (input, now) =>
+      run("enqueue_backup_task", sql.withTransaction(enqueueTask(input, now))),
+    takeScheduledBackups: (inputs, dueAt, now) =>
       run(
-        "enqueue_backup_task",
+        "take_scheduled_backups",
         sql.withTransaction(
           Effect.gen(function* () {
-            const existing = (yield* backupTasks({ taskId: input.taskId }))[0]
-            if (existing) {
-              if (
-                existing.backupId !== input.backupId ||
-                existing.kind !== input.kind ||
-                existing.input.target.kind !== input.target.kind ||
-                existing.input.target.id !== input.target.id
-              ) {
-                return yield* Effect.fail(
-                  new Error("Backup task ID already has different input")
-                )
-              }
-              if (existing.inputRefreshRequired) {
-                yield* sql`
-                  UPDATE relay_backup_tasks
-                  SET input_json = ${JSON.stringify(input)},
-                      input_refresh_required = 0,
-                      error = NULL,
-                      error_code = NULL,
-                      phase = NULL,
-                      current_artifact_id = NULL,
-                      current_path = NULL,
-                      updated_at = ${now}
-                  WHERE task_id = ${input.taskId}
-                    AND status = 'queued'
-                    AND input_refresh_required = 1
-                `
-                return (
-                  (yield* backupTasks({ taskId: input.taskId }))[0] ?? existing
-                )
-              }
-              return existing
-            }
-            // A create that arrives after its backup's delete, as one Hearth
-            // sent just before it was deleted, mustn't write what that delete
-            // already removed: it's recorded cancelled, never run.
-            const deleted =
-              input.kind === "create" &&
-              (yield* sql<{ taskId: string }>`
-                SELECT task_id AS taskId
-                FROM relay_backup_tasks
-                WHERE backup_id = ${input.backupId} AND kind = 'delete'
-                LIMIT 1
-              `).length > 0
-            yield* sql`
-              INSERT INTO relay_backup_tasks (
-                task_id,
-                backup_id,
-                kind,
-                status,
-                input_json,
-                error,
-                finished_at,
-                created_at,
-                updated_at
-              ) VALUES (
-                ${input.taskId},
-                ${input.backupId},
-                ${input.kind},
-                ${deleted ? "cancelled" : "queued"},
-                ${deleted ? scrubBackupTaskInputJson(JSON.stringify(input)) : JSON.stringify(input)},
-                ${deleted ? "The backup was deleted before this create arrived" : null},
-                ${deleted ? now : null},
-                ${now},
-                ${now}
+            // Asked again, as each target of a batch asks, or after a
+            // restart: what it queued itself is still its own, and a batch
+            // is queued whole.
+            const own = yield* Effect.forEach(inputs, ({ taskId }) =>
+              backupTasks({ taskId }).pipe(
+                Effect.map((found) => found.length > 0)
               )
-            `
-            if (input.kind === "export") {
-              yield* pruneSupersededExportTasks()
-            }
-            const created = (yield* backupTasks({ taskId: input.taskId }))[0]
-            return yield* created
-              ? Effect.succeed(created)
-              : Effect.fail(new Error("Backup task was not persisted"))
+            )
+            const shared =
+              own.includes(true) && inputs.some(({ batch }) => batch)
+                ? []
+                : sharedBackups(inputs, yield* backupsSince(inputs, dueAt))
+            return yield* Effect.forEach(inputs, (input, index) => {
+              const task = own[index] ? null : shared[index]
+              return task ? Effect.succeed(task) : enqueueTask(input, now)
+            })
           })
         )
       ),
-    claimNextBackupTask: (now) =>
+    claimNextBackupTask: (now, options) =>
       run(
         "claim_next_backup_task",
         sql.withTransaction(
@@ -3705,6 +3799,7 @@ const makeRelayStateStore = Effect.gen(function* () {
                 SELECT task_id AS taskId, input_json AS inputJson
                 FROM relay_backup_tasks
                 WHERE status = 'queued' AND input_refresh_required = 0
+                  AND (kind <> 'restore' OR ${options?.holdRestores ? 0 : 1})
                   -- A prune waits while deletes are queued, so a batch of
                   -- them shares one; other work keeps its place in line.
                   AND (
@@ -3820,7 +3915,6 @@ const makeRelayStateStore = Effect.gen(function* () {
         sql<{ taskId: string }>`
           UPDATE relay_backup_tasks
           SET status = 'queued',
-              started_at = NULL,
               phase = NULL,
               updated_at = ${now}
           WHERE task_id = ${taskId} AND status = 'running'
@@ -4126,7 +4220,6 @@ const makeRelayStateStore = Effect.gen(function* () {
                     THEN 1
                     ELSE 0
                   END,
-                  started_at = NULL,
                   finished_at = NULL,
                   result_json = NULL,
                   bytes_completed = 0,
@@ -4695,20 +4788,36 @@ const makeRelayStateStore = Effect.gen(function* () {
             Math.max(Math.trunc(query.limit), 1),
             2_000
           )
-          const filters = []
+          const filters = [
+            sql`COALESCE(json_extract(details_json, '$.operation'), '')
+              NOT IN ${sql.in(unlistedRelayAuditOperations)}`,
+          ]
+          if (query.before) {
+            const { id, occurredAt } = query.before
+            filters.push(
+              id === null
+                ? sql`occurred_at < ${occurredAt}`
+                : sql`(occurred_at, id) < (${occurredAt}, ${id})`
+            )
+          }
           if (query.from !== undefined) {
             filters.push(sql`occurred_at >= ${query.from}`)
           }
           if (query.to !== undefined) {
             filters.push(sql`occurred_at <= ${query.to}`)
           }
+          if (query.gameServersOnly) {
+            // A game server's ID stands alone; whatever else takes its place
+            // names its kind first, as `app:<id>`.
+            filters.push(
+              sql`instr(json_extract(details_json, '$.instanceId'), ':') = 0`
+            )
+          }
           if (query.instanceIds !== undefined) {
             filters.push(
               sql`json_extract(details_json, '$.instanceId') IN ${sql.in(query.instanceIds)}`
             )
           }
-          const where =
-            filters.length > 0 ? sql`WHERE ${sql.and(filters)}` : sql``
           const rows = yield* sql<Record<string, unknown>>`
             SELECT
               id,
@@ -4718,8 +4827,8 @@ const makeRelayStateStore = Effect.gen(function* () {
               details_json AS detailsJson,
               occurred_at AS occurredAt
             FROM relay_audit
-            ${where}
-            ORDER BY occurred_at DESC
+            WHERE ${sql.and(filters)}
+            ORDER BY occurred_at DESC, id DESC
             LIMIT ${boundedLimit}
           `
           const decoded = yield* Schema.decodeUnknownEffect(
@@ -4783,15 +4892,17 @@ const makeRelayStateStore = Effect.gen(function* () {
           ORDER BY instance_id ASC
         `
       ),
-    listVolumeNames: () =>
-      run(
-        "list_volume_names",
-        sql<RelayStoredVolumeName>`
-          SELECT volume_id AS volumeId, name
-          FROM relay_volume_names
-          ORDER BY volume_id ASC
-        `
-      ),
+    listVolumeNames: (ids) =>
+      ids?.length === 0
+        ? Effect.succeed([])
+        : run(
+            "list_volume_names",
+            sql<RelayStoredVolumeName>`
+              SELECT volume_id AS volumeId, name
+              FROM relay_volume_names
+              ${ids ? sql`WHERE volume_id IN ${sql.in(ids)}` : sql``}
+            `
+          ),
     listRuntimeRecoveries: () =>
       run("list_runtime_recoveries", runtimeRecoveries()),
     listDiskLimits: (kind) =>
@@ -5266,13 +5377,21 @@ const makeRelayStateStore = Effect.gen(function* () {
           DELETE FROM relay_volume_names WHERE volume_id = ${volumeId}
         `.pipe(Effect.asVoid)
       ),
-    listAppVolumeReferences: () =>
+    listAppVolumeReferences: (appId) =>
       run(
         "list_app_volume_references",
         sql<RelayAppVolumeReference>`
           SELECT client_id AS clientId, app_id AS appId, volume_id AS volumeId
           FROM relay_app_volume_references
+          ${appId === undefined ? sql`` : sql`WHERE app_id = ${appId}`}
           ORDER BY client_id ASC, app_id ASC, volume_id ASC
+        `
+      ),
+    listVolumeClients: () =>
+      run(
+        "list_volume_clients",
+        sql<{ id: string; name: string }>`
+          SELECT id, name FROM relay_clients WHERE revoked_at IS NULL ORDER BY created_at ASC
         `
       ),
     listVolumeReferenceImports: () =>
@@ -5461,6 +5580,7 @@ const makeRelayStateStore = Effect.gen(function* () {
                   target_port,
                   www,
                   https_redirect,
+                  compress,
                   kiln_file,
                   redirect_to,
                   redirect_permanent,
@@ -5478,6 +5598,7 @@ const makeRelayStateStore = Effect.gen(function* () {
                   ${route.targetPort},
                   ${route.www},
                   ${route.httpsRedirect ? 1 : 0},
+                  ${route.compress ? 1 : 0},
                   ${route.kilnFile ? 1 : 0},
                   ${route.redirect?.to ?? null},
                   ${route.redirect?.permanent === false ? 0 : 1},

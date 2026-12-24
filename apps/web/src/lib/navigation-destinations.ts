@@ -1,9 +1,11 @@
 import type { ComponentType } from "react"
 import {
+  Activity,
   Bell,
-  BellRing,
   CalendarDays,
   CircleUserRound,
+  CloudCog,
+  Container,
   CreditCard,
   Folder,
   FolderDown,
@@ -11,6 +13,7 @@ import {
   FolderSync,
   Globe2,
   HardDrive,
+  HeartPulse,
   History,
   LayoutDashboard,
   ListTodo,
@@ -21,6 +24,8 @@ import {
   ScrollText,
   Settings2,
   ShieldAlert,
+  ShieldCheck,
+  Siren,
   SlidersHorizontal,
   SquareChevronRight,
   Table2,
@@ -30,9 +35,9 @@ import {
 } from "lucide-react"
 import {
   accessPermissionSupported,
-  type DatabaseEngine,
   type PermissionScopeType,
-} from "@workspace/contracts"
+} from "@workspace/contracts/access-permissions"
+import type { DatabaseEngine } from "@workspace/contracts/database-engines"
 
 import {
   AppKindIcon,
@@ -63,6 +68,7 @@ export type InfrastructureDestinationAccess =
   | "instance-read"
   | "instances"
   | "manage-relays"
+  | "registries"
   | "sources"
   | "tunnels"
 
@@ -81,6 +87,7 @@ export interface NavigationAccessCapabilities {
     resourceType: PermissionScopeType
     permissions: readonly AccessPermission[]
   }>
+  canAdministerKiln: boolean
   isPlatformAdmin: boolean
   isRelayCreator: boolean
 }
@@ -175,6 +182,21 @@ export const infrastructureDestinations = [
     to: "/infra/sources",
   },
   {
+    access: "registries",
+    group: "network",
+    icon: Container,
+    keywords: [
+      "infrastructure",
+      "docker",
+      "images",
+      "private",
+      "logins",
+      "ghcr",
+    ],
+    label: "Registries",
+    to: "/infra/registries",
+  },
+  {
     access: "deployments",
     group: "network",
     icon: Rocket,
@@ -224,6 +246,27 @@ export const automationDestinations = [
 ] as const satisfies ReadonlyArray<
   NavigationDestination & { group: "automations" | "calendar" | "history" }
 >
+
+export const monitoringDestinations = [
+  { icon: Activity, label: "Uptime", to: "/monitoring/uptime" },
+  {
+    icon: Siren,
+    keywords: ["channels", "discord", "webhook"],
+    label: "Alerts",
+    to: "/monitoring/alerts",
+  },
+  {
+    icon: SlidersHorizontal,
+    label: "Settings",
+    to: "/monitoring/settings",
+  },
+] as const
+
+export const backupDestinations = [
+  { icon: History, label: "Runs", to: "/backups/runs" },
+  { icon: CloudCog, label: "Destinations", to: "/backups/destinations" },
+  { icon: SlidersHorizontal, label: "Settings", to: "/backups/settings" },
+] as const
 
 export const settingsDestinations = [
   {
@@ -435,6 +478,13 @@ export function accessibleDestinationsForTunnel(
   )
 }
 
+export function tunnelDestinationHref(
+  destination: TunnelDestination,
+  instanceId: string
+): string {
+  return destination.to.replace("$tunnelId", encodeURIComponent(instanceId))
+}
+
 export type DatabaseDestinationId =
   | "info"
   | "logs"
@@ -633,6 +683,7 @@ export function appDestinationHref(
 
 export type RelayDestinationId =
   | "info"
+  | "connections"
   | "terminal"
   | "desktop"
   | "volumes"
@@ -661,6 +712,14 @@ export const relayDestinations = [
     label: "Info",
     permission: "relay.read",
     to: "/relay/$relayId/info",
+  },
+  {
+    icon: Network,
+    id: "connections",
+    keywords: ["dial in", "dial out", "priority", "fallback", "control"],
+    label: "Connections",
+    permission: "relay.read",
+    to: "/relay/$relayId/connections",
   },
   {
     icon: TerminalSquare,
@@ -704,59 +763,72 @@ export const relayDestinations = [
   },
 ] as const satisfies ReadonlyArray<RelayDestination>
 
-export type KilnDestinationId =
-  | "info"
-  | "logs"
-  | "security"
-  | "terminal"
-  | "viewer"
+export const homeDestinations = [
+  {
+    icon: LayoutDashboard,
+    label: "Dashboard",
+    to: "/dashboard",
+    keywords: ["home", "kiln", "dashboard"],
+  },
+  {
+    icon: HeartPulse,
+    label: "Monitoring",
+    to: "/monitoring",
+    keywords: ["health", "down", "status"],
+  },
+  {
+    icon: Variable,
+    label: "Variables",
+    to: "/variables",
+    keywords: ["environment", "personal", "secrets"],
+  },
+] as const satisfies ReadonlyArray<NavigationDestination>
 
-export interface KilnDestination extends NavigationDestination {
-  id: KilnDestinationId
-  // A tab of another destination, found from the command menu but left out
-  // of the sidebar.
-  sidebar?: false
+/** Kiln's pages for everyone, less those this person has nothing on. */
+export function accessibleHomeDestinations(
+  capabilities: NavigationAccessCapabilities
+) {
+  return homeDestinations.filter(
+    ({ to }) => to !== "/monitoring" || canAccessMonitoring(capabilities)
+  )
 }
 
-// Kiln itself: Hearth, its database and cache, and the Traefik in front of
-// them. Platform administrators only.
-export const kilnDestinations = [
+export const adminPages = [
   {
-    icon: SlidersHorizontal,
-    id: "info",
-    keywords: [
-      "kiln",
-      "system",
-      "hearth",
-      "panel",
-      "mysql",
-      "valkey",
-      "cache",
-      "traefik",
-      "https",
-      "platform",
-      "repair",
-      "recovery",
-    ],
-    label: "Info",
-    to: "/kiln/info",
+    icon: Users,
+    label: "Users",
+    to: "/kiln/users",
+    keywords: ["access", "invitations"],
   },
   {
     icon: ShieldAlert,
-    id: "security",
-    keywords: [
-      "kiln",
-      "security",
-      "vulnerabilities",
-      "cve",
-      "sbom",
-      "images",
-      "hosts",
-    ],
     label: "Security",
-    sidebar: false,
-    to: "/kiln/info/security",
+    to: "/kiln/security",
+    keywords: ["cve", "recovery", "vulnerabilities"],
   },
+  {
+    icon: ShieldCheck,
+    label: "Policies",
+    to: "/kiln/policies",
+    keywords: ["rules", "security"],
+  },
+  {
+    icon: Settings2,
+    label: "Settings",
+    to: "/kiln/settings",
+    keywords: ["configuration", "installation", "platform settings"],
+  },
+] as const
+
+export const systemDestination = {
+  icon: SlidersHorizontal,
+  label: "System",
+  to: "/kiln/system",
+  keywords: ["hearth", "mysql", "cache", "traefik", "repair", "services"],
+} as const
+
+export const systemPages = [
+  systemDestination,
   {
     icon: Table2,
     id: "viewer",
@@ -778,17 +850,9 @@ export const kilnDestinations = [
     label: "Terminal",
     to: "/kiln/terminal",
   },
-] as const satisfies ReadonlyArray<KilnDestination>
-
-// The tabs of Kiln's Info page.
-export const kilnInfoSections = [
-  { icon: LayoutDashboard, label: "Overview", to: "/kiln/info" },
-  { icon: Users, label: "Users", to: "/kiln/info/users" },
-  { icon: BellRing, label: "Alerts", to: "/kiln/info/alerts" },
-  { icon: Variable, label: "Variables", to: "/kiln/info/variables" },
-  { icon: ShieldAlert, label: "Security", to: "/kiln/info/security" },
-  { icon: Settings2, label: "Settings", to: "/kiln/info/settings" },
 ] as const
+
+export const kilnDestinations = [...systemPages, ...adminPages] as const
 
 // Granted on the Relay itself.
 export function canAccessRelayPermission(
@@ -857,6 +921,14 @@ export function canAccessInfrastructureDestination(
     // Sources feed syncs. Each person's sources are their own.
     return canUseSyncs(capabilities)
   }
+  if (destination.access === "registries") {
+    // Saved logins are used by every App of a Relay, so whoever manages
+    // them all there.
+    return (
+      capabilities.isPlatformAdmin ||
+      hasScopedPermission(capabilities, "app.manage", ["relay"])
+    )
+  }
   if (destination.access === "domains") {
     // Each person's Cloudflare connections are their own, for the game
     // servers and apps they reach.
@@ -867,8 +939,7 @@ export function canAccessInfrastructureDestination(
         "relay",
       ]) ||
       hasScopedPermission(capabilities, "instance.create", ["relay"]) ||
-      hasScopedPermission(capabilities, "app.read", ["relay", "app"]) ||
-      hasScopedPermission(capabilities, "app.create", ["relay"])
+      hasScopedPermission(capabilities, "app.read", ["relay", "app"])
     )
   }
   if (destination.access === "deployments") {
@@ -889,14 +960,12 @@ export function canAccessInfrastructureDestination(
         canAccessInfrastructureDestination(capabilities, kind)
     )
   }
-  // Each list also opens for people who can only create there; its create
-  // action is what they came for.
+  // Creating Apps on a Relay takes configuring them, which sees them.
   if (destination.access === "app-read") {
-    return (
-      hasScopedPermission(capabilities, "app.read", ["relay", "app"]) ||
-      hasScopedPermission(capabilities, "app.create", ["relay"])
-    )
+    return hasScopedPermission(capabilities, "app.read", ["relay", "app"])
   }
+  // Game servers and databases also open for people who can only create
+  // there; the create action is what they came for.
   if (destination.access === "instance-read") {
     return (
       capabilities.pendingScopes?.some(
@@ -967,6 +1036,24 @@ export function canAccessBackups(
   )
 }
 
+/** Alerts and uptime of whatever this person can read. */
+export function canAccessMonitoring(
+  capabilities: NavigationAccessCapabilities
+): boolean {
+  return (
+    capabilities.isPlatformAdmin ||
+    capabilities.isRelayCreator ||
+    capabilities.grants.length > 0
+  )
+}
+
+/** Whether this person hears about Kiln itself, or a Relay of it. */
+export function canAccessKilnAlerts(
+  capabilities: NavigationAccessCapabilities
+): boolean {
+  return hasScopedPermission(capabilities, "relay.read", ["relay"])
+}
+
 export function canAccessActivity(
   capabilities: NavigationAccessCapabilities
 ): boolean {
@@ -990,6 +1077,7 @@ export function firstAccessibleAppHref(
   if (infrastructure) return infrastructure.to
   if (canAccessAutomations(capabilities)) return "/automations/schedules"
   if (canAccessBackups(capabilities)) return "/backups/runs"
+  if (canAccessMonitoring(capabilities)) return "/monitoring/uptime"
   if (canAccessActivity(capabilities)) return "/activity"
   if (canAccessAccessManagement(capabilities)) return "/access"
   return "/settings/account"
@@ -1029,15 +1117,15 @@ export function serverDestinationHref(
 }
 
 export function sectionDestinationLabel(
-  section: "automations" | "infra" | "settings",
+  section: "automations" | "backups" | "infra" | "settings",
   pathname: string
 ): string | null {
-  const destinations =
-    section === "infra"
-      ? infrastructureDestinations
-      : section === "settings"
-        ? settingsDestinations
-        : automationDestinations
+  const destinations = {
+    automations: automationDestinations,
+    backups: backupDestinations,
+    infra: infrastructureDestinations,
+    settings: settingsDestinations,
+  }[section]
   return (
     destinations.find((destination) => pathname.startsWith(destination.to))
       ?.label ?? null

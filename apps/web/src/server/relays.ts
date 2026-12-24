@@ -13,6 +13,7 @@ import { z } from "zod"
 import { promiseEffect } from "@/effect/promise"
 import {
   attachRelayOwnersEffect,
+  kilnOwnedEffect,
   type RelayOwnerFields,
 } from "@/effect/relay-owners"
 import { isPlatformAdmin, isRelayCreator } from "@/lib/access-control"
@@ -44,12 +45,16 @@ import {
   relayPart,
   renameRelayOperation,
   renameRelaySchema,
-  updateRelaySchema,
+  changeRelayConnectionSchema,
 } from "@/server/relay-operations.server"
 import { removeRelayThenCleanup } from "@/server/relay-removal"
 import { managedRelays } from "@/server/relay-snapshots.server"
 
-export type ManagedRelay = PersistedRelay & RelayOwnerFields
+export type ManagedRelay = PersistedRelay &
+  RelayOwnerFields & {
+    /** Whether the viewer may have it check other people's Apps. */
+    canPoolUptime: boolean
+  }
 
 const relayIdSchema = z.object({
   id: relayFingerprintSchema,
@@ -70,6 +75,8 @@ const relayRoleSchema = z.enum(["custom", "full_access", "read_only"])
 const createRelaySchema = z.object({
   installation: z.enum(["keep", "use"]),
   pairingUri: z.string().trim().min(64).max(32_768),
+  // On when left out. A Relay Hearth already has keeps what it has.
+  uptimeChecks: z.boolean().optional(),
 })
 const pairingRoleSchema = z.object({
   relayId: relayFingerprintSchema,
@@ -158,7 +165,8 @@ const pairRelay = operation<z.infer<typeof createRelaySchema>>()({
           canManageAnyRelay: isPlatformAdmin(user),
           userId: user.id,
         },
-        input.installation
+        input.installation,
+        input.uptimeChecks
       )
       return {
         installationWarning,
@@ -182,12 +190,21 @@ function attachRelayOwners(
 ): Promise<Array<ManagedRelay>> {
   return runAppEffect(
     "relays.owners.attach",
-    attachRelayOwnersEffect(relays, includeOwnerDetails)
+    Effect.gen(function* () {
+      const owned = yield* attachRelayOwnersEffect(relays, includeOwnerDetails)
+      const kilnOwned = includeOwnerDetails
+        ? yield* kilnOwnedEffect()
+        : () => false
+      return owned.map((relay) => ({
+        ...relay,
+        canPoolUptime: kilnOwned(relay),
+      }))
+    })
   )
 }
 
 export const updateRelay = createServerFn({ method: "POST" })
-  .validator(updateRelaySchema)
+  .validator(changeRelayConnectionSchema)
   .handler(async ({ data }) =>
     runOperationPromise(changeRelayConnectionOperation, data, {
       user: await requireEligibleResourceUser(),
@@ -198,17 +215,36 @@ export const updateRelay = createServerFn({ method: "POST" })
 export const getRelayConnection = createServerFn({ method: "GET" })
   .validator(relayIdSchema)
   .handler(async ({ data }) => {
-    await requireRelayAdministrator(data.id, "relay.read")
-    const [{ relayConnectionOpener }, { relayPassthroughUsage }] =
-      await Promise.all([
-        import("@/lib/relay-connection"),
-        import("@/lib/relay-passthrough-limits.server"),
-      ])
+    const user = await requireRelayAdministrator(data.id, "relay.read")
+    const [
+      {
+        activeRelayRoute,
+        relayConnectionState,
+        relayRouteChecks,
+        relayConnectionSnapshot,
+      },
+      { hearthDialUrl, relayControlEndpoint, relayControlSocketUrl },
+      { loadPersistedRelay },
+    ] = await Promise.all([
+      import("@/lib/relay-connection"),
+      import("@/lib/relay-control-endpoint"),
+      import("@/lib/relay-registry"),
+    ])
+    const relay = await loadPersistedRelay(data.id)
+    if (!relay) throw new Error("Relay not found")
+    const target = hearthDialUrl()
+    const advertised = relayConnectionSnapshot(data.id)?.relay
     return {
-      openedBy: relayConnectionOpener(data.id),
-      // What Hearth carried for it, for transfers browsers can't send it
-      // directly, since Hearth started.
-      throughHearth: relayPassthroughUsage(data.id),
+      canRestrict: isPlatformAdmin(user),
+      active: activeRelayRoute(data.id),
+      checks: relayRouteChecks(data.id),
+      advertised: {
+        publicHost: advertised?.publicHost ?? null,
+        host: advertised?.sftp.host ?? null,
+      },
+      dialIn: relayControlSocketUrl(relayControlEndpoint(relay)),
+      dialOut: target?.replace(/^http/u, "ws") ?? null,
+      state: relayConnectionState(data.id),
     }
   })
 
@@ -254,7 +290,19 @@ const deleteRelay = operation<z.infer<typeof removeRelaySchema>>()({
     promiseEffect(async () => {
       const { deletePersistedRelay } = await import("@/lib/relay-registry")
       await deletePersistedRelay(input.id)
-    }),
+    }).pipe(
+      Effect.andThen(
+        promiseEffect(() => import("@/effect/alerts")).pipe(
+          Effect.flatMap(({ deleteAlertsEffect }) =>
+            deleteAlertsEffect({ relayId: input.id })
+          ),
+          // The Relay is gone all the same.
+          Effect.catch((cause) =>
+            Effect.logWarning("Could not remove a Relay's alerts", cause)
+          )
+        )
+      )
+    ),
   audit: ({ input }) => relayAudit(input.id),
 })
 

@@ -1,8 +1,10 @@
 import * as React from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { appFileRootId, type AppBrickDeployType } from "@workspace/contracts"
+import type { AppBrickDeployType } from "@workspace/contracts/app-bricks"
+import { appFileRootId } from "@workspace/contracts/app-keys"
 import {
   Box,
+  BrickWall,
   FileCode2,
   GitBranch,
   Layers,
@@ -38,11 +40,11 @@ import {
   carriedBy,
   type App,
 } from "@/components/app/app-presentation"
+import { AppRegistryLoginsButton } from "@/components/app/app-registry-logins"
 import { useAppRunsCompose } from "@/components/app/app-settings"
 import { GitHubMark } from "@/components/github-mark"
 import { EditableIcon } from "@/components/icon-editor-dialog"
 import { InfoCopyValue, InfoFact, InfoFactPair } from "@/components/info-page"
-import { InstanceFavoriteToggle } from "@/components/instance-favorite"
 import {
   InstanceProfile,
   InstanceProfileBrick,
@@ -77,11 +79,16 @@ export function AppProfile({
   const editor = useAppIconEditor(app)
   return (
     <InstanceProfile
+      alias={
+        canManage && follows === undefined && brick.state !== "error"
+          ? "configure"
+          : "inline"
+      }
       brick={
         brick.state === "ready" ? (
           <AppBrickName deploys={brick.deploys} follows={brick.follows} />
         ) : (
-          <p className="mt-1 h-5 text-sm text-muted-foreground">…</p>
+          <p className="h-5 text-sm text-muted-foreground">…</p>
         )
       }
       brickAction={
@@ -92,20 +99,16 @@ export function AppProfile({
               <AppBrickConfigureButton app={app} />
             ) : (
               // What it deploys is its Brick's to say while it follows one.
-              <AppBrickDetachButton app={app} brick={follows} />
+              <>
+                <AppRegistryLoginsButton app={app} />
+                <AppBrickDetachButton app={app} brick={follows} />
+              </>
             )}
           </div>
         )
       }
-      favorite={
-        <InstanceFavoriteToggle
-          id={app.id}
-          kind="app"
-          name={app.name}
-          relayId={app.relayId}
-          variant="outline"
-        />
-      }
+      kind="app"
+      relayId={app.relayId}
       icon={<EditableIcon canEdit={canRename} editor={editor} />}
       id={app.id}
       idLabel="app ID"
@@ -368,10 +371,14 @@ function AppBrickName({
 }) {
   // An App that follows a Brick is that Brick's, whatever it deploys.
   if (follows !== undefined) {
-    return <InstanceProfileBrick icon={<Box />}>{follows}</InstanceProfileBrick>
+    return (
+      <InstanceProfileBrick icon={<BrickWall />}>
+        {follows}
+      </InstanceProfileBrick>
+    )
   }
   if (deploys === undefined) {
-    return <p className="mt-1 h-5 text-sm text-muted-foreground">…</p>
+    return <p className="h-5 text-sm text-muted-foreground">…</p>
   }
   const brick = appBricks[deploys]
   return (
@@ -702,7 +709,7 @@ function AppDocumentButton({
   app: App
   canManage: boolean
   children: React.ReactNode
-  kind: AppDocumentKind
+  kind: Exclude<AppDocumentKind, "environment">
   saved: string
 }) {
   const [open, setOpen] = React.useState(false)

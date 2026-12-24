@@ -3,6 +3,8 @@ import { z } from "zod"
 export const hearthRealtimeTopics = [
   "access",
   "activity",
+  "alert-channels",
+  "alerts",
   "app-deployments",
   "app-directory",
   "apps",
@@ -19,8 +21,11 @@ export const hearthRealtimeTopics = [
   "github-sync",
   "instance-directory",
   "instance-groups",
+  "instance-tags",
+  "security-policies",
   "instance-web-routes",
   "kiln-settings",
+  "log-drain",
   "notifications",
   "preferences",
   "relay-health",
@@ -33,6 +38,7 @@ export const hearthRealtimeTopics = [
   "resource-migrations",
   "tailscale",
   "updates",
+  "uptime",
   "web-certificates",
 ] as const
 

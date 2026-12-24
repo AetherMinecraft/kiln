@@ -1,5 +1,21 @@
+import { applyInstallTags, installTags } from "@/server/tags.server"
 import {
+  grantReferences,
+  requireSource,
+  valueCatalog,
+} from "@/server/value-catalog.server"
+import {
+  connectionField,
+  connectionLinks,
+  requestedFields,
+  type RequestedField,
+  type InstalledLink,
+} from "@/lib/shared-values"
+import {
+  instanceCreatePermissions,
   appEnvironmentWith,
+  appEnvironmentVariables,
+  appVariableReference,
   defaultAppConfig,
   type AppGitHubBuild,
   type DatabaseEngine,
@@ -17,6 +33,7 @@ import {
   StateConflictError,
 } from "@/effect/errors"
 import { promiseEffect, recoverPromise } from "@/effect/promise"
+import { requireUsableLoginsEffect } from "@/effect/registry-logins"
 import { runAppEffect, traceAppPromise } from "@/effect/runtime"
 import { requireRelayPermission } from "@/lib/access-control"
 import type { AuthenticatedUser } from "@/lib/auth-session"
@@ -56,6 +73,7 @@ import { createManualInstanceGroup } from "@/server/instance-group-change.server
 import {
   kilnConnectedEnvironmentEffect,
   kilnConnectedNames,
+  databaseFields,
   kilnDatabaseBricksEffect,
   kilnDatabaseCreateInput,
   kilnDatabaseNameEffect,
@@ -83,6 +101,8 @@ export interface KilnFilePreview {
   problem: string | null
   /** What it sets, when it can. */
   reads: {
+    alias?: string
+    tags: string[]
     build: AppGitHubBuild
     buildPath: string
     command: boolean
@@ -91,9 +111,13 @@ export interface KilnFilePreview {
       /** The variables its App gets for reaching it. */
       connect: Array<string>
       engine: DatabaseEngine
+      brickTags: string[]
+      tags: string[]
       key: string
     }>
     environment: Array<string>
+    requiredVariables: string[]
+    references: RequestedField[]
     healthcheck: boolean
     limits: boolean
     mounts: Array<{ path: string; what: string }>
@@ -102,20 +126,39 @@ export interface KilnFilePreview {
   } | null
 }
 
+export function requiredVariables(file: KilnFile) {
+  const supplied = new Set<string>()
+  for (const fields of Object.values(file.connect))
+    for (const [name, template] of Object.entries(fields))
+      if (connectionField(name, template)) supplied.add(name)
+  const requested = new Set<string>()
+  for (const text of Object.values(file.environment)) {
+    const name = appVariableReference(text)
+    if (name && !supplied.has(name)) requested.add(name)
+  }
+  return [...requested]
+}
+
 function previewOf(
   file: KilnFile,
   bricks: Readonly<Record<string, KilnDatabaseBrick>>
 ): NonNullable<KilnFilePreview["reads"]> {
   return {
+    ...(file.alias && { alias: file.alias }),
+    tags: file.tags ?? [],
     build: file.build.type,
     buildPath: file.build.path,
     command: file.command !== undefined,
     databases: Object.keys(file.databases).map((key) => ({
       connect: Object.keys(file.connect[key] ?? {}),
       engine: bricks[key]!.engine,
+      brickTags: bricks[key]!.tags,
+      tags: file.databases[key]!.tags ?? [],
       key,
     })),
     environment: Object.keys(file.environment),
+    references: requestedFields(Object.entries(file.environment)),
+    requiredVariables: requiredVariables(file),
     healthcheck: file.healthcheck !== undefined,
     limits: Object.keys(file.limits).length > 0,
     mounts: file.mounts.map((mount) => ({
@@ -207,6 +250,9 @@ export async function previewKilnFile(
 }
 
 export interface CreateKilnAppInput {
+  tagIds?: string[] | undefined
+  references?: ReadonlyArray<RequestedField & { sourceId: string }> | undefined
+  alias?: string | undefined
   /** Deploys every push to its branch unless false. */
   autoDeploy?: boolean
   /** The repository's default branch when left out. */
@@ -217,6 +263,7 @@ export interface CreateKilnAppInput {
    * The databases the file names that it connects to one already on its
    * Relay, each by its key; it makes the rest.
    */
+  variables?: ReadonlyArray<{ name: string; sourceId: string }>
   databases?: Readonly<Record<string, string>>
   /** Ask for the first deployment unless false. Pushes are set separately. */
   deploy?: boolean
@@ -229,6 +276,8 @@ export interface CreateKilnAppInput {
   idempotencyKey: string
   mode: KilnFileMode
   name: string
+  /** The saved registry logins it pulls its images with, by ID. */
+  registryLogins?: ReadonlyArray<string> | undefined
   relayId: string
   repository: string
 }
@@ -244,6 +293,9 @@ interface PreparedKilnDatabase {
 }
 
 interface PreparedKilnApp {
+  references: NonNullable<CreateKilnAppInput["references"]>
+  alias?: string | undefined
+  variables: NonNullable<CreateKilnAppInput["variables"]>
   /** What its App gets for reaching each database, by its key. */
   connect: KilnFile["connect"]
   databases: ReadonlyArray<PreparedKilnDatabase>
@@ -254,6 +306,7 @@ interface PreparedKilnApp {
   name: string
   /** Where its file is in its repository. */
   path: string
+  registryLogins: ReadonlyArray<string>
   relayId: string
   /** The routes its file says, saved as it is made. */
   routes: KilnFile["routes"]
@@ -304,20 +357,13 @@ const createKilnApp = operation<PreparedKilnApp>()({
       Effect.tap(({ person }) =>
         promiseEffect(async () => {
           const { input } = args
-          await requireRelayPermission({
-            permission: "app.create",
-            relayId: input.relayId,
-            user: person,
-          })
-          // What it deploys is a file in a repository, which can bind the
-          // node's own files and publish its ports: it takes what choosing
-          // a repository for an App does, on its Relay, since the App
-          // isn't there yet to hold it on.
-          await requireRelayPermission({
-            permission: "app.manage",
-            relayId: input.relayId,
-            user: person,
-          })
+          for (const permission of instanceCreatePermissions.app) {
+            await requireRelayPermission({
+              permission,
+              relayId: input.relayId,
+              user: person,
+            })
+          }
           await requireKilnSettings(
             person,
             { relayId: input.relayId },
@@ -340,6 +386,7 @@ const createKilnApp = operation<PreparedKilnApp>()({
     ),
   locks: ({ input }) => [
     exclusive(resourceKey("app", input.relayId, input.id)),
+    ...input.variables.map(({ sourceId }) => shared("variable:" + sourceId)),
     shared(relayKey(input.relayId)),
     ...input.made.volumes.map(({ id }) =>
       exclusive(resourceKey("volume", input.relayId, id))
@@ -371,6 +418,48 @@ const createKilnApp = operation<PreparedKilnApp>()({
           message: `An app named "${input.name}" already exists on ${relay.name}`,
         })
       }
+      await runAppEffect(
+        "registryLogins.usable",
+        requireUsableLoginsEffect(relay.id, input.registryLogins)
+      )
+      const grants: InstalledLink[] = []
+      if (input.variables.length || input.references.length) {
+        await runAppEffect(
+          "kilnFile.install.variables",
+          Effect.gen(function* () {
+            const catalog = yield* valueCatalog(person)
+            const environment = appEnvironmentVariables(
+              input.made.config.environment
+            )
+            grants.push(
+              ...(yield* grantReferences(
+                catalog,
+                input.relayId,
+                input.references
+              ))
+            )
+            const taken = new Set(
+              input.made.held.environment.filter(
+                (name) => appVariableReference(environment.get(name)) !== name
+              )
+            )
+            for (const { name, sourceId } of input.variables) {
+              if (taken.has(name))
+                return yield* new StateConflictError({
+                  message:
+                    name +
+                    " is already set by the Kiln file or another variable.",
+                })
+              taken.add(name)
+              yield* requireSource(
+                catalog,
+                { id: sourceId, field: "value" },
+                input.relayId
+              )
+            }
+          })
+        )
+      }
       // Its databases come first: one that can't be made or connected
       // leaves no App, and its first deployment already has the variables
       // it reaches them by.
@@ -391,6 +480,12 @@ const createKilnApp = operation<PreparedKilnApp>()({
         connected
       )
       const made = await provisionConfiguredApp(caller, relay, {
+        alias: input.alias,
+        installedLinks: [
+          ...connectionLinks(input.connect, bound),
+          ...grants,
+          ...input.variables.map((v) => ({ ...v, field: "value" as const })),
+        ],
         databaseIds: Object.values(bound),
         deploys,
         environment,
@@ -401,6 +496,7 @@ const createKilnApp = operation<PreparedKilnApp>()({
           kilnFile: {
             ...input.made.held,
             ...input.follows,
+            databaseFields: databaseFields(input.connect, bound),
             databases: bound,
             disconnect: {},
             // Until a deployment has set one: a route that couldn't be
@@ -410,6 +506,7 @@ const createKilnApp = operation<PreparedKilnApp>()({
         }),
         mounts,
         name: input.name,
+        registryLogins: input.registryLogins,
         volumes: input.made.volumes,
       })
       // Its routes, while the App is held whole and before it has a
@@ -524,6 +621,7 @@ async function kilnDatabasesFor(
     await runOperationPromise(
       createDatabase,
       kilnDatabaseCreateInput(database, {
+        alias: database.alias ?? key,
         brick: brick.source,
         id,
         name,
@@ -600,7 +698,7 @@ async function createApp(caller: PersonCaller, data: CreateKilnAppInput) {
   const requestKey = `app.kilnFile.create:${user.id}:${data.idempotencyKey}`
   const id = await runAppEffect(
     "apps.create.reserveId",
-    reserveInstanceIdEffect("app", requestKey)
+    reserveInstanceIdEffect("app", requestKey, null, caller.credentialId)
   )
   // Its databases, each one already on its Relay or one reserved for it,
   // so a retry makes the same.
@@ -628,11 +726,44 @@ async function createApp(caller: PersonCaller, data: CreateKilnAppInput) {
         existing ??
         (await runAppEffect(
           "apps.create.reserveId",
-          reserveInstanceIdEffect("database", `${requestKey}:database:${key}`)
+          reserveInstanceIdEffect(
+            "database",
+            `${requestKey}:database:${key}`,
+            null,
+            caller.credentialId
+          )
         )),
       key,
     })
   }
+  const references = requestedFields(Object.entries(file.environment)).map(
+    (request) => {
+      const match = data.references?.find(
+        (r) =>
+          r.name === request.name &&
+          r.alias === request.alias &&
+          r.field === request.field
+      )
+      if (!match)
+        throw new KilnFileError({
+          message:
+            path +
+            ": Choose a source for " +
+            request.alias +
+            "." +
+            request.field +
+            " before installing.",
+        })
+      return match
+    }
+  )
+  const selected = new Set(data.variables?.map((v) => v.name))
+  for (const name of requiredVariables(file))
+    if (!selected.has(name))
+      throw new KilnFileError({
+        message:
+          path + ": Choose a source for " + name + " in Environment variables.",
+      })
   const made = kilnConfiguration({
     app: { id, name: data.name },
     config: { ...defaultAppConfig, sourceType: "github" },
@@ -646,9 +777,20 @@ async function createApp(caller: PersonCaller, data: CreateKilnAppInput) {
   if (unsavable !== null) {
     throw new KilnFileError({ message: `${path}: ${unsavable}` })
   }
+  const newDatabases = databases.filter(({ existing }) => !existing)
+  const tagged = [
+    { id, tags: installTags(user, file.tags), tagIds: data.tagIds },
+    ...newDatabases.map(({ id, database, brick }) => ({
+      id,
+      tags: installTags(user, database.tags, brick.tags),
+    })),
+  ]
   const created = await runOperationPromise(
     createKilnApp,
     {
+      references,
+      alias: data.alias ?? file.alias,
+      variables: data.variables ?? [],
       connect: file.connect,
       databases,
       follows: data.mode === "follow" ? { commit, path } : null,
@@ -656,14 +798,15 @@ async function createApp(caller: PersonCaller, data: CreateKilnAppInput) {
       made,
       name: data.name,
       path,
+      registryLogins: data.registryLogins ?? [],
       relayId: data.relayId,
       routes: file.routes,
     },
     caller
   )
+  const notice = await applyInstallTags(caller, tagged)
   // It and the databases made for it, kept together. A group that couldn't
   // be made is said; everything in it is made either way.
-  const newDatabases = databases.filter(({ existing }) => !existing)
   const group: { failure: unknown; id: string | null } =
     data.group !== false && newDatabases.length > 0
       ? await recoverPromise(
@@ -716,6 +859,7 @@ async function createApp(caller: PersonCaller, data: CreateKilnAppInput) {
       key,
       made: !existing,
     })),
+    ...notice,
     groupFailure: group.failure,
     groupId: group.id,
     routes:

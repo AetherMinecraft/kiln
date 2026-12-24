@@ -2,7 +2,6 @@ import type { QueryClient } from "@tanstack/react-query"
 
 import { showToast } from "@workspace/ui/components/sonner"
 
-import { settleResourceInvitationDecision } from "@/components/resource-invitation-dialog"
 import { tapPromiseError } from "@/effect/promise"
 import {
   notificationsQueryOptions,
@@ -14,6 +13,7 @@ import {
   migratedResourceHref,
 } from "@/lib/notification-links"
 import type { KilnNotification } from "@/lib/notifications"
+import { settleResourceInvitationDecision } from "@/lib/resource-invitation-query"
 import { redeployAppDeployment } from "@/server/app-deployments"
 import {
   deployInstanceUpdate,
@@ -111,6 +111,23 @@ export function notificationCommands(
     }
     case "access.removed":
       return []
+    case "instance.unhealthy":
+    case "instance.unreachable":
+    case "relay.offline":
+    case "relay.disk-low":
+    case "relay.memory-low":
+    case "kiln.unreachable":
+      return open(notificationHref(content, platformAdmin))
+    case "instance.deploy-failed":
+      return open(notificationHref(content, platformAdmin), "Logs")
+    case "schedule.failed":
+      return open(notificationHref(content, platformAdmin), "History")
+    case "kiln.update-failed":
+      return open(notificationHref(content, platformAdmin), "Updates")
+    case "instance.backup-failed":
+    case "kiln.backup-failed":
+    case "kiln.backup-cleanup-failed":
+      return open(notificationHref(content, platformAdmin), "Backups")
     case "resource.disk-limit":
       return open(notificationHref(content, platformAdmin), "Limits")
     // Taken or passed over from its page, which shows what it would change.

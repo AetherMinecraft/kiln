@@ -8,6 +8,9 @@ implications between permissions live in
 [`packages/contracts/src/access-permissions.ts`](../packages/contracts/src/access-permissions.ts);
 Hearth, the CLI, and Relays all read that one list.
 
+[Security policies](security-policies.md) can require additional verification for
+moves, deletions and access changes. They can also limit CLI write access.
+
 ## Accounts
 
 Addresses are trimmed and lowercased, and each belongs to one account.
@@ -122,6 +125,53 @@ page, or any account that can already sign in, gets the role at once. Any
 other address gets a platform invitation instead. It expires after seven
 days and is accepted by token from the invited account. Kiln emails it once
 when it's made, with no retries.
+
+## What access covers
+
+A person's access is either to a whole Relay or to one instance on it. Which
+of the two a kind can have follows from what it can do to its Relay's host:
+
+| Kind        | Access to it alone          | Making one takes, on its Relay      |
+| ----------- | --------------------------- | ----------------------------------- |
+| Game server | Yes                         | `instance.create`                   |
+| Database    | Yes                         | `database.create`                   |
+| App         | No: through its Relay only  | `app.create` and `app.manage`       |
+| Tunnel      | No: through its Relays only | See [Tunnels](instances.md#tunnels) |
+
+The Relay confines a game server or a database, so either can be handed to
+someone who gets nothing else there. An App can run any container: a Compose
+file can bind the node's files or its Docker socket, and any App can run an
+image its Relay can pull. So creating and configuring Apps are always
+Relay-wide. Give them only to someone you'd trust with the Relay's host and
+every App on it. `app.create` alone makes nothing: every way of making an
+App, from Hearth, the CLI, a Brick, a group, a Kiln file or a copy, takes
+`app.manage` with it (`instanceCreatePermissions`).
+
+Owning an App gives only what [Ownership](#ownership) says, which isn't
+configuring it.
+
+### Registry logins
+
+A saved login for a private registry (see
+[Registry logins](app-deployments.md#registry-logins)) is offered to the Apps
+of the Relays it names:
+
+| To                                      | Takes                                                                            |
+| --------------------------------------- | -------------------------------------------------------------------------------- |
+| Save one, or offer it to more Relays    | `app.manage` on each Relay                                                       |
+| Offer it to every Relay, later ones too | A platform administrator                                                         |
+| Pick it for an App                      | `app.manage` on the App's Relay                                                  |
+| Change or delete it                     | Whoever saved it, with `app.manage` on every Relay it names; or an administrator |
+
+Someone who saved a login and then lost one of its Relays can't change it, so
+they can't move a password an administrator has since saved to a Relay of
+their own. Only administrators change a login offered to every Relay, or one
+whose Relays have all been removed.
+
+Nobody is shown a saved password. It can still reach those who may pick it: an
+App can be given its Relay's host, and the login passes through there as the
+App deploys. Save logins that can only read images, and offer each only to
+Relays whose App managers you'd trust with it.
 
 ## Permissions
 
@@ -276,7 +326,7 @@ services, schedule Kiln's backups, and use the remaining platform permissions
 in `apps/web/src/lib/permissions.ts`: backup storage and limits, the default
 appearance, and overriding the public-port range.
 
-Accounts are managed from Kiln → Info → Users, which lists everyone. Opening
+Accounts are managed from Kiln → Platform admin → Users, which lists everyone. Opening
 a person shows their account, sign-in methods, what they own or can reach,
 and links to their activity. The server decides which account actions the
 dialog offers (`getUserProfile`): it blocks, with the reason, what the
@@ -327,5 +377,4 @@ game server or database removes its grants, presets, and open invitations.
   them. Schedules keep running in the background whatever their creator's
   current access, and nothing defines who controls a schedule whose targets
   only some people can reach.
-- Apps can't be shared on their own; App permissions are Relay-wide.
 - Custom presets can't be shared across resources, only copied.

@@ -4,8 +4,8 @@ import { HardDrive, Images, Layers } from "lucide-react"
 import {
   relayDockerPolicySchema,
   type RelayDockerPolicy,
-  type RelayDockerStorage,
-} from "@workspace/contracts"
+} from "@workspace/contracts/relay-settings"
+import type { RelayDockerStorage } from "@workspace/contracts"
 
 import { Input } from "@workspace/ui/components/input"
 import { Button } from "@workspace/ui/components/button"
@@ -20,10 +20,11 @@ import {
 import { showToast } from "@workspace/ui/components/sonner"
 
 import { InfoFact, InfoHint, InfoSection } from "@/components/info-page"
-import { messageFrom } from "@/components/relay/relay-actions"
+import { CleanUpOption } from "@/components/relay/cleanup-option"
 import { useRelayLiveStatus } from "@/components/relay/relay-presentation"
 import { useRelayPermission } from "@/components/relay/relay-settings"
 import { RelativeTime } from "@/components/relative-time"
+import { messageFrom } from "@/lib/error-message"
 import { formatBytes } from "@/lib/format-bytes"
 import {
   appDirectoryQueryOptions,
@@ -36,6 +37,40 @@ import {
   getRelayDockerPolicy,
   saveRelayDockerPolicy,
 } from "@/server/relay-docker"
+
+function PrivateNetworks({
+  pool,
+}: {
+  pool: RelayDockerStorage["networkPool"]
+}) {
+  if (typeof pool === "string") {
+    const description = {
+      custom: "Docker managed · Custom pools",
+      docker: "Docker managed",
+      unavailable: "Docker managed · Host routes unavailable",
+      full: "Docker managed · Default range full",
+      unknown: "Capacity unavailable",
+    }[pool]
+    return <InfoFact label="Private networks">{description}</InfoFact>
+  }
+  const low = pool.available <= pool.total / 10
+  return (
+    <InfoFact label="Private networks">
+      <span className={low ? "text-amber-200 light:text-amber-800" : undefined}>
+        {pool.available.toLocaleString()} of {pool.total.toLocaleString()}{" "}
+        available in {pool.range}
+        {low ? " · Low capacity" : null}
+      </span>
+      <InfoHint label="About private networks" title="Private networks">
+        <p>
+          Each network uses a /24. Docker networks and host routes reduce the
+          available count. Change KILN_RELAY_NETWORK_POOL in Platform admin →
+          Platform settings.
+        </p>
+      </InfoHint>
+    </InfoFact>
+  )
+}
 
 // What Docker holds on the Relay's host, what Kiln's cleanup could remove
 // of it, and a cleanup now for someone who may configure the Relay.
@@ -120,6 +155,7 @@ export function RelayDockerStorageSection({
           </p>
         </InfoHint>
       </InfoFact>
+      <PrivateNetworks pool={storage.networkPool} />
       <InfoFact label="Build cache">
         {formatBytes(storage.buildCache.bytes)}
         {storage.buildCache.reclaimableBytes > 0
@@ -344,48 +380,6 @@ function CleanUpDialog({
         </DialogFooter>
       </DialogContent>
     </Dialog>
-  )
-}
-
-function CleanUpOption({
-  checked,
-  children,
-  disabled,
-  icon,
-  onChange,
-  title,
-}: {
-  checked: boolean
-  children: React.ReactNode
-  disabled: boolean
-  icon: React.ReactNode
-  onChange: (checked: boolean) => void
-  title: string
-}) {
-  const id = React.useId()
-  return (
-    <label className="flex cursor-pointer items-start gap-3 rounded-lg border border-border/70 bg-background/35 p-3 transition-colors hover:bg-muted/25 has-checked:border-primary/35 has-checked:bg-primary/[0.06]">
-      <input
-        aria-describedby={id}
-        checked={checked}
-        className="mt-0.5 size-4 shrink-0 rounded-[3px] border-input accent-primary"
-        disabled={disabled}
-        type="checkbox"
-        onChange={(event) => onChange(event.target.checked)}
-      />
-      <span className="mt-0.5 shrink-0 text-muted-foreground [&>svg]:size-4">
-        {icon}
-      </span>
-      <span className="min-w-0">
-        <span className="block text-sm font-semibold">{title}</span>
-        <span
-          id={id}
-          className="mt-0.5 block text-xs leading-5 text-muted-foreground"
-        >
-          {children}
-        </span>
-      </span>
-    </label>
   )
 }
 

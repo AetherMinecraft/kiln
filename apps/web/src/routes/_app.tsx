@@ -1,6 +1,9 @@
 import { isAccountEnabled, isAccountVerified } from "@/lib/account-policy"
+import { createServerOnlyFn } from "@tanstack/react-start"
+import { currentRealtimeCursor } from "@/lib/realtime-source.server"
 import { Outlet, createFileRoute, redirect } from "@tanstack/react-router"
 
+import { PersonalViewRecovery } from "@/components/personal-view-recovery"
 import { AppNotFoundPage } from "@/components/app-error-page"
 import { UserDialogHost } from "@/components/user-dialog-host"
 import {
@@ -12,12 +15,19 @@ import {
   managedDatabaseDirectoryQueryOptions,
   relaysQueryOptions,
   serverNavigationQueryOptions,
+  serverDirectoryQueryOptions,
   uiPreferencesQueryOptions,
 } from "@/lib/query-options"
+
+import { isKilnPage, kilnDocument } from "@/lib/admin-view"
+import { RememberPage } from "@/lib/recent-pages"
+
+const renderCursor = createServerOnlyFn(() => currentRealtimeCursor())
 
 export const Route = createFileRoute("/_app")({
   staleTime: Infinity,
   beforeLoad: async ({ context, location }) => {
+    const cursor = import.meta.env.SSR ? renderCursor() : null
     const { user } = await context.queryClient.ensureQueryData(
       authStateQueryOptions()
     )
@@ -33,8 +43,17 @@ export const Route = createFileRoute("/_app")({
         search: { redirect: location.href },
       })
     }
+    // Cross the workspace boundary with a fresh cache, before any of
+    // the destination's loaders (including preloads) can run.
+    if (
+      user.adminView &&
+      typeof window !== "undefined" &&
+      isKilnPage(location.pathname) !== kilnDocument
+    ) {
+      throw redirect({ href: location.href, reloadDocument: true })
+    }
     await context.queryClient.ensureQueryData(accessCapabilitiesQueryOptions())
-    return { user }
+    return { user, cursor }
   },
   // The sidebar and command menu list and count what the user can reach
   // from Hearth's own records. Load them with the frame so it renders
@@ -45,13 +64,23 @@ export const Route = createFileRoute("/_app")({
     await Promise.all([
       context.queryClient
         .ensureQueryData(uiPreferencesQueryOptions())
-        .then((preferences) =>
-          context.queryClient.ensureQueryData(
+        .then(async (preferences) => {
+          // A child loader (e.g. Backup Runs) may already be loading the
+          // full directory. useServerNavigation reads it directly on hydration.
+          if (import.meta.env.SSR) {
+            const full = serverDirectoryQueryOptions()
+            const directory = context.queryClient.getQueryState(full.queryKey)
+            if (directory?.fetchStatus === "fetching") {
+              await context.queryClient.prefetchQuery(full)
+            }
+            if (context.queryClient.getQueryData(full.queryKey)) return
+          }
+          return context.queryClient.ensureQueryData(
             serverNavigationQueryOptions({
               selectedServerId: preferences.selectedInstance,
             })
           )
-        ),
+        }),
       context.queryClient.ensureQueryData(appDirectoryQueryOptions()),
       context.queryClient.ensureQueryData(
         managedDatabaseDirectoryQueryOptions()
@@ -63,14 +92,18 @@ export const Route = createFileRoute("/_app")({
       // only decoration, so failing to load them never fails the page.
       context.queryClient.prefetchQuery(iconIndexQueryOptions()),
     ])
+    return context.cursor
   },
   component: AuthenticatedApp,
-  notFoundComponent: AppNotFoundPage,
+  notFoundComponent: ({ data }) =>
+    data === "personal-view" ? <PersonalViewRecovery /> : <AppNotFoundPage />,
 })
 
 function AuthenticatedApp() {
+  const { user } = Route.useRouteContext()
   return (
     <UserDialogHost>
+      <RememberPage userId={user.id} />
       <Outlet />
     </UserDialogHost>
   )

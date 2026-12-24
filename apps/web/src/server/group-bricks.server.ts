@@ -34,12 +34,14 @@ async function groupBricks(user: AuthenticatedUser): Promise<Array<Brick>> {
 export interface InstalledGroupBrick {
   answers: Record<string, BrickVariableValue>
   /** The Brick itself, as what it makes keeps it. */
-  brick: { name: string; revision: number; source: string }
-  apps: Array<GroupBrickApp>
+  brick: { id: string; name: string; revision: number; source: string }
+  apps: Array<GroupBrickApp & { alias: string; tags: string[] }>
   databases: Array<{
     /** Its database Brick, by its source. */
     brick: string
     /** And by its ID in Kiln's own catalog, as the group keeps it. */
+    alias: string
+    tags: string[]
     brickId: string
     key: string
     variables: Record<string, BrickVariableValue>
@@ -78,11 +80,30 @@ export async function installedGroupBrick(
         message: `${database.key} isn't one of Kiln's database Bricks (${database.brick})`,
       })
     }
-    return { ...database, brick: found.source, brickId: database.brick }
+    return {
+      ...database,
+      alias: recipe.group?.members[database.key]?.alias ?? database.key,
+      tags: [
+        ...(recipe.tags ?? []),
+        ...(found.tags ?? []),
+        ...(recipe.group?.members[database.key]?.tags ?? []),
+      ],
+      brick: found.source,
+      brickId: database.brick,
+    }
   })
   return {
     ...installed.install,
+    apps: installed.install.apps.map((app) => ({
+      ...app,
+      alias: recipe.group?.members[app.key]?.alias ?? app.key,
+      tags: [
+        ...(recipe.tags ?? []),
+        ...(recipe.group?.members[app.key]?.tags ?? []),
+      ],
+    })),
     brick: {
+      id: recipe.metadata.id,
       name: recipe.metadata.name,
       revision: brickRevision(recipe),
       source,

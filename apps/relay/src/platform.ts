@@ -138,7 +138,9 @@ const HEARTH_PASSTHROUGH_ENVIRONMENT = [
   "BETTER_AUTH_URL",
   "DO_NOT_TRACK",
   "KILN_ENABLE_SIGNUPS",
+  "KILN_HEARTBEAT_URL",
   "KILN_MARKETING_URL",
+  "KILN_PROFILE_SIGNING_FILE",
   "KILN_SUPER_USER_EMAIL",
   "KILN_SUPER_USER_PASSWORD",
   "MCLOGS_API_URL",
@@ -152,6 +154,11 @@ const HEARTH_PASSTHROUGH_ENVIRONMENT = [
   "OTEL_TRACES_SAMPLER_ARG",
   "RESEND_API_KEY",
   "RESEND_FROM_EMAIL",
+  "SMTP_FROM_EMAIL",
+  "SMTP_HOST",
+  "SMTP_PASSWORD",
+  "SMTP_PORT",
+  "SMTP_USERNAME",
   "TZ",
 ] as const
 
@@ -504,9 +511,8 @@ function serviceSpecs(
     },
     image: state.hearth.image,
     labels: { ...labels("hearth"), ...coolifyLabels(state, config) },
-    // Grype's vulnerability database, about 3 GB, kept across Hearth's
-    // updates. It's a cache Hearth downloads again when it's missing, so
-    // backups leave it out.
+    // Outside platform backups. Grype can download its database again,
+    // but operators must separately back up any profile-signing identity.
     mounts: [
       {
         source: `${names.hearth}-data`,

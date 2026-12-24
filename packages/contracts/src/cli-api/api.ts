@@ -88,6 +88,7 @@ import {
   CliGroupSplit,
   CliGroupSplitRequest,
   CliGroups,
+  CliSavedVariables,
   CliInstanceChange,
   CliInstanceInfo,
   CliInstanceStatus,
@@ -126,6 +127,11 @@ import {
   CliRevoked,
   CliSftp,
   CliSourceId,
+  CliRegistryLoginChange,
+  CliRegistryLoginChanged,
+  CliRegistryLoginId,
+  CliRegistryLoginRequest,
+  CliRegistryLogins,
   CliSources,
   CliStartupRequest,
   CliUploadUrlRequest,
@@ -203,11 +209,48 @@ export class CliRelaysApi extends HttpApiGroup.make("relays").add(
 export class CliInstancesApi extends HttpApiGroup.make("instances").add(
   HttpApiEndpoint.get("list", "/instances", {
     query: {
+      tag: Schema.optionalKey(Schema.String),
       kind: Schema.optionalKey(CliListKind),
       relay: Schema.optionalKey(InstanceId),
     },
     success: CliInstances,
   }),
+  HttpApiEndpoint.get("tunnelCa", "/instances/:id/tunnel-ca", {
+    params: instance,
+    success: Schema.Struct({ certificate: Schema.String }),
+  }),
+  HttpApiEndpoint.post("tunnelHttps", "/instances/:id/tunnel-https", {
+    params: instance,
+    payload: Schema.Struct({
+      appId: InstanceId,
+      hostname: CliDomainHostname,
+      port: CliDomainRequest.fields.port.schema,
+      service: CliDomainRequest.fields.service,
+    }),
+    success: Schema.Struct({
+      hostname: Schema.String,
+      pending: Schema.Boolean,
+    }),
+  }).middleware(CliChanges),
+  HttpApiEndpoint.get("tags", "/tags", {
+    success: Schema.Struct({
+      tags: Schema.Array(
+        Schema.Struct({
+          id: Schema.String,
+          name: Schema.String,
+          members: Schema.Array(InstanceId),
+        })
+      ),
+    }),
+  }),
+  HttpApiEndpoint.post("tag", "/tags", {
+    payload: Schema.Struct({
+      action: Schema.Literals(["create", "add", "remove"]),
+      name: Schema.String,
+      instances: Schema.Array(InstanceId),
+    }),
+    success: Schema.Struct({ id: Schema.String }),
+  }).middleware(CliChanges),
   HttpApiEndpoint.get("info", "/instances/:id", {
     params: instance,
     // `skip` leaves out its domains and an App's volumes, then null.
@@ -306,6 +349,29 @@ export class CliSourcesApi extends HttpApiGroup.make("sources").add(
     params: { id: CliSourceId },
     success: CliRepositories,
   })
+) {}
+
+/**
+ * Saved logins for private registries, which Apps are given by ID. A
+ * password is sent to be saved and never answered.
+ */
+export class CliRegistriesApi extends HttpApiGroup.make("registries").add(
+  HttpApiEndpoint.get("list", "/registry-logins", {
+    success: CliRegistryLogins,
+  }),
+  HttpApiEndpoint.post("add", "/registry-logins", {
+    payload: CliRegistryLoginRequest,
+    success: Schema.Struct({ id: CliRegistryLoginId }),
+  }).middleware(CliChanges),
+  HttpApiEndpoint.patch("update", "/registry-logins/:id", {
+    params: { id: CliRegistryLoginId },
+    payload: CliRegistryLoginChange,
+    success: CliRegistryLoginChanged,
+  }).middleware(CliChanges),
+  HttpApiEndpoint.delete("remove", "/registry-logins/:id", {
+    params: { id: CliRegistryLoginId },
+    success: CliRegistryLoginChanged,
+  }).middleware(CliChanges)
 ) {}
 
 export class CliAppsApi extends HttpApiGroup.make("apps").add(
@@ -543,7 +609,7 @@ export class CliBackupsApi extends HttpApiGroup.make("backups").add(
 
 export class CliActivityApi extends HttpApiGroup.make("activity").add(
   HttpApiEndpoint.get("list", "/activity", {
-    // Newest first; Hearth reads at most 2,000 from each Relay.
+    // Newest first, across every Relay.
     query: { limit: limit(100, 2_000) },
     success: CliActivity,
   })
@@ -726,6 +792,10 @@ export class CliGroupsApi extends HttpApiGroup.make("groups").add(
   }).middleware(CliChanges)
 ) {}
 
+export class CliVariablesApi extends HttpApiGroup.make("variables").add(
+  HttpApiEndpoint.get("list", "/variables", { success: CliSavedVariables })
+) {}
+
 export class CliApi extends HttpApi.make("kiln-cli")
   .add(CliAccountApi)
   .add(CliRelaysApi)
@@ -734,6 +804,7 @@ export class CliApi extends HttpApi.make("kiln-cli")
   .add(CliServersApi)
   .add(CliBricksApi)
   .add(CliSourcesApi)
+  .add(CliRegistriesApi)
   .add(CliAppsApi)
   .add(CliDatabasesApi)
   .add(CliLogsApi)
@@ -745,6 +816,7 @@ export class CliApi extends HttpApi.make("kiln-cli")
   .add(CliVolumesApi)
   .add(CliMountsApi)
   .add(CliGroupsApi)
+  .add(CliVariablesApi)
   .middleware(CliAuthentication)
   .middleware(CliRequests)
   .prefix("/api/cli/v2") {}

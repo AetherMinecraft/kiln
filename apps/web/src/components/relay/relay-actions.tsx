@@ -29,7 +29,8 @@ import {
 
 import { RelayToastTitle } from "@/components/relay-toast-title"
 import { forkPromise } from "@/effect/promise"
-import { resetActiveBackupRunsToFirstPage } from "@/lib/backup-runs-cache"
+import { messageFrom } from "@/lib/error-message"
+import { rereadShownBackupRuns } from "@/lib/backup-runs-cache"
 import { queryKeys } from "@/lib/query-options"
 import type { PersistedRelay } from "@/lib/relay-registry"
 import { removeRelay, setRelayEnabled } from "@/server/relays"
@@ -230,7 +231,7 @@ export function RemoveRelayDialog({
       )
       await Promise.all([
         invalidateRelayRuntimeQueries(queryClient),
-        resetActiveBackupRunsToFirstPage(queryClient),
+        rereadShownBackupRuns(queryClient),
         queryClient.invalidateQueries({ queryKey: queryKeys.domains.settings }),
         queryClient.invalidateQueries({ queryKey: queryKeys.databases.all }),
         queryClient.invalidateQueries({ queryKey: queryKeys.schedules.all }),
@@ -293,9 +294,10 @@ export function RemoveRelayDialog({
           <DialogTitle>Remove {name}?</DialogTitle>
           <DialogDescription>
             Hearth will stop managing this Relay. Nothing on the Relay itself
-            will be changed or deleted. If Apps use remote storage, move them
-            first and wait for pending revocations. Removing the Relay now can
-            permanently block another App from writing to that storage.
+            will be changed or deleted, and it goes on sending logs to a log
+            drain it has. If Apps use remote storage, move them first and wait
+            for pending revocations. Removing the Relay now can permanently
+            block another App from writing to that storage.
           </DialogDescription>
         </DialogHeader>
 
@@ -522,8 +524,4 @@ function relayResumedToastId(relayId: string): string {
 
 function relayResumeErrorToastId(relayId: string): string {
   return `relay-resume-error:${relayId}`
-}
-
-export function messageFrom(cause: unknown, fallback: string): string {
-  return cause instanceof Error ? cause.message : fallback
 }

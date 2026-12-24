@@ -1,10 +1,10 @@
 import * as React from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { appTailscaleMember } from "@workspace/contracts/app-keys"
 import {
-  appTailscaleMember,
   primaryWebRoute,
   webRouteService,
-} from "@workspace/contracts"
+} from "@workspace/contracts/web-routes"
 import type { RelayInstanceWebRoute } from "@workspace/contracts"
 import { Cable, Globe2, LoaderCircle, Rocket } from "lucide-react"
 
@@ -40,8 +40,8 @@ import { useAppDeployState } from "@/components/app/use-app-deploy-state"
 
 // Whether the app deploys a Compose file, its own or one in a repository.
 // Read from the cached config and deployment summary, so it doesn't wait on
-// the containers.
-export function useAppRunsCompose(app: App): boolean {
+// the containers. Null until they say.
+export function useAppRunsCompose(app: App): boolean | null {
   const { data: sourceType } = useQuery({
     ...appConfigQueryOptions(app.relayId, app.id),
     select: ({ config }) => config.sourceType,
@@ -51,9 +51,9 @@ export function useAppRunsCompose(app: App): boolean {
     enabled: sourceType === "github",
     select: (summary) => summary.source?.build ?? null,
   })
-  return (
-    sourceType === "compose" || (sourceType === "github" && build === "compose")
-  )
+  if (sourceType === undefined) return null
+  if (sourceType !== "github") return sourceType === "compose"
+  return build === undefined ? null : build === "compose"
 }
 
 // How the app is reached: the domains Traefik serves, each tagged with the

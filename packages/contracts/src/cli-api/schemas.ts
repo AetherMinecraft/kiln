@@ -12,7 +12,8 @@ import {
   relayJoinIdPattern,
   relayJoinStates,
 } from "../relay-join.js"
-import { RELAY_VOLUME_NAME_MAX_LENGTH } from "../relay-volume-name.js"
+import { RELAY_VOLUME_NAME_MAX_LENGTH } from "../relay-volumes.js"
+import { MAXIMUM_APP_REGISTRY_LOGINS } from "../registry-logins.js"
 import {
   MAXIMUM_INSTANCE_NAME_LENGTH,
   MAXIMUM_PORT_NAME_LENGTH,
@@ -372,6 +373,8 @@ export const CliDomain = Schema.Struct({
   www: Schema.NullOr(CliDomainWww),
   // Whether plain HTTP redirects to HTTPS, rather than being served too.
   httpsRedirect: Schema.NullOr(Schema.Boolean),
+  // Whether its Relay's Traefik compresses what it serves.
+  compress: Schema.NullOr(Schema.Boolean),
   // Whether its path is taken off before the request reaches the port.
   stripPrefix: Schema.NullOr(Schema.Boolean),
   // Where it sends its visitors instead of a port.
@@ -636,6 +639,8 @@ export const CliBackup = Schema.Struct({
   createdAt: Timestamp,
   completedAt: Schema.NullOr(Timestamp),
   reason: Schema.String,
+  // The schedule that took it, or the person who asked for it, when known.
+  startedBy: Schema.optionalKey(Schema.String),
   destinations: Schema.Array(Schema.Literals(["local", "s3"])),
   taskKind: Schema.String,
   taskStatus: Schema.String,
@@ -1196,6 +1201,7 @@ const CliVariables = Schema.Record(
 )
 
 export const CliCreateServerRequest = Schema.Struct({
+  alias: Schema.optionalKey(Schema.String),
   relayId: InstanceId,
   brick: CliBrick,
   name: Schema.String.check(
@@ -1215,6 +1221,9 @@ export const CliCreateServerRequest = Schema.Struct({
 })
 
 export const CliCreatedServer = Schema.Struct({
+  alias: Schema.optionalKey(Schema.String),
+  aliasWarning: Schema.optionalKey(Schema.String),
+  tagWarning: Schema.optionalKey(Schema.String),
   id: InstanceId,
   name: Name,
   relayId: InstanceId,
@@ -1277,6 +1286,89 @@ export const CliSource = Schema.Struct({
 export const CliSources = Schema.Struct({ sources: Schema.Array(CliSource) })
 
 export const CliSourceId = Schema.String.check(Schema.isUUID())
+
+/** A saved registry login, by its ID. */
+export const CliRegistryLoginId = Schema.String.check(Schema.isUUID())
+
+/**
+ * A saved login for a private registry, and never its password. `relays`
+ * are the Relays whose Apps may use it, of those the caller may see, or
+ * `all`; `apps` counts the Apps that use it, of those too.
+ */
+export const CliRegistryLogin = Schema.Struct({
+  id: CliRegistryLoginId,
+  name: Name,
+  registry: Schema.String,
+  username: Schema.String,
+  relays: Schema.Union([Schema.Literal("all"), Schema.Array(InstanceId)]),
+  apps: Schema.Number,
+  // Whether the caller may change or delete it.
+  canManage: Schema.Boolean,
+})
+
+export const CliRegistryLogins = Schema.Struct({
+  logins: Schema.Array(CliRegistryLogin),
+})
+
+const CliRegistryLoginRelays = Schema.Union([
+  Schema.Literal("all"),
+  Schema.Array(InstanceId).check(
+    Schema.isMinLength(1),
+    Schema.isMaxLength(1_000)
+  ),
+])
+
+// The password's schema checks nothing, as a refusal would quote it: Hearth
+// checks it, and names only what's wrong.
+export const CliRegistryLoginRequest = Schema.Struct({
+  // Left out, its username.
+  name: Schema.optionalKey(CliInstanceName),
+  registry: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(255)),
+  username: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(255)),
+  password: Schema.String,
+  relays: CliRegistryLoginRelays,
+})
+
+/**
+ * What of a login to change; each left out stays. Another username takes
+ * its password with it. `relays` replaces the ones it had.
+ */
+export const CliRegistryLoginChange = Schema.Struct({
+  name: Schema.optionalKey(CliInstanceName),
+  username: Schema.optionalKey(
+    Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(255))
+  ),
+  password: Schema.optionalKey(Schema.String),
+  relays: Schema.optionalKey(CliRegistryLoginRelays),
+})
+
+/** A change's outcome: how many Apps stopped using the login by it. */
+export const CliRegistryLoginChanged = Schema.Struct({
+  id: CliRegistryLoginId,
+  detachedApps: Schema.Number,
+})
+
+// An App's logins by ID, at most one for each registry.
+const CliAppRegistryLogins = Schema.Array(CliRegistryLoginId).check(
+  Schema.isMaxLength(MAXIMUM_APP_REGISTRY_LOGINS)
+)
+
+// A saved variable's identity and instructions only. Values stay in Hearth.
+export const CliSavedVariables = Schema.Struct({
+  variables: Schema.Array(
+    Schema.Struct({
+      id: CliSourceId,
+      name: Schema.String,
+      scope: Schema.Struct({
+        kind: Schema.Literals(["personal", "group", "relay", "app", "tag"]),
+        id: Schema.String,
+        label: Schema.String,
+      }),
+      reference: Schema.String,
+      notes: Schema.NullOr(Schema.String),
+    })
+  ),
+})
 
 /** A GitHub repository, owner/name, as the App page takes it. */
 export const CliGitHubRepository = Schema.String.check(
@@ -1370,6 +1462,17 @@ export const CliAppConfig = Schema.Struct({
   // by what it runs: not by a Compose file, saved or from a repository,
   // whose services say their own. They stay saved for a single container.
   containerSettingsApply: Schema.Boolean,
+  // The saved logins it pulls private images with; null to a caller who
+  // can't configure it.
+  registryLogins: Schema.NullOr(
+    Schema.Array(
+      Schema.Struct({
+        id: CliRegistryLoginId,
+        name: Name,
+        registry: Schema.String,
+      })
+    )
+  ),
 })
 export type CliAppConfig = typeof CliAppConfig.Type
 
@@ -1381,6 +1484,8 @@ export type CliAppConfig = typeof CliAppConfig.Type
  * (`/instances/:id/ports`). Every change takes effect when it next deploys.
  */
 export const CliAppConfigRequest = Schema.Struct({
+  // Replaces the ones it uses; empty for none.
+  registryLogins: Schema.optionalKey(CliAppRegistryLogins),
   runs: Schema.optionalKey(
     Schema.Union([
       Schema.Struct({
@@ -1469,6 +1574,29 @@ export const CliAppKilnFile = Schema.Struct({
   deployError: Schema.NullOr(Schema.String),
 })
 
+const CliAppSources = {
+  // The saved logins it pulls private images with, by ID.
+  registryLogins: Schema.optionalKey(CliAppRegistryLogins),
+  references: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        name: Schema.String,
+        alias: Schema.String,
+        field: Schema.String,
+        sourceId: InstanceId,
+      })
+    )
+  ),
+  sharedVariables: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        name: Schema.String,
+        sourceId: Schema.String.check(Schema.isUUID()),
+      })
+    )
+  ),
+}
+
 /**
  * An App, from an App Brick, with a database it starts connected to (a new
  * one, named after it unless named, or one on its Relay), and, for a Brick
@@ -1476,6 +1604,8 @@ export const CliAppKilnFile = Schema.Struct({
  * the caller's sources, or the file itself.
  */
 export const CliCreateAppRequest = Schema.Struct({
+  ...CliAppSources,
+  alias: Schema.optionalKey(Schema.String),
   relayId: InstanceId,
   brick: CliBrick,
   name: CliInstanceName,
@@ -1528,6 +1658,8 @@ export const CliCreateAppRequest = Schema.Struct({
  * what the file says stays the App's (`follow`).
  */
 export const CliCreateKilnFileAppRequest = Schema.Struct({
+  ...CliAppSources,
+  alias: Schema.optionalKey(Schema.String),
   relayId: InstanceId,
   name: CliInstanceName,
   repository: CliGitHubRepository,
@@ -1555,6 +1687,9 @@ export const CliCreateKilnFileAppRequest = Schema.Struct({
  * the IDs that find each again.
  */
 export const CliCreatedApp = Schema.Struct({
+  alias: Schema.optionalKey(Schema.String),
+  aliasWarning: Schema.optionalKey(Schema.String),
+  tagWarning: Schema.optionalKey(Schema.String),
   id: InstanceId,
   name: Name,
   relayId: InstanceId,
@@ -1593,6 +1728,7 @@ export const CliCreatedApp = Schema.Struct({
 
 /** A database, from one of Kiln's database Bricks. */
 export const CliCreateDatabaseRequest = Schema.Struct({
+  alias: Schema.optionalKey(Schema.String),
   relayId: InstanceId,
   brick: CliBrick,
   name: CliInstanceName,
@@ -1608,6 +1744,9 @@ export const CliCreateDatabaseRequest = Schema.Struct({
 })
 
 export const CliCreatedDatabase = Schema.Struct({
+  alias: Schema.optionalKey(Schema.String),
+  aliasWarning: Schema.optionalKey(Schema.String),
+  tagWarning: Schema.optionalKey(Schema.String),
   id: InstanceId,
   name: Name,
   relayId: InstanceId,
@@ -1898,6 +2037,11 @@ export const CliBackupStarted = Schema.Struct({
   // Each backup the request started: one, or one for each of an App's
   // volumes.
   backupIds: Schema.Array(Schema.String),
+  // Those among them that were already waiting to start, the same backups as
+  // asked for, so no second ones were added.
+  waiting: Schema.Array(
+    Schema.Struct({ backupId: Schema.String, name: Schema.String })
+  ),
   // False when the Relay is away: it takes the backup once it's back.
   relayAccepted: Schema.Boolean,
 })
@@ -2010,6 +2154,7 @@ const routeOptions = {
   name: Schema.optionalKey(CliDomainLabel),
   www: Schema.optionalKey(CliDomainWww),
   httpsRedirect: Schema.optionalKey(Schema.Boolean),
+  compress: Schema.optionalKey(Schema.Boolean),
   stripPrefix: Schema.optionalKey(Schema.Boolean),
   proxied: Schema.optionalKey(Schema.Boolean),
 }

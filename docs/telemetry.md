@@ -24,7 +24,7 @@ installs, so nothing is sent at all.
 On an existing installation, any of these stops what Hearth and its Relays
 send:
 
-- **Kiln › Info › Settings**, under **Telemetry**: turn on `OTEL_SDK_DISABLED`.
+- **Kiln › Platform admin › Settings**, under **Telemetry**: turn on `OTEL_SDK_DISABLED`.
   Hearth sends it to every Relay, and Hearth and each Relay stop exporting
   once they restart (the page marks it **Restart to apply**).
 - `DO_NOT_TRACK=1` (anything but `0` or `false`), the variable many tools
@@ -51,7 +51,7 @@ Each signal can also be turned off alone with `OTEL_TRACES_EXPORTER`,
 [Install the Observability group](observability.md) to run this stack on a Relay.
 
 Set `OTEL_EXPORTER_OTLP_ENDPOINT` to any OTLP/HTTP collector, and
-`OTEL_EXPORTER_OTLP_HEADERS` to its credentials, in **Kiln › Info ›
+`OTEL_EXPORTER_OTLP_HEADERS` to its credentials, in **Kiln › Platform admin ›
 Settings**. Hearth and every Relay then send everything there instead, and
 nothing to QuartzDev. `OTEL_TRACES_SAMPLER_ARG` sets the share of traces
 kept, and `OTEL_RESOURCE_ATTRIBUTES` adds attributes to everything. See
@@ -77,7 +77,7 @@ resource attributes.
 - **The installer** (`curl -fsSL https://kiln.site/install | sh`) sends
   progress events to kiln.site.
 - **kiln.site** counts downloads of the install script and copies of the
-  install command.
+  install command, and measures how quickly its pages load.
 
 ## What's sent
 
@@ -234,7 +234,10 @@ sends nothing unless `KILN_TELEMETRY_URL` names a destination.
 kiln.site counts downloads of `/install` as `marketing.install.downloads`,
 by client type (curl, wget, a browser, or other) read from the User-Agent,
 which isn't stored, and without storing IP addresses. Its cookieless, self-hosted web
-analytics counts page visits and copies of the install command.
+analytics counts page visits and copies of the install command, and measures
+how quickly pages load and respond (their web vitals: TTFB, FCP, LCP, CLS, and
+INP, and how long the home page's console takes to work). Each is tagged with
+the commit the site was built from.
 
 ## What isn't sent
 

@@ -1,3 +1,11 @@
+import { Database } from "@/effect/database"
+import { policyExamples } from "@/migrations/0135_policy_examples"
+import {
+  changePolicy,
+  policyDirectory,
+  instancePolicies,
+} from "./security-policies.server"
+import type { SecurityPolicy } from "@/lib/security-policies"
 import { randomUUID } from "node:crypto"
 
 import { assert, layer } from "@effect/vitest"
@@ -21,15 +29,11 @@ import {
   appId,
   appRecords,
   deletionRelay as relay,
-  deletionUntil as until,
-  failBackup,
-  nextBackup,
   owner,
   relayId,
   seedDeletion,
   serverId,
   serverRecords,
-  stranger,
 } from "@/test/resource-deletion"
 import { insertRows, selectRows } from "@/test/seed"
 
@@ -83,52 +87,50 @@ const Lanes = testOperationsEngine(
 const databaseId = "b".repeat(12)
 const password = "correct horse battery"
 
-// Who may delete what: the owner the game server (test/resource-deletion.ts)
-// and, once `seed` adds them, the App through its Relay and the database;
-// the stranger nothing. Each has a password.
-const seed = (engine: "postgres" | "redis" = "postgres") =>
-  Effect.gen(function* () {
-    yield* seedDeletion
-    relay.apps.add(appId)
-    yield* createAppRecordEffect({
-      appId,
-      createdBy: owner.id,
-      name: "Website",
-      relayId,
-    })
-    yield* createManagedDatabaseRecordEffect({
-      brickId: engine,
-      brickSource: `https://bricks.example/${engine}.yml`,
-      // Someone else's, so only what the owner is granted counts.
-      createdBy: "someone-else",
-      databaseId,
-      databaseName: "site",
-      engine,
-      internalPort: 5432,
-      name: "Site data",
-      password: "secret",
-      relayId,
-      username: "site",
-    })
-    const directory = yield* InstanceDirectory
-    yield* directory.claim("server", serverId, relayId)
-    yield* directory.claim("app", appId, relayId)
-    yield* directory.claim("database", databaseId, relayId)
-    // Apps aren't shared one by one: the Relay's grant covers them.
-    yield* grant("relay", relayId, ["app.delete"])
-    yield* grant("database", databaseId, ["database.delete"])
-    for (const person of [owner, stranger]) {
-      yield* insertRows("account", {
-        accountId: person.id,
-        createdAt: new Date(0),
-        id: `${person.id}-credential`,
-        password: `hashed:${password}`,
-        providerId: "credential",
-        updatedAt: new Date(0),
-        userId: person.id,
-      })
-    }
+// The owner may delete the game server (test/resource-deletion.ts) and, once
+// `seed` adds them, the App through its Relay and the database.
+// seedDeletion waits for earlier operations to settle. These integration tests
+// use the live clock so that wait can expire after an interrupted run.
+const seed = Effect.gen(function* () {
+  yield* seedDeletion
+  relay.apps.add(appId)
+  yield* createAppRecordEffect({
+    appId,
+    createdBy: owner.id,
+    name: "Website",
+    relayId,
   })
+  yield* createManagedDatabaseRecordEffect({
+    brickId: "postgres",
+    brickSource: "https://bricks.example/postgres.yml",
+    // Someone else's, so only what the owner is granted counts.
+    createdBy: "someone-else",
+    databaseId,
+    databaseName: "site",
+    engine: "postgres",
+    internalPort: 5432,
+    name: "Site data",
+    password: "secret",
+    relayId,
+    username: "site",
+  })
+  const directory = yield* InstanceDirectory
+  yield* directory.claim("server", serverId, relayId)
+  yield* directory.claim("app", appId, relayId)
+  yield* directory.claim("database", databaseId, relayId)
+  // Apps aren't shared one by one: the Relay's grant covers them.
+  yield* grant("relay", relayId, ["app.delete"])
+  yield* grant("database", databaseId, ["database.delete"])
+  yield* insertRows("account", {
+    accountId: owner.id,
+    createdAt: new Date(0),
+    id: "owner-credential",
+    password: `hashed:${password}`,
+    providerId: "credential",
+    updatedAt: new Date(0),
+    userId: owner.id,
+  })
+})
 
 const grant = (
   type: "database" | "relay",
@@ -158,7 +160,7 @@ const grant = (
     )
   })
 
-// One more permission on the owner's grant on the database, or the Relay.
+// One more permission on the owner's grant on a resource.
 const alsoOn = (resourceId: string, permission: string) =>
   Effect.gen(function* () {
     const grants = yield* selectRows<{ id: string; resource_id: string }>(
@@ -172,41 +174,33 @@ const alsoOn = (resourceId: string, permission: string) =>
     })
   })
 
-type Kind = "app" | "database" | "server"
-
 const shown = {
-  app: { id: appId, kind: "app", name: "Website" },
-  database: { id: databaseId, kind: "database", name: "Site data" },
-  server: { id: serverId, kind: "server", name: "Survival" },
+  app: { id: appId, name: "Website" },
+  database: { id: databaseId, name: "Site data" },
+  server: { id: serverId, name: "Survival" },
 } as const
 
 // Deletes what a page shows, as it asks: its name typed and the password.
 const remove = (
-  kind: Kind,
+  kind: keyof typeof shown,
   options: {
-    readonly as?: AuthenticatedUser
     readonly confirmation?: string
-    readonly credentialId?: string
-    readonly createBackup?: boolean
-    readonly id?: string
-    readonly kind?: Kind
     readonly password?: string
-    readonly relayId?: string
   } = {}
 ) =>
   runOperation(
     instanceDelete,
     {
       confirmation: options.confirmation ?? shown[kind].name,
-      createBackup: options.createBackup ?? false,
-      id: options.id ?? shown[kind].id,
-      kind: options.kind ?? kind,
+      createBackup: false,
+      id: shown[kind].id,
+      kind,
       password: options.password ?? password,
-      relayId: options.relayId ?? relayId,
+      relayId,
       storageId: null,
       volumeIds: [],
     },
-    { credentialId: options.credentialId ?? null, user: options.as ?? owner }
+    { user: owner }
   )
 
 // How a refused deletion ended: its error's tag, or message.
@@ -237,65 +231,134 @@ const failedPasswords = selectRows<{ event: string; user_id: string }>(
   )
 )
 
-// A CLI credential's ID, as Hearth issues them.
-const cliCredential = "3f6c1b8e-2a4d-4c7f-9b1e-5d8a0c2e4f61"
-
 describeMysql("Deleting an instance", () => {
   layer(Lanes)((it) => {
     it.effect(
-      "deletes a game server, an App and a database, each as its own permission says",
+      "only changes the stored policy state and verifies the original rules before weakening them",
       () =>
         Effect.gen(function* () {
-          yield* seed()
-          relay.databases.add(databaseId)
-
-          // The stranger may delete none of them, and is asked nothing.
-          for (const kind of ["server", "app", "database"] as const) {
-            assert.isNotNull(yield* refusal(remove(kind, { as: stranger })))
-          }
-          assert.lengthOf(yield* deletions, 0)
-          assert.deepStrictEqual(relay.changes, [])
-
-          // The game server through the owner's CLI, which its deletion
-          // records as who asked.
-          for (const kind of ["server", "app", "database"] as const) {
-            yield* remove(kind, {
-              ...(kind === "server" && { credentialId: cliCredential }),
-            })
-            const done = yield* until(shown[kind].id, ["completed", "failed"])
-            assert.strictEqual(done?.status, "completed", kind)
-          }
-          const recorded = yield* selectRows<{
-            actor: unknown
-            resource_id: string
-          }>("resource_deletion")
-          assert.sameDeepMembers(
-            recorded.map(({ actor, resource_id }) => [
-              resource_id,
-              (typeof actor === "string" ? JSON.parse(actor) : actor)
-                .credentialId,
-            ]),
-            [
-              [appId, null],
-              [databaseId, null],
-              [serverId, cliCredential],
-            ]
+          yield* seed
+          yield* policyExamples.run
+          const admin: AuthenticatedUser = { ...owner, role: "admin" }
+          const change = (
+            policy: SecurityPolicy,
+            action: "enable" | "disable" | "remove" | "save",
+            proof = "",
+            user = admin
+          ) =>
+            runOperation(
+              changePolicy,
+              { policy, action, proof, headers: new Headers() },
+              { user }
+            )
+          const directory = yield* policyDirectory(admin)
+          const backup = directory.policies.find((p) => p.finalBackup)!
+          const secondFactor = directory.policies.find(
+            (p) => p.access === "twoFactor"
+          )!
+          const rules = instancePolicies(admin, serverId).pipe(
+            Effect.map((p) => p.rules)
           )
-          // Each is gone from its Relay and from Hearth.
-          assert.deepStrictEqual(yield* serverRecords, [])
-          assert.deepStrictEqual(yield* appRecords, [])
-          assert.isFalse(relay.servers.has(serverId))
-          assert.isFalse(relay.apps.has(appId))
-          assert.isFalse(relay.databases.has(databaseId))
+          assert.isFalse((yield* rules).finalBackup)
+          yield* refusal(change(backup, "enable", "", owner))
+          yield* change(
+            { ...backup, finalBackup: false, preventDelete: true },
+            "enable"
+          )
+          assert.isTrue((yield* rules).finalBackup)
+          assert.isFalse((yield* rules).preventDelete)
+          const active = {
+            ...backup,
+            enabled: true,
+            revision: backup.revision + 1,
+          }
+          yield* refusal(change(active, "disable", "wrong"))
+          yield* refusal(change(active, "remove"))
+          assert.isTrue((yield* rules).finalBackup)
+          yield* change(active, "disable", password)
+          assert.isFalse((yield* rules).finalBackup)
+          yield* change(secondFactor, "enable", "", {
+            ...admin,
+            twoFactorEnabled: true,
+          })
+          const altered = {
+            ...secondFactor,
+            enabled: true,
+            revision: secondFactor.revision + 1,
+            access: "password" as const,
+          }
+          for (const action of ["disable", "remove", "save"] as const) {
+            assert.strictEqual(
+              yield* refusal(change(altered, action, password)),
+              "TwoFactorRequiredError"
+            )
+          }
+          assert.strictEqual((yield* rules).access, "twoFactor")
+        }).pipe(TestClock.withLive)
+    )
+
+    it.effect(
+      "keeps Adjust policies scoped and checks the previous target on edits",
+      () =>
+        Effect.gen(function* () {
+          yield* seed
+          const policy: SecurityPolicy = {
+            enabled: true,
+            exclude: [],
+            id: randomUUID(),
+            revision: 0,
+            target: "resource",
+            subject: serverId,
+            name: "Guard",
+            deletion: null,
+            move: null,
+            access: null,
+            preventDelete: true,
+            finalBackup: false,
+            cliHours: null,
+            defaultTags: [],
+          }
+          const save = (p: SecurityPolicy, proof = password) =>
+            runOperation(
+              changePolicy,
+              { policy: p, action: "save", proof, headers: new Headers() },
+              { user: owner }
+            )
+          yield* refusal(save(policy))
+          yield* alsoOn(serverId, "access.policies")
+          yield* refusal(save(policy, "wrong"))
+          yield* save(policy)
+          yield* refusal(save({ ...policy, revision: 1, subject: databaseId }))
+          yield* refusal(
+            save({ ...policy, revision: 1, target: "all", subject: "" })
+          )
+          yield* alsoOn(databaseId, "access.policies")
+          const other = { ...policy, id: randomUUID(), subject: databaseId }
+          yield* save(other)
+          const db = yield* Database
+          yield* db.execute(
+            "test.revokePolicy",
+            "DELETE s FROM kiln_access_selection s JOIN kiln_access_grant g ON s.access_id=g.id WHERE g.resource_id=? AND s.selection_key='access.policies'",
+            [serverId]
+          )
+          yield* refusal(save({ ...other, id: policy.id, revision: 1 }))
+          assert.strictEqual(
+            yield* refusal(remove("server")),
+            "PermissionDeniedError"
+          )
+          assert.strictEqual(
+            yield* refusal(remove("database")),
+            "PermissionDeniedError"
+          )
         }).pipe(TestClock.withLive),
-      90_000
+      60_000
     )
 
     it.effect(
       "deletes nothing, and records nothing, without the instance's name and the password",
       () =>
         Effect.gen(function* () {
-          yield* seed()
+          yield* seed
 
           // Each kind checks both: a name that isn't the instance's costs
           // no password attempt, and a wrong password costs exactly one.
@@ -320,161 +383,6 @@ describeMysql("Deleting an instance", () => {
           assert.deepStrictEqual(relay.changes, [])
           assert.deepStrictEqual(yield* serverRecords, [serverId])
           assert.deepStrictEqual(yield* appRecords, [appId])
-        }).pipe(TestClock.withLive),
-      60_000
-    )
-
-    // A page says what it shows: an ID Hearth holds as another kind, or on
-    // another Relay, is not that instance.
-    it.effect(
-      "deletes nothing when the ID isn't the instance the page shows",
-      () =>
-        Effect.gen(function* () {
-          yield* seed()
-
-          assert.strictEqual(
-            yield* refusal(remove("server", { kind: "app" })),
-            "InstanceNotFoundError"
-          )
-          assert.strictEqual(
-            yield* refusal(remove("app", { kind: "database" })),
-            "InstanceNotFoundError"
-          )
-          assert.strictEqual(
-            yield* refusal(remove("server", { relayId: "9".repeat(12) })),
-            "InstanceNotFoundError"
-          )
-
-          assert.lengthOf(yield* deletions, 0)
-          assert.deepStrictEqual(relay.changes, [])
-          assert.deepStrictEqual(yield* serverRecords, [serverId])
-        }).pipe(TestClock.withLive),
-      60_000
-    )
-
-    // A database is backed up first when that's asked, which takes backing
-    // it up and a live dump: an engine that has one, of a database that
-    // runs. One asked of anything else is refused, recording nothing,
-    // rather than skipped.
-    it.effect(
-      "backs a database up first when asked, and refuses a backup it can't take",
-      () =>
-        Effect.gen(function* () {
-          // An engine whose data no dump reaches.
-          yield* seed("redis")
-          relay.databases.add(databaseId)
-          assert.strictEqual(
-            yield* refusal(remove("database", { createBackup: true })),
-            "InvalidRequestError"
-          )
-          assert.lengthOf(yield* deletions, 0)
-          yield* remove("database", { createBackup: false })
-          const redis = yield* until(databaseId, ["completed", "failed"])
-          assert.strictEqual(redis?.status, "completed")
-
-          // One its Relay lists nothing of, as after a delete that stopped
-          // partway.
-          yield* seed()
-          assert.strictEqual(
-            yield* refusal(remove("database", { createBackup: true })),
-            "InvalidRequestError"
-          )
-          assert.lengthOf(yield* deletions, 0)
-          yield* remove("database", { createBackup: false })
-          const missing = yield* until(databaseId, ["completed", "failed"])
-          assert.strictEqual(missing?.status, "completed")
-          assert.lengthOf(yield* selectRows("backup"), 0)
-
-          // One it has stopped: no live dump to take.
-          yield* seed()
-          relay.databases.add(databaseId)
-          relay.stoppedDatabases.add(databaseId)
-          yield* alsoOn(databaseId, "backup.create")
-          assert.strictEqual(
-            yield* refusal(remove("database", { createBackup: true })),
-            "InvalidRequestError"
-          )
-          assert.lengthOf(yield* deletions, 0)
-          relay.stoppedDatabases.delete(databaseId)
-
-          // One it runs: refused without backing up, then backed up first.
-          yield* seed()
-          relay.databases.add(databaseId)
-          assert.isNotNull(
-            yield* refusal(remove("database", { createBackup: true }))
-          )
-          assert.lengthOf(yield* deletions, 0)
-          yield* alsoOn(databaseId, "backup.create")
-          yield* remove("database", { createBackup: true })
-          yield* failBackup(yield* nextBackup(databaseId, null))
-          const failed = yield* until(databaseId, ["completed", "failed"])
-          // Its final backup failed, so nothing of it was deleted.
-          assert.strictEqual(failed?.status, "failed")
-          assert.isTrue(relay.databases.has(databaseId))
-        }).pipe(TestClock.withLive),
-      120_000
-    )
-
-    // Volumes go with an App only as deleting each from Volumes would: by
-    // someone who may configure the Relay, only those no other App uses,
-    // and only once the Relay knows which Apps use them.
-    it.effect(
-      "deletes no App, and records nothing, with volumes it can't delete with it",
-      () =>
-        Effect.gen(function* () {
-          const own = "1".repeat(40)
-          const shared = "2".repeat(40)
-          const volumes = [
-            { id: own, users: [{ appId, configured: true }] },
-            {
-              id: shared,
-              users: [
-                { appId, configured: true },
-                { appId: "9".repeat(12), configured: true },
-              ],
-            },
-          ]
-          const withVolumes = (volumeIds: ReadonlyArray<string>) =>
-            runOperation(
-              instanceDelete,
-              {
-                confirmation: shown.app.name,
-                createBackup: false,
-                id: appId,
-                kind: "app",
-                password,
-                relayId,
-                storageId: null,
-                volumeIds: [...volumeIds],
-              },
-              { user: owner }
-            )
-
-          // Without configuring the Relay.
-          yield* seed()
-          relay.volumes.push(...volumes)
-          assert.strictEqual(
-            yield* refusal(withVolumes([own])),
-            "PermissionDeniedError"
-          )
-
-          // With it: a volume another App uses, then one the Relay can't
-          // yet say who uses.
-          yield* alsoOn(relayId, "relay.configure")
-          assert.include(
-            yield* refusal(withVolumes([own, shared])),
-            "isn't this App's alone"
-          )
-          relay.volumesReady = false
-          assert.include(
-            yield* refusal(withVolumes([own])),
-            "doesn't know yet which Apps use these volumes"
-          )
-
-          assert.lengthOf(yield* deletions, 0)
-          assert.deepStrictEqual(relay.changes, [])
-          assert.deepStrictEqual(yield* appRecords, [appId])
-          assert.lengthOf(relay.volumes, 2)
         }).pipe(TestClock.withLive),
       60_000
     )

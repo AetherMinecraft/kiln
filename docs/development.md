@@ -31,8 +31,126 @@ with ordinary `pnpm dev:docker` to disable it again. For a local web process,
 use `VITE_REACT_SCAN=true pnpm --filter web dev`.
 
 Development stacks don't ask you to save their recovery code, which is still on
-Kiln → Info → Security. To work on the reminder itself, start with
+Kiln → Platform admin → Security. To work on the reminder itself, start with
 `VITE_RECOVERY_CODE_REMINDER=true pnpm dev:docker`.
+
+## Measuring a Hearth page load
+
+Open the page directly and reload it with React Scan off. In the browser
+console, inspect the milestones for this document.
+
+```js
+performance
+  .getEntriesByType("measure")
+  .filter(
+    (entry) =>
+      entry.name.startsWith("kiln:page:") && entry.detail.navigation === "hard"
+  )
+  .map((entry) => [entry.name.slice(10), Math.round(entry.duration)])
+```
+
+Each duration starts at navigation. Measure a production build. Vite serves
+modules individually in development, which can dominate the time to reach the
+client entry. A load passes these `kiln:page:` milestones, mostly in this
+order.
+
+| Milestone                      | What happened                                                                                                                                       |
+| ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `scripts_loaded`               | The last script that arrived before Hearth's modules began. It can be the opened route's preloaded code, which doesn't block startup.               |
+| `modules_start`                | The first mark in Hearth’s module graph ran. The span’s `kiln.page.dom_interactive_ms` marks the end of HTML parsing.                               |
+| `client_entry`                 | The client entry started running after its static imports. Subtract `modules_start` for the time spent initializing modules.                        |
+| `router_start`, `router_ready` | TanStack Start began and finished restoring the router and loading the matched route code. Subtract the two for elapsed time.                       |
+| `hydrate_start`                | React began rendering the app to hydrate the document. The gap after `router_ready` is mostly waiting for React's scheduler.                        |
+| `shell_commit`                 | The monitor's layout effect ran when React committed the app shell. Suspended parts of the page may still be hydrating.                             |
+| `hydrated`                     | The first frame callback after the monitor's passive effect ran. The route may still be hydrating.                                                  |
+| `table`                        | The first backup name, empty result or error painted. This can precede client startup.                                                              |
+| `table_commit`                 | React ran the first layout effect for a settled table, including an empty result or error. Paint and input readiness can happen at different times. |
+| `end`                          | The open ended. Its `detail.result` is `ready` when every milestone the page needs was reached, and it carries what the open cost (below).          |
+
+The interval from `hydrate_start` to `shell_commit` includes scheduling time. React hydrates
+in a transition and yields to the browser between slices.
+
+Check the table measure's `detail` before comparing runs.
+
+- `kiln.page.table_source` is `element` for a browser-recorded text paint,
+  `fcp-estimate` for an earlier first contentful paint when the server table's
+  own paint was unavailable, or `frame` for a frame estimate. Browsers without
+  Element Timing only report estimates. Compare like sources.
+- `kiln.page.table_ssr` says the HTML contained a settled table.
+  `kiln.page.table_loading` says a loading state was observed first.
+  `kiln.page.table_result` distinguishes rows, empty results and errors.
+
+The document's Server-Timing header shows loader time and individual
+reads. Parallel reads overlap. A whole App's volumes can arrive after the
+headers are sent, so that read can be missing. Background reconciliation
+and later pages do not delay the first table milestone.
+
+In a sampled document trace, count `Auth.identity` spans to see how often
+Hearth resolves the current user. `Auth.installation` covers setup discovery
+and `Access.pendingInvitations` covers pending scopes. On those spans,
+`kiln.auth.acquire_ms` includes queueing and establishing MySQL connections.
+`kiln.auth.query_ms` measures command round trips through the driver callback.
+The corresponding `_count` attributes count completed operations. Times sum
+across operations and can overlap. The Relay and grant reads use Effect SQL
+and already have their own spans. On sampled Effect SQL reads,
+`kiln.db.acquire_ms` measures time until mysql2 hands over a connection,
+including any queueing or connection setup. It is part of the `db.*` span.
+A query using an existing transaction connection has no new acquisition.
+
+### What an open cost
+
+The `end` measure’s `detail` and the page span describe the frames and
+script responses the browser reported during the open.
+
+- `kiln.page.blocking_ms` sums the browser’s blocking durations for reported
+  long animation frames. This is an estimate of main-thread contention.
+  `kiln.page.long_frames` counts those frames, and
+  `kiln.page.longest_frame_ms` is the longest. Each frame that overlaps
+  the open counts in full. A frame still running at the end is missing, as
+  are any earlier frames the browser did not buffer. These attributes are
+  absent in browsers without Long Animation Frame support.
+- `kiln.page.scripts` counts the JavaScript files that arrived during the
+  open, `kiln.page.scripts_cached` those that came from a cache or the
+  service worker. `kiln.page.script_kb` sums encoded body sizes, including
+  cache hits. `kiln.page.script_transfer_kb` sums reported transfer sizes,
+  including headers. Both use 1024-byte units. The browser buffers only
+  a limited number of resources, so the count can be low in development
+  where Vite loads modules individually.
+- `kiln.page.route_visit` is `first` until this document completes a ready open
+  of the route template and `repeat` thereafter. A full reload resets it.
+- `kiln.page.hidden` says the tab was in the background during the open.
+  Browsers throttle frames there, so leave those opens out of comparisons.
+
+The history behind these holds numbers only, never URLs or script names.
+
+### Measuring a navigation inside Hearth
+
+Client navigations are timed from the click. Filter for
+`entry.detail.navigation === "client"`, and clear the earlier measures with
+`performance.clearMeasures()` between runs.
+
+| Milestone                                | What happened                                                                                                         |
+| ---------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `route_loaded`                           | The router had the route's code and its loaders' data. React renders the route next.                                  |
+| `route`                                  | The first frame after React committed the route. The gap from `route_loaded` includes rendering and frame scheduling. |
+| `identity`, `status`, `content`, `table` | The page's own milestones painted, as on a fresh tab.                                                                 |
+| `end`                                    | The open ended, with its cost.                                                                                        |
+
+To tell the cost of a route's first visit from a repeat, compare opens by
+`kiln.page.route_visit`. A hover preload can move a first visit’s script
+downloads ahead of the click. Compare the route and table milestones separately.
+
+### Sharing directory reads during server rendering
+
+Define `documentRead` once at module scope for an unparameterized read of
+viewer-independent data. Parallel page loaders share its pending work and
+result until the response is ready or the request is aborted. Reads started
+later, including during streaming, run fresh. Treat shared results as
+read-only. Filter permissions and format private fields separately for each
+caller. Keep selected IDs separate from complete directories. For overlapping
+sets of IDs, create a resolver inside the document read (see
+`relay-owners.ts`). Never share mutations or long-lived subscriptions. A failed
+read can be retried within the same page.
 
 ## Access and worktrees
 
@@ -210,12 +328,13 @@ Before pushing, run the same checks as CI:
 pnpm verify
 ```
 
-`pnpm verify` runs the four **Code checks** stages in order and stops on the
-first failure. CI runs those same stages in separate jobs. The command uses
-the box's shared MySQL for Hearth tests, starting it if needed, and never
-silently skips database tests. Tests run as the stack's own user, in databases
-only it can reach, so stacks' runs can't touch each other's data. Two full runs
-at once can still time out on a small box, for lack of CPU.
+`pnpm verify` runs the four **Code checks** stages, Hearth's MySQL suites
+beside the rest, and runs them all even when one fails. It prints one line per
+stage, and the whole output of any that failed; each stage's output is in
+`artifacts/verify/<stage>.log`. The command uses the box's shared MySQL for
+Hearth tests, starting it if needed, and never silently skips database tests.
+Tests run as the stack's own user, in databases only it can reach, so stacks'
+runs can't touch each other's data.
 
 | Command              | Checks                                               |
 | -------------------- | ---------------------------------------------------- |
@@ -233,15 +352,15 @@ database. Validate user-visible changes in the browser.
 
 To use a disposable MySQL outside the dev stack, set `KILN_TEST_MYSQL=1`
 and `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USERNAME`, and `DB_PASSWORD`.
-`DB_NAME` must end in `_test`; the test runner creates per-worker databases.
-CI supplies these variables for its MySQL container, and shares the suites
-between four jobs. Some installations run Hearth on MariaDB, so CI runs the
-suites there too: those under `src/effect`, Hearth's migrations and queries,
-for a pull request, and all of them once it is on `main`. Point these
-variables at a `mariadb:11.8` container to check a query there.
+`DB_NAME` must end in `_test`; the test runner migrates one database and
+copies it for each worker. CI supplies these variables for its containers.
+Some installations run Hearth on MariaDB, so CI runs the suites there too:
+those under `src/effect`, Hearth's migrations and queries, for a pull request,
+and all of them once it is on `main`. Point these variables at a
+`mariadb:11.8` container to check a query there.
 
-The build stage writes to `artifacts/verify/build.log`, then prints the log
-and returns the build's exit status. This avoids Vite+ output-forwarding
+The build stage writes to `artifacts/verify/build-output.log`, then prints the
+log and returns the build's exit status. This avoids Vite+ output-forwarding
 errors on long asset lists. A successful build also requires
 `apps/web/src/routeTree.gen.ts` to match the checked-in version.
 
@@ -276,12 +395,59 @@ pnpm --filter marketing dev
 ```
 
 It serves `http://localhost:3100`. `KILN_HEARTH_URL` (default
-`https://panel.kiln.site`) is where Log in, Sign up, and plan buttons point, and
-`KILN_DOCS_URL` (default `https://docs.kiln.site`) is where docs links point,
-and `KILN_SITE_URL` (default `https://kiln.site`) is the site's own address for
-canonical links and link previews. All three are read when the site serves a
-request, not at build time. `robots.txt`, `sitemap.xml`, and `llms.txt` in
-`apps/marketing/public` name `https://kiln.site` directly.
+`https://panel.kiln.site`) is where Log in, Sign up, and plan buttons point.
+The site serves its own guides at `/docs`. `KILN_SITE_URL` (default
+`https://kiln.site`) sets the canonical origin for pages and Markdown links.
+Both settings are read at request time. Static files in `apps/marketing/public`
+use `https://kiln.site`.
+
+### First load
+
+Pages paint from their own HTML. Keep it that way:
+
+- `vp run marketing#build` renders every page in the sitemaps and works out the
+  styles each part of the site needs for its first paint
+  (`scripts/critical-css.mjs`). `scripts/serve.mjs` puts them in the page and
+  loads the full stylesheet without blocking. The dev server serves the
+  stylesheet as usual, so measure a build:
+  `PORT=3101 node scripts/serve.mjs` in `apps/marketing`.
+- The home page's console is rendered on the server. Its history is a million
+  lines, each worked out from its position when it's drawn or searched, so none
+  are stored, and what it draws has to come out the same on the server and in
+  the browser.
+- Effect and zod can't be in what a page loads as it opens, and
+  `@workspace/contracts` can't be imported from its root. The build fails and
+  names the file that did it (`light-first-load.ts`, and
+  `apps/web/scripts/browser-contracts-by-module.ts`, which Hearth's build uses
+  too). Hearth's components can bring either in.
+- Load what opens on a click, like menus and search, on demand
+  (`src/components/on-demand.tsx`). Anything drawn only in the browser waits for
+  the full stylesheet (`src/lib/styles-ready.ts`).
+
+### Writing guides
+
+When a user-facing feature changes, update its guide and any walkthrough
+in the same PR. Check paths and labels against the rendered Hearth
+components. Watch for redirects and placeholder pages in navigation.
+Verify example flags with `kiln … --help` and Kiln files against the
+current contract.
+
+Add a flat `apps/marketing/content/<slug>.md` file and list it in
+`apps/marketing/src/content/navigation.ts`. Begin with an H1, a blank line,
+a one-line summary and a blank line. Link within the guides as
+`[Add a Relay](/relays)`. The build checks pages and heading fragments,
+highlights code, and indexes sections for search. Keep commands consistent
+with the CLI skill. Use only example values and explain the expected result.
+
+A fenced `walkthrough` block containing the scene name on its own line
+loads a player from `src/components/walkthroughs`. Keep the instructions
+in the article too. Scenes use local values and never need a running Hearth.
+The server strips scene markers from Markdown. Use `/docs.md`,
+`/docs/<slug>.md` or send `Accept: text/markdown`. Plain curl requests
+also get Markdown. `/docs/llms.txt` indexes the guides and `/llms-full.txt`
+combines them.
+
+### Site analytics
 
 Optional Umami tracking uses two runtime environment variables on the marketing
 app (see `.env.marketing.example`):
@@ -294,8 +460,12 @@ KILN_WEB_ANALYTICS_WEBSITE_ID=your-umami-website-id
 Use the full tracker script URL from Umami's website settings, including any
 custom `TRACKER_SCRIPT_NAME`, and that website's ID. Both values are public.
 The script loads with `defer` and Umami tracks client-side page navigations
-automatically. Leaving either variable unset disables tracking; invalid or
-non-HTTP(S) URLs also disable it. No rebuild is needed when changing these
+automatically. It also reports each page's web vitals (`data-performance`),
+which Umami shows under the website's **Performance**, and tags everything with
+the commit the site was built from (`data-tag`), so two releases can be
+compared. A visit that opens on the home page sends a `Console demo ready` event
+with how long the console took to work, as a range like `1-2s`. Leaving either
+variable unset disables tracking; invalid or non-HTTP(S) URLs also disable it. No rebuild is needed when changing these
 variables; restart the marketing app. Umami's database URL and authentication
 secrets belong on the Umami app, not the marketing app.
 

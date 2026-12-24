@@ -1,13 +1,13 @@
 import {
-  appBackupVolumes,
-  type RelayVolumes,
   type ResourceKind,
   type ResourceType,
   scopeType,
   instanceKind,
   instanceNouns,
   resourceTypes,
-} from "@workspace/contracts"
+} from "@workspace/contracts/instance-kind"
+import { appBackupVolumes } from "@workspace/contracts/relay-volumes"
+import type { RelayVolumes } from "@workspace/contracts"
 
 import type { PickerGroup } from "@/components/target-picker"
 
@@ -51,6 +51,7 @@ export function targetPickerGroups({
   groups: ReadonlyArray<{
     /** Members whoever is choosing can't see. */
     hidden: number
+    kind?: "tag"
     id: string
     members: ReadonlyArray<GroupMember>
     name: string
@@ -130,8 +131,8 @@ export function targetPickerGroups({
     rows.push({
       description: unavailable ?? nothing ?? named(keys),
       id: group.id,
-      key: `group:${group.id}`,
-      kind: "group",
+      key: `${group.kind ?? "group"}:${group.id}`,
+      kind: group.kind ?? "group",
       members: unavailable ? [] : keys,
       name: group.name,
       relayId: first.relayId,

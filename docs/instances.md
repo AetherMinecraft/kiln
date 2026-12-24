@@ -67,6 +67,23 @@ deployments are its updates, and its files and its shell are the host's.
 Sharing a console, logs or a file is planned as a foundation feature of
 Kiln's own, replacing the mclo.gs upload game servers have now.
 
+## Reading instance data
+
+- Resolve a single ID in the instance directory. Use `activeRelay(id)` if
+  it must be enabled, otherwise `loadPersistedRelayEffect(id)`.
+- Use `readInstanceInventory` for status, table or detail reads across the
+  web and CLI. Apply the same `selectRelayIds` to metadata and grants.
+  An empty selection returns nothing.
+- For fleet views, use `readRelayDirectory("enabled")` or include paused
+  Relays with `"all"`. Check access before contacting Relays.
+- Scope SQL and Docker reads at the source. Reuse `relayRpc` and the
+  existing [Relay operation plan](relay-operations.md).
+  In `volume-reads.server.ts`, App views omit other users of shared
+  volumes. Always use full inventory for ownership and deletion checks.
+- Start independent reads together after route guards. Stream slow reads
+  with `renderRead` and defer picker data until needed. Measure time to
+  usable rows and CLI completion on populated hosts.
+
 ## What a kind adds
 
 - **Game server**: a console for its output. Its Logs page lists its
@@ -83,6 +100,9 @@ Kiln's own, replacing the mclo.gs upload game servers have now.
   alone has keeps that kind's name.
 - A grant on a Relay reaches every instance on it. A grant on one instance
   stays on it.
+- Creating and configuring an App is always Relay-wide, since an App can
+  reach its Relay's host. Game servers and databases can be granted alone.
+  See [What access covers](access-control.md#what-access-covers).
 - A Relay's own host keeps `relay.*`: its files and its shell are the
   machine's.
 
@@ -168,6 +188,48 @@ instances check, and how one takes an update) is one adapter per kind in
 `apps/web/src/lib/instance-update-kinds.server.ts`. See
 [Instance updates](instance-updates.md).
 
+## Tags
+
+A tag has a stable UUID. Its name is for display and search. Membership
+uses the globally reserved instance ID or a backup UUID. The shared directory
+resolves game servers, Apps, databases, Relays and tunnels. Each operation
+intersects membership with the kinds and permissions it supports. A tunnel
+never expands to its gateways. Access resolves current matches into ordinary
+grants for review. Changes to membership do not rewrite grants. Only platform
+administrators can change membership or bind a tag to a schedule or saved
+variable. Other users see tags on instances they can read. Membership
+confers no permissions. Relay memberships require `relay.read` to view and
+never expand into hosted members for schedules, backups or variable scopes.
+A copy has a new ID and starts untagged.
+
+A new game server, App or database starts with the tags its policies give
+it, whoever creates it: see
+[Tags on creation](security-policies.md#tags-on-creation). Only new instances
+get them, as they're created; existing ones never do. Tunnels get none.
+
+The tag picker says what tagging sets off. Each tag's row shows an icon for
+each kind of effect, such as backups, power, backup retention and shared
+variables, and says how many effects there are, or "Label only". Hovering
+the row, or reaching it with the arrow keys, opens a card with each effect in
+full: the schedules that follow the tag, with their steps and timing in the
+viewer's time zone, a paused one marked so, the backup limits the tag sets
+and the variables it shares, as in "Backs up every day at 2:00 AM" and "Retention
+defaults · 30 backups · 100 GiB · 30 days". Escape closes the card,
+then the picker. The card holds ten rows; with more effects, its last row
+counts the rest. Rows stay two lines, as tall as an instance's.
+
+A picker that knows what it tags shows only the effects that reach it: tag
+schedules reach game servers, Apps and databases; retention reaches game
+servers, databases and backups; shared variables reach Apps. A tag whose
+effects reach none of them says "No effect here". Only administrators, who can
+see schedules, are told; the picker reads it when opened, and schedule, tag,
+retention and variable changes refresh it. A feature that acts on tags adds
+its own kind of effect.
+
+Shared variables scoped to a tag require a matching App at link and deploy
+time. Among eligible reference sources a shared tag ranks after the same
+group and before the same Relay. A saved reference stays pinned to its source.
+
 ## Instance groups
 
 A group keeps instances together: an ID, a name, an icon, and members of any
@@ -228,10 +290,12 @@ A Brick or a person makes one:
   address, so `?group=<id>` lists one group's members. Its + adds an instance
   of the kind filtered to. Checking rows floats their actions over the
   table's foot: power, Add to group, and Remove from group.
-- A group's icon is kept as every instance's is (`kiln_icon`, subject kind
-  `group`, with an empty Relay ID, as a person's picture has) and changed
-  with the same icon editor; without one, a group shows the group icon. Its
-  icon is seen by whoever sees a member and goes with the group.
+- By default a group shows the first readable App with an icon, in order of
+  joining, then the group symbol. The icon editor can follow a specific
+  member or set an image. Both choices use `kiln_icon` with subject kind
+  `group` and an empty Relay ID. A member choice stores only a reference.
+  The icon index uses the automatic choice for viewers who can't read that
+  member. Leaving the group clears the choice, even if the member rejoins.
 - Infrastructure → Groups (`/infra/groups`) lists the groups: each one's
   icon, a count of its members by kind, and who made it (its owner). New
   group makes one from a name and the instances checked for it. A group

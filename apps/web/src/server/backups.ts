@@ -11,6 +11,7 @@ import {
   instanceIdSchema,
 } from "@workspace/contracts"
 
+import { backupLimitFields } from "@/lib/backup-limits"
 import {
   backupRunsQuerySchema,
   type BackupRun,
@@ -33,6 +34,7 @@ import {
   restoreResource,
   syncBackups,
 } from "@/server/backup-operations.server"
+import type { RunningBackup } from "@/server/backup-runs.server"
 import {
   getBackupExportStateHandler,
   getBackupPolicyHandler,
@@ -135,16 +137,9 @@ const backupRestoreInputSchema = z.strictObject({
 // off for the target.
 const backupLimitsInputSchema = z
   .strictObject({
-    quantityLimit: z.number().int().nonnegative().max(1_000_000).nullable(),
+    ...backupLimitFields,
     relayId: relayIdSchema,
-    retentionDays: z.number().int().positive().max(36_500).nullable(),
     scope: z.enum(["platform", "user"]),
-    sizeLimitBytes: z
-      .number()
-      .int()
-      .positive()
-      .max(Number.MAX_SAFE_INTEGER)
-      .nullable(),
     target: backupTargetSchema,
   })
   .refine((input) => input.scope === "platform" || input.quantityLimit !== 0, {
@@ -167,6 +162,7 @@ const backupExportStateInputSchema = backupIdInputSchema.extend({
   format: backupDownloadFormatSchema,
 })
 
+export type BackupRunRequest = z.input<typeof backupRunInputSchema>
 export type BackupExportStateInput = z.infer<
   typeof backupExportStateInputSchema
 >
@@ -202,6 +198,17 @@ export const createBackupRun = createServerFn({ method: "POST" })
       user: await requireEligibleResourceUser(),
     })
   )
+
+// What of a run is being backed up already, to ask before it's backed up
+// again. A read, posted because a run's targets can outgrow a URL.
+export const getRunningBackups = createServerFn({ method: "POST" })
+  .validator(backupRunInputSchema)
+  .handler(async ({ data }): Promise<Array<RunningBackup>> => {
+    const user = await requireEligibleResourceUser()
+    const { getRunningBackupsHandler } =
+      await import("@/server/backup-runs.server")
+    return getRunningBackupsHandler(user, data)
+  })
 
 // Restores whose swap didn't finish, which fence their targets.
 export const getUnfinishedRestores = createServerFn({ method: "GET" }).handler(

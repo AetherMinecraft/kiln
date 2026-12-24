@@ -78,6 +78,10 @@ export const laneKeys = {
   desktop: "relay:desktop",
   /** Downloading the desktop image, which nobody attaching should wait for. */
   desktopImage: "relay:desktop-image",
+  /** The collector that sends logs to the log drain. See log-drain.ts. */
+  logDrain: "relay:log-drain",
+  /** What Hearth has the Relay watch of Kiln. See kiln-watch.ts. */
+  kilnWatch: "relay:kiln-watch",
   /** The installation's settings as the Relay keeps them. */
   settings: "relay:settings",
 } as const

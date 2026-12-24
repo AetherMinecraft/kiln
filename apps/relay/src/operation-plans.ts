@@ -343,10 +343,12 @@ export function transferInstallLocks(rootId: string): Array<LaneLock> {
  * A Tailscale stack's members as saved now, for planning a change to it.
  * The change checks, once it runs, that they're still what it planned for.
  */
-export type TunnelReader = (
-  stackId: string
-) => Promise<
-  ReadonlyArray<{ readonly enabled: boolean; readonly memberId: string }>
+export type TunnelReader = (stackId: string) => Promise<
+  ReadonlyArray<{
+    readonly enabled: boolean
+    readonly memberId: string
+    readonly httpsPort?: number
+  }>
 >
 
 /** Whether a resource is frozen for its deletion. */
@@ -492,6 +494,9 @@ export function controlRequestLocks(
   switch (operation) {
     // Reads, session bookkeeping, and Relay-wide settings that no lane guards.
     case "relay.snapshot":
+    case "relay.kiln-watch.read":
+    case "relay.kiln-watch.test":
+    case "relay.log-drain.read":
     case "relay.tunnel.open":
     case "relay.system.inspect":
     case "relay.update.status":
@@ -505,8 +510,10 @@ export function controlRequestLocks(
     case "tunnel.list":
     case "tunnel.state":
     case "relay.host.read":
+    case "relay.host.filesystem.inspect":
     case "relay.proxy.read":
     case "relay.web.reach":
+    case "relay.uptime.check":
     case "relay.proxy.config.read":
     case "relay.pairing.create":
     case "relay.pairing.list":
@@ -591,6 +598,17 @@ export function controlRequestLocks(
     case "relay.settings.write":
       return [exclusive(laneKeys.settings)]
 
+    // Keeping what Hearth says of the watch, one write of the file at a time.
+    case "relay.kiln-watch.write":
+    case "relay.kiln-watch.hold":
+      return [exclusive(laneKeys.kilnWatch)]
+
+    case "relay.log-drain.write":
+      return [exclusive(laneKeys.logDrain)]
+
+    case "relay.host.filesystem.expand":
+      return [exclusive(laneKeys.allocations)]
+
     // The host holds the run itself, and answers that one is going.
     case "relay.host.packages.update":
       return [exclusive(laneKeys.hostPackages)]
@@ -598,6 +616,7 @@ export function controlRequestLocks(
     // Updates and restarts replace the Relay itself and reserve themselves.
     case "relay.update.apply":
     case "relay.restart":
+    case "relay.restart.wait.end":
     case "relay.host.restart":
     case "relay.host.files.mount":
       return null
@@ -629,6 +648,7 @@ export function controlRequestLocks(
     case "schedule.run":
     case "schedule.remove":
     case "schedule.overview":
+    case "schedule.outcomes":
     // Provisioning only records and claims jobs; the worker takes each new
     // instance's locks for the create itself.
     case "instance.provision.prepare":
@@ -693,9 +713,20 @@ export function controlRequestLocks(
         )
       )
     }
-    // DNS records change nothing of a stack's members.
-    case "tunnel.dns":
-      return instance((id) => instanceReplaceLocks(id), "id")
+    // Serving names also maintains private proxies on the Apps' networks.
+    case "tunnel.dns": {
+      const reference = stringField(payload, "id")
+      if (reference === null) return null
+      return Promise.resolve(resolveInstance(reference)).then(async (id) => {
+        const saved = ((await readTunnel?.(id)) ?? []).filter(
+          (binding) => binding.httpsPort
+        )
+        return [
+          ...instanceReplaceLocks(id),
+          ...tailscaleMemberLocks(saved, saved, isFrozen),
+        ]
+      })
+    }
     // Applying a stack joins and leaves members, and removing one leaves
     // them all, so each waits for those members' power changes, as theirs
     // wait for it. A stack runs as a game server of its own.

@@ -55,10 +55,14 @@ export function kilnContainerOwner(
   if (databaseId) {
     return { component: null, resource: { id: databaseId, type: "database" } }
   }
-  // A tunnel's two containers count with the Relay's own services.
+  // A tunnel's containers count with the Relay's own services.
   if (labels["kiln.tunnel.id"]) {
     return relay(
-      labels["kiln.tunnel.component"] === "dns" ? "CoreDNS" : "Tailscale"
+      labels["kiln.tunnel.component"] === "dns"
+        ? "CoreDNS"
+        : labels["kiln.tunnel.component"] === "https"
+          ? "Private HTTPS"
+          : "Tailscale"
     )
   }
   const serverId = labels[config.serverIdLabel]
@@ -70,6 +74,7 @@ export function kilnContainerOwner(
   }
   const names = relayResourceNames(config)
   if (name === names.traefikContainer) return relay("Traefik")
+  if (name === names.logDrain) return relay("Log drain")
   if (labels["kiln.relay.infrastructure"] === "desktop") return relay("Desktop")
   const role = labels[PLATFORM_ROLE_LABEL]
   if (config.mode === "platform" && role) {

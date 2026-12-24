@@ -50,10 +50,11 @@ import { z } from "zod"
 
 import { Database } from "@/effect/database"
 import { loadedKilnInstallationId } from "@/effect/installation"
-import { promiseEffect } from "@/effect/promise"
+import { promiseEffect, recoverPromise } from "@/effect/promise"
 import { forkAppWorker } from "@/effect/runtime"
 import { databaseTable } from "@/lib/database-config"
 import { kilnInstallScriptUrl, kilnPublicUrl } from "@/lib/environment"
+import { allowsControlDial } from "@/lib/relay-routes"
 import { hearthDialUrl, relayPairingOrigin } from "@/lib/relay-control-endpoint"
 import { relayNameForNewPairing } from "@/lib/relay-names"
 import {
@@ -64,10 +65,11 @@ import {
 import {
   decryptPrivateKey,
   encryptPrivateKey,
-  findPersistedRelayRow,
+  loadPersistedRelayEffect,
   findPersistedRelayRowByFingerprint,
   inspectPersistedRelay,
   listPersistedRelays,
+  loadPersistedRelayByFingerprint,
   pairingResponseSchema,
   persistPairedRelayEffect,
   publicKeyFingerprint,
@@ -177,6 +179,8 @@ interface RelayJoinIntent {
   readonly previousClientId: string | null
   readonly replacesRelayId: string | null
   readonly targetInstallationId: string | null
+  // Missing from a join confirmed before Kiln asked, which means on.
+  readonly uptimeChecks?: boolean
 }
 
 interface ObservedInstallation {
@@ -250,6 +254,7 @@ export interface RelayJoinView {
   readonly intent: {
     readonly installation: "keep" | "use"
     readonly name: string | null
+    readonly uptimeChecks: boolean
   } | null
   // The installation the Relay reported after it paired, when it isn't
   // what was reviewed.
@@ -355,7 +360,11 @@ const joinView = Effect.fn("relayJoin.view")(function* (row: RelayJoinRow) {
     hearthInstallationId: loadedKilnInstallationId(),
     id: row.id,
     intent: intent
-      ? { installation: intent.installation, name: intent.name }
+      ? {
+          installation: intent.installation,
+          name: intent.name,
+          uptimeChecks: intent.uptimeChecks ?? true,
+        }
       : null,
     observedInstallation:
       row.state === "needs_review" ? json(row.observed_installation) : null,
@@ -856,6 +865,7 @@ export const confirmRelayJoinEffect = Effect.fn("relayJoin.confirm")(
     readonly installation: "keep" | "use"
     readonly joinId: string
     readonly name: string | null
+    readonly uptimeChecks: boolean
     readonly userId: string
   }) {
     const database = yield* Database
@@ -903,7 +913,8 @@ export const confirmRelayJoinEffect = Effect.fn("relayJoin.confirm")(
             const intent = json(row.intent)
             if (
               intent?.installation !== input.installation ||
-              intent.name !== name
+              intent.name !== name ||
+              (intent.uptimeChecks ?? true) !== input.uptimeChecks
             ) {
               return yield* Effect.fail(
                 new RelayJoinFailure(
@@ -975,6 +986,7 @@ export const confirmRelayJoinEffect = Effect.fn("relayJoin.confirm")(
             replacesRelayId: existing?.id ?? null,
             targetInstallationId:
               input.installation === "use" ? hearthInstallationId : null,
+            uptimeChecks: input.uptimeChecks,
           }
           yield* transaction
             .execute(
@@ -1257,9 +1269,7 @@ const pairJoinedRelay = Effect.fn("relayJoin.pair")(function* (
     )
   }
   const existing = intent.replacesRelayId
-    ? yield* promiseEffect(() =>
-        findPersistedRelayRow(intent.replacesRelayId ?? "")
-      )
+    ? yield* loadPersistedRelayEffect(intent.replacesRelayId)
     : null
   const name =
     intent.name ??
@@ -1303,6 +1313,7 @@ const pairJoinedRelay = Effect.fn("relayJoin.pair")(function* (
     relayPublicKey: envelope.relayPublicKeyPem,
     // Until the installation choice is applied over the session.
     sendInstallationId: false,
+    uptimeChecks: intent.uptimeChecks,
     useTls: true,
   })
   if (existing) {
@@ -1518,9 +1529,7 @@ const replaceInstallation = Effect.fnUntraced(function* (
   const { relayRpc } = yield* promiseEffect(
     () => import("@/lib/relay-connection")
   )
-  const relay = (yield* promiseEffect(listPersistedRelays)).find(
-    (candidate) => candidate.id === envelope.relayId
-  )
+  const relay = yield* loadPersistedRelayEffect(envelope.relayId)
   if (!relay) return yield* Effect.fail(new Error("The Relay isn't saved"))
   yield* promiseEffect(() =>
     relayRpc(
@@ -1576,9 +1585,7 @@ const relayCall = Effect.fnUntraced(function* (
   const { relayRpc } = yield* promiseEffect(
     () => import("@/lib/relay-connection")
   )
-  const relay = (yield* promiseEffect(listPersistedRelays)).find(
-    (candidate) => candidate.id === relayId
-  )
+  const relay = yield* loadPersistedRelayEffect(relayId)
   if (!relay) return yield* Effect.fail(new Error("The Relay isn't saved"))
   return yield* promiseEffect(() =>
     relayRpc(relay, operation, payload, timeoutMs, subject)
@@ -1695,7 +1702,10 @@ async function relayReachProblem(
   reachChecks.set(joinId, check)
   check.askedAt = now
   if (!check.checking && now - check.checkedAt > REACH_RECHECK_MS) {
-    check.checking = relayReach(envelope).then((problem) => {
+    check.checking = recoverPromise(
+      () => relayReach(envelope),
+      () => "Could not check the Relay address."
+    ).then((problem) => {
       check.problem = problem
       check.checkedAt = Date.now()
       check.checking = null
@@ -1738,7 +1748,12 @@ const joinReach = Effect.fn("relayJoin.reach")(function* (
   return problem
 })
 
-function relayReach(envelope: RelayJoinEnvelope): Promise<string | null> {
+async function relayReach(envelope: RelayJoinEnvelope): Promise<string | null> {
+  // A rejoin can announce a new address. Check the saved direction before
+  // even the preview's reachability probe opens a socket to that address.
+  const saved = await loadPersistedRelayByFingerprint(envelope.relayFingerprint)
+  if (saved && !allowsControlDial(saved, "hearth"))
+    return "This Relay only dials out."
   const origin = relayPairingOrigin({
     browserOrigin: new URL(envelope.browserOrigin),
     caCertificatePem: envelope.caCertificatePem,

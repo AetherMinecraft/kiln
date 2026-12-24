@@ -1,9 +1,12 @@
+import { offerFullView } from "@/lib/route-access"
 import {
   myInvitationsQueryOptions,
   invitationInfrastructureHref,
 } from "@/lib/resource-invitation-query"
-import { Outlet, createFileRoute, redirect } from "@tanstack/react-router"
+import { createFileRoute, redirect } from "@tanstack/react-router"
 
+import { ServerRouteShell } from "@/components/server/server-route-shell"
+import { workspaceLayout } from "@/components/workspace-layout"
 import {
   serverDirectoryQueryOptions,
   serverNavigationQueryOptions,
@@ -71,13 +74,14 @@ export const Route = createFileRoute("/_app/server/$serverId")({
           replace: true,
         })
 
+      offerFullView(context.queryClient)
       throw redirect({ to: "/infra/servers", replace: true })
     }
     const [instance] = workspace.snapshot.instances
     if (!instance) throw redirect({ to: "/infra/servers", replace: true })
     return { ...openedServer(instance), serverVerified: true }
   },
-  component: Outlet,
+  component: workspaceLayout(ServerRouteShell),
 })
 
 function openedServer(

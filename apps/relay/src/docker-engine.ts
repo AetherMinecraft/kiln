@@ -11,8 +11,8 @@
  * Execs that stream stdio (database clients, backups, terminals) run over
  * connections Docker upgrades, as `docker exec` does.
  *
- * Pulls read registry credentials from the Docker config file (see
- * `./registry-auth.js`).
+ * Pulls take registry credentials from their caller, or else from the Docker
+ * config file (see `./registry-auth.js`).
  *
  * Containers Relay creates are described in its own terms (see
  * `./docker-container-spec.js`).
@@ -23,9 +23,12 @@
 import { Agent, type IncomingHttpHeaders, request } from "node:http"
 import { type Duplex, PassThrough, type Readable, Writable } from "node:stream"
 import { StringDecoder } from "node:string_decoder"
-import { Bytes, Effect, Predicate, Result, Stream } from "effect"
+import { Bytes, Clock, Effect, Predicate, Result, Stream } from "effect"
 import { Tar } from "effect/encoding"
 
+import type { RegistryLogin } from "@workspace/contracts"
+
+import { withLogLimit } from "./container-logs.js"
 import {
   normalizedReference,
   parseImageReference,
@@ -57,6 +60,9 @@ export interface DockerContainerSummary {
   readonly Image: string
   readonly ImageID?: string
   readonly Labels: Readonly<Record<string, string>> | null
+  readonly NetworkSettings?: {
+    readonly Networks?: Readonly<Record<string, unknown>> | null
+  } | null
   readonly Names: ReadonlyArray<string>
   readonly Ports: ReadonlyArray<{
     readonly IP?: string
@@ -65,6 +71,8 @@ export interface DockerContainerSummary {
     readonly Type: string
   }> | null
   readonly State: string
+  /** As `docker ps` says it: `Up 5 minutes (healthy)`, `Exited (1) …`. */
+  readonly Status?: string
   readonly Mounts?: ReadonlyArray<DockerMount>
 }
 
@@ -144,6 +152,9 @@ export interface DockerContainerInspect {
 }
 
 export interface DockerNetwork {
+  readonly IPAM?: {
+    readonly Config?: ReadonlyArray<{ readonly Subnet?: string }> | null
+  }
   readonly Containers?: Readonly<
     Record<string, { readonly IPv4Address?: string; readonly Name: string }>
   > | null
@@ -227,6 +238,11 @@ interface Exchange {
 }
 
 export class DockerEngine {
+  #loggingDriver: {
+    readonly name: string | undefined
+    readonly until: number
+  } | null = null
+
   constructor(readonly socketPath: string) {}
 
   version(): Effect.Effect<
@@ -246,9 +262,15 @@ export class DockerEngine {
       readonly Architecture?: string
       readonly CgroupDriver?: string
       readonly CgroupVersion?: string
+      readonly DefaultAddressPools?: ReadonlyArray<{
+        readonly Base: string
+        readonly Size: number
+      }> | null
       readonly DockerRootDir?: string
       readonly KernelVersion?: string
       readonly Labels?: ReadonlyArray<string> | null
+      // How the daemon keeps a container's output unless it's told.
+      readonly LoggingDriver?: string
       // The host's memory in bytes and its CPUs, or its VM's under Docker
       // Desktop and the like.
       readonly MemTotal?: number
@@ -310,15 +332,38 @@ export class DockerEngine {
     ).pipe(Effect.map((containers) => containers.flat()))
   }
 
+  /** Its logs are kept to the installation's limit; see container-logs.ts. */
   createContainer(
     name: string,
     body: unknown
   ): Effect.Effect<{ readonly Id: string }, DockerEngineError> {
-    return this.#json({
-      body,
-      method: "POST",
-      path: `/containers/create${query({ name: name || undefined })}`,
-      timeout: 60_000,
+    return this.loggingDriver().pipe(
+      // What a daemon that can't say makes of the container is its own.
+      Effect.orElseSucceed(() => undefined),
+      Effect.flatMap((driver) =>
+        this.#json<{ readonly Id: string }>({
+          body: withLogLimit(body, driver),
+          method: "POST",
+          path: `/containers/create${query({ name: name || undefined })}`,
+          timeout: 60_000,
+        })
+      )
+    )
+  }
+
+  /**
+   * The daemon's own logging driver. It changes only with the daemon's
+   * configuration, so it's asked at most once a minute.
+   */
+  loggingDriver(): Effect.Effect<string | undefined, DockerEngineError> {
+    return Effect.gen({ self: this }, function* () {
+      const now = yield* Clock.currentTimeMillis
+      if (this.#loggingDriver && now < this.#loggingDriver.until) {
+        return this.#loggingDriver.name
+      }
+      const { LoggingDriver: name } = yield* this.info({ timeout: 10_000 })
+      this.#loggingDriver = { name, until: now + 60_000 }
+      return name
     })
   }
 
@@ -405,11 +450,11 @@ export class DockerEngine {
   /** Fails when the container is not running, as `docker kill`. */
   killContainer(
     reference: string,
-    options: { readonly timeout?: number } = {}
+    options: { readonly signal?: string; readonly timeout?: number } = {}
   ): Effect.Effect<void, DockerEngineError> {
     return this.#empty({
       method: "POST",
-      path: `/containers/${segment(reference)}/kill`,
+      path: `/containers/${segment(reference)}/kill${query({ signal: options.signal })}`,
       timeout: options.timeout,
     })
   }
@@ -1157,6 +1202,8 @@ export class DockerEngine {
   ): Effect.Effect<ReadonlyArray<DockerNetwork>, DockerEngineError> {
     return this.#json({
       method: "GET",
+      // Thousands of bridges with labels can exceed the usual 4 MiB.
+      maxBytes: 32 * 1024 * 1024,
       path: `/networks${query({
         filters: options.filters && JSON.stringify(options.filters),
       })}`,
@@ -1352,13 +1399,14 @@ export class DockerEngine {
 
   /**
    * Pulls an image, as `docker pull`, with credentials for its registry from
-   * the Docker config file (see `./registry-auth.js`). Each progress
+   * `logins`, or else the Docker config file (`./registry-auth.js`). Each progress
    * message goes to `onLine` the way the CLI printed it without a terminal,
    * ending with the image's full reference.
    */
   pullImage(
     image: string,
     options: {
+      readonly logins?: ReadonlyArray<RegistryLogin> | undefined
       readonly onLine?: (line: string) => void
       readonly timeout?: number
     } = {}
@@ -1373,7 +1421,7 @@ export class DockerEngine {
             reason: cause instanceof Error ? cause.message : String(cause),
           }),
       })
-      const auth = yield* registryAuthHeader(reference)
+      const auth = yield* registryAuthHeader(reference, options.logins)
       const progress = progressReader(options.onLine)
       yield* this.#exchange({
         ...(auth && { headers: { "X-Registry-Auth": auth } }),
@@ -1402,7 +1450,10 @@ export class DockerEngine {
    * the daemon reads it from the registry with the same credentials a pull
    * sends. Docker Hub doesn't count this against its pull limits.
    */
-  distributionDigest(image: string): Effect.Effect<string, DockerEngineError> {
+  distributionDigest(
+    image: string,
+    logins?: ReadonlyArray<RegistryLogin>
+  ): Effect.Effect<string, DockerEngineError> {
     const operation = "GET /distribution/{name}/json"
     return Effect.gen({ self: this }, function* () {
       const reference = yield* Effect.try({
@@ -1414,7 +1465,7 @@ export class DockerEngine {
             reason: cause instanceof Error ? cause.message : String(cause),
           }),
       })
-      const auth = yield* registryAuthHeader(reference)
+      const auth = yield* registryAuthHeader(reference, logins)
       const answer = yield* this.#json<{
         Descriptor?: { digest?: unknown }
       } | null>({

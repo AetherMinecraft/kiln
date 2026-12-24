@@ -1,3 +1,4 @@
+import { TagButton, useTagSearch } from "@/components/tags"
 import { RelayKindIcon } from "@/components/instance-kind-icon"
 import {
   PendingInvitationCard,
@@ -9,7 +10,6 @@ import {
 } from "@/components/pending-resource-invitations"
 import { HistoryDialog } from "@/components/configuration-history"
 import * as React from "react"
-import { useLiveSuspenseQuery } from "@tanstack/react-db"
 import {
   useMutation,
   useQuery,
@@ -68,7 +68,7 @@ import {
   relayConnectionSettingsSchema,
   relayNameSchema,
   relayProxySettingsSchema,
-} from "@workspace/contracts"
+} from "@workspace/contracts/relay-settings"
 
 import {
   AddRelayDialog,
@@ -76,12 +76,15 @@ import {
   Field,
 } from "@/components/relay/add-relay-dialog"
 import {
+  RelayUptimePoolToggle,
+  RelayUptimeToggle,
+} from "@/components/relay/relay-uptime-toggle"
+import {
   RelayDeleteButton,
   RelayPauseButton,
   RelayPauseDialog,
   RemoveRelayDialog,
   invalidateRelayRuntimeQueries,
-  messageFrom,
   showRelayError,
   updateRelayCache,
   useRelayPauseToggle,
@@ -103,7 +106,7 @@ import {
   DataTableTextCell,
   useRowMenuDialogs,
   dataTableRowLinkClassName,
-  dataTableRowMenuTriggerClassName,
+  dataTableSharedMenuTriggerClassName,
   dataTablePhoneDetailCellClassName,
   dataTablePhoneDetailWidth,
 } from "@/components/data-table"
@@ -116,6 +119,8 @@ import { IdentityName } from "@/components/identity-name"
 import { InstanceCard, InstanceStatus } from "@/components/instance-card"
 import { statusColumnWidth } from "@/components/instance-name-presentation"
 import { UserIdentity } from "@/components/user-identity"
+import { messageFrom } from "@/lib/error-message"
+import { useLiveSuspenseQuery } from "@/lib/db"
 import { relaysCollectionOptions } from "@/lib/collections/relays"
 import { canAccessRelayPermission } from "@/lib/navigation-destinations"
 import { relayAddress } from "@/lib/relay-route"
@@ -186,12 +191,13 @@ const relayTableSearchFields = [
 ] as const
 
 interface RelayEditView {
-  controlDial: "hearth" | "relay"
   enabled: boolean
   hostname: string
   id: string
   name: string
   port: number
+  uptimeChecks: boolean
+  uptimePool: boolean
   useTls: boolean
 }
 
@@ -363,12 +369,13 @@ const RelayDialogHost = React.memo(function RelayDialogHost({
       const relay = relays.find((item) => item.id === state.relayId)
       return relay
         ? {
-            controlDial: relay.controlDial,
             enabled: relay.enabled,
             hostname: relay.hostname,
             id: relay.id,
             name: relay.name,
             port: relay.port,
+            uptimeChecks: relay.uptimeChecks,
+            uptimePool: relay.uptimePool,
             useTls: relay.useTls,
           }
         : null
@@ -501,11 +508,12 @@ function RelayTable({
       ),
     [visibleSource.rows]
   )
+  const tagNames = useTagSearch()
   const [initialTableState] = React.useState(() => ({
     sorting: [{ desc: false, id: "relay" }],
   }))
-  const definition = React.useMemo(() => {
-    const columns = relayTableColumnHelper.columns([
+  const columns = React.useMemo(() => {
+    return relayTableColumnHelper.columns([
       relayTableColumnHelper.accessor((relay) => relay.instanceStatus, {
         id: "status",
         header: () => <span className="sr-only sm:not-sr-only">Status</span>,
@@ -562,7 +570,11 @@ function RelayTable({
                 <InstanceCard
                   state={relay.instanceState}
                   className="min-w-0 flex-1"
-                  instance={{ id: relay.id, kind: "relay", relayId: relay.id }}
+                  instance={{
+                    id: relay.id,
+                    kind: "relay",
+                    relayId: relay.id,
+                  }}
                   meta={
                     <span title={relay.id}>
                       {relay.nodeArch ?? "unknown"} <span aria-hidden>•</span>{" "}
@@ -649,7 +661,7 @@ function RelayTable({
           <RelayActions relay={row.original} onEdit={onEdit} />
         ),
         meta: dataTableColumnMeta(
-          { width: { base: "3rem", md: "10rem" } },
+          { width: { base: "5.5rem", md: "12.25rem" } },
           {
             cellClassName: "relative z-10 px-0 md:px-3",
             headerClassName: "px-1 md:px-3",
@@ -657,15 +669,22 @@ function RelayTable({
         ),
       }),
     ])
+  }, [onEdit])
+  const definition = React.useMemo(() => {
     return defineDataTable({
       ariaLabel: "Relays",
       columns,
       getRowId: relayRowKey,
       model: { initialState: initialTableState },
-      search: { fields: relayTableSearchFields },
+      search: {
+        fields: [
+          ...relayTableSearchFields,
+          (row: RelayTableItem) => tagNames(row.id),
+        ],
+      },
       virtualization: true,
     })
-  }, [initialTableState, onEdit])
+  }, [initialTableState, tagNames, columns])
 
   return (
     <DataTable
@@ -720,6 +739,7 @@ const RelayActions = React.memo(function RelayActions({
 
   return (
     <DataTableActionGroup>
+      <TagButton compact subjects={[{ id: relay.id, kind: "relay" }]} />
       <DataTableInlineActions>
         <RelayEditButton relay={relay} onEdit={onEdit} />
         <RelayPauseButton
@@ -736,7 +756,7 @@ const RelayActions = React.memo(function RelayActions({
             type="button"
             size="icon-sm"
             variant="ghost"
-            className={dataTableRowMenuTriggerClassName}
+            className={dataTableSharedMenuTriggerClassName}
             aria-label={`More actions for ${relay.name}`}
           >
             <EllipsisVertical />
@@ -936,6 +956,17 @@ export function EditRelayDialog({
   const queryClient = useQueryClient()
   const [pending, setPending] = React.useState(false)
   const [feedback, setFeedback] = React.useState<string | null>(null)
+  // Null until it's changed here: someone else can change it meanwhile, which
+  // saving the rest mustn't undo.
+  const [checksEdit, setChecksEdit] = React.useState<boolean | null>(null)
+  const [poolEdit, setPoolEdit] = React.useState<boolean | null>(null)
+  const uptimeChecks = checksEdit ?? relay.uptimeChecks
+  const uptimePool = poolEdit ?? relay.uptimePool
+  const { data: canPoolUptime = false } = useQuery({
+    ...relaysQueryOptions(),
+    select: (relays) =>
+      relays.find(({ id }) => id === relay.id)?.canPoolUptime ?? false,
+  })
   const updateConnection = useMutation({
     mutationFn: updateRelay,
     onSuccess: async (updatedRelay) => {
@@ -981,21 +1012,15 @@ export function EditRelayDialog({
       )
       return
     }
-    const proxy = relay.enabled
-      ? queryClient.getQueryData(relayProxyQueryOptions(relay.id).queryKey)
-      : undefined
-    if (relay.enabled && !proxy) {
-      setFeedback("Proxy configuration is still loading. Try again shortly.")
-      return
-    }
-    const parsedProxy =
-      relay.enabled && proxy
-        ? relayProxySettingsSchema.safeParse({
-            acmeEmail: String(form.get("acmeEmail") ?? "").trim() || null,
-            mode: relayProxyMode(form.get("mode")),
-            traefikImage: form.get("traefikImage"),
-          })
-        : null
+    // Not there while the Relay is paused or can't be asked, when the rest can
+    // still be changed.
+    const parsedProxy = form.has("traefikImage")
+      ? relayProxySettingsSchema.safeParse({
+          acmeEmail: String(form.get("acmeEmail") ?? "").trim() || null,
+          mode: relayProxyMode(form.get("mode")),
+          traefikImage: form.get("traefikImage"),
+        })
+      : null
     if (parsedProxy && !parsedProxy.success) {
       setFeedback(
         parsedProxy.error.issues[0]?.message ?? "Enter valid proxy settings"
@@ -1014,10 +1039,12 @@ export function EditRelayDialog({
           }
           await updateConnection.mutateAsync({
             data: {
-              controlDial:
-                form.get("controlDial") === "hearth" ? "hearth" : "relay",
               id: relay.id,
               ...parsedConnection.data,
+              ...(uptimeChecks !== relay.uptimeChecks && { uptimeChecks }),
+              // Turning its checks off ends the sharing too.
+              ...(uptimeChecks &&
+                uptimePool !== relay.uptimePool && { uptimePool }),
             },
           })
           if (parsedProxy?.success) {
@@ -1105,31 +1132,24 @@ export function EditRelayDialog({
             </Field>
           </div>
 
-          <Field
-            label="Who connects"
-            htmlFor={`relay-control-dial-${relay.id}`}
-          >
-            <Select name="controlDial" defaultValue={relay.controlDial}>
-              <SelectTrigger
-                id={`relay-control-dial-${relay.id}`}
-                className="type-control-sm h-8 w-full"
-              >
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="relay">
-                  The Relay connects to Hearth
-                </SelectItem>
-                <SelectItem value="hearth">
-                  Hearth connects to the Relay
-                </SelectItem>
-              </SelectContent>
-            </Select>
-          </Field>
-
           <div className="border-t border-border/70 pt-4">
             <p className="type-technical-label mb-3 text-primary-ink">Proxy</p>
             <RelayProxyFields relayEnabled={relay.enabled} relayId={relay.id} />
+          </div>
+
+          <div className="space-y-2">
+            <RelayUptimeToggle
+              checked={uptimeChecks}
+              disabled={pending}
+              onChange={setChecksEdit}
+            />
+            {canPoolUptime ? (
+              <RelayUptimePoolToggle
+                checked={uptimeChecks && uptimePool}
+                disabled={pending || !uptimeChecks}
+                onChange={setPoolEdit}
+              />
+            ) : null}
           </div>
 
           {feedback ? <DialogFeedback message={feedback} /> : null}
@@ -1253,15 +1273,13 @@ const RelayEditSubmitButton = React.memo(function RelayEditSubmitButton({
   const proxy = useQuery({
     ...relayProxyQueryOptions(relayId),
     enabled: relayEnabled,
-    notifyOnChangeProps: ["data", "error", "isPending"],
+    notifyOnChangeProps: ["isPending"],
   })
 
   return (
     <Button
       type="submit"
-      disabled={
-        pending || (relayEnabled && (proxy.isPending || Boolean(proxy.error)))
-      }
+      disabled={pending || (relayEnabled && proxy.isPending)}
     >
       {pending ? <LoaderCircle className="animate-spin" /> : <Check />}
       Save changes

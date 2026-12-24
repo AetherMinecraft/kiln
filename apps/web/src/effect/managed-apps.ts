@@ -1,3 +1,5 @@
+import type { InstalledLink, EnvironmentEdits } from "@/lib/shared-values"
+import { reconcileLinks } from "@/effect/value-links"
 import type { RowDataPacket } from "mysql2/promise"
 import { Cause, Clock, Effect, Predicate } from "effect"
 
@@ -17,6 +19,7 @@ import {
   databaseIdSchema,
   instanceIdSchema,
   defaultAppConfig,
+  sameHealthCheck,
 } from "@workspace/contracts"
 import { z } from "zod"
 
@@ -29,6 +32,7 @@ import {
   StateConflictError,
 } from "@/effect/errors"
 import { removeIconsEffect } from "@/effect/icons"
+import { pickRegistryLogins } from "@/effect/registry-logins"
 import { invalidateScheduleDeploymentsEffect } from "@/effect/schedule-invalidation"
 import {
   configuredVolumeIds,
@@ -91,6 +95,9 @@ interface AppConfigRow extends AppRow {
  * keeps it.
  */
 export const appKilnFileSchema = z.strictObject({
+  // Permission to read a database field outlives individual environment
+  // names. A followed repository cannot add a new credential by itself.
+  databaseFields: z.record(databaseIdSchema, z.array(z.string())).optional(),
   /** Empty until a deployment has read it. */
   commit: z.string().max(64),
   /**
@@ -130,6 +137,7 @@ const APP_BRICK_PURPOSE = "kiln-app-brick"
  * owner's.
  */
 export const appBrickRecordSchema = z.strictObject({
+  id: z.string().optional(),
   /** Its answers, a secret Kiln made among them. A group's are the group's. */
   answers: z.record(z.string(), brickInputValueSchema).default({}),
   /**
@@ -208,6 +216,16 @@ export const listAppBrickSourcesEffect = Effect.fn("apps.brickSources")(
   }
 )
 
+/** The same, with the App each is for. */
+export const listAppsWithBrickSourceEffect = Effect.fn("apps.withBrickSource")(
+  function* () {
+    return (yield* installedAppBricks()).map(({ brick, row }) => ({
+      appId: row.app_id,
+      source: brick.source,
+    }))
+  }
+)
+
 const installedAppBricks = Effect.fnUntraced(function* () {
   const database = yield* Database
   const rows = yield* database.queryRows<AppBrickRow>(
@@ -272,12 +290,15 @@ export const createAppRecordEffect = Effect.fn("apps.create")(
      */
     deploys?: Pick<AppConfig, "sourceType"> &
       Partial<Omit<AppConfig, "environment" | "mounts" | "sourceType">>
+    installedLinks?: ReadonlyArray<InstalledLink> | undefined
     environment?: string
     /** The Kiln file it follows, when it follows one. */
     kilnFile?: AppKilnFile
     /** What it mounts from the start: the volumes its Brick keeps. */
     mounts?: AppConfig["mounts"]
     name: string
+    /** The saved registry logins it pulls its images with, by ID. */
+    registryLogins?: ReadonlyArray<string> | undefined
     relayId: string
     /** How its Relay is told who made it (`relaySubject`). */
     subject?: string | undefined
@@ -358,7 +379,33 @@ export const createAppRecordEffect = Effect.fn("apps.create")(
           )
         )
       : insert
-    yield* create.pipe(Effect.tapError(() => unkept))
+    const links = input.installedLinks
+    const picked = input.registryLogins
+    const save =
+      links?.length || picked?.length
+        ? database.transaction("app_create_links", (tx) =>
+            create.pipe(
+              Effect.andThen(
+                links?.length
+                  ? reconcileLinks(
+                      tx,
+                      input.appId,
+                      "",
+                      config.environment,
+                      links
+                    )
+                  : Effect.void
+              ),
+              Effect.andThen(
+                picked?.length
+                  ? pickRegistryLogins(tx, input.relayId, input.appId, picked)
+                  : Effect.void
+              ),
+              Effect.asVoid
+            )
+          )
+        : Effect.asVoid(create)
+    yield* save.pipe(Effect.tapError(() => unkept))
   }
 )
 
@@ -490,7 +537,10 @@ export const updateAppConfigEffect = <E = never, R = never>(
    * saved, holding the App's row: a check of the saved and the new config,
    * or a volume it mounts made. Failing, nothing is saved.
    */
-  settle?: (saved: AppConfig, next: AppConfig) => Effect.Effect<void, E, R>
+  settle?: (saved: AppConfig, next: AppConfig) => Effect.Effect<void, E, R>,
+  environmentEdits?: EnvironmentEdits,
+  /** The registry logins it's to use from now on, saved with it or not at all. */
+  registryLogins?: ReadonlyArray<string>
 ) =>
   changeAppEffect(
     relayId,
@@ -521,7 +571,29 @@ export const updateAppConfigEffect = <E = never, R = never>(
           })
         )
       }
-      const changed: AppChange = { brick, config: next }
+      if (environmentEdits) {
+        const heldNames = new Set([
+          ...(brick?.environment ?? []),
+          ...(kilnFile?.environment ?? []),
+        ])
+        if (
+          [...environmentEdits.release, ...environmentEdits.approve].some(
+            (edit) => heldNames.has(edit.name)
+          )
+        )
+          return Effect.fail(
+            new StateConflictError({
+              message:
+                "This environment variable is managed by the App’s recipe.",
+            })
+          )
+      }
+      const changed: AppChange = {
+        brick,
+        config: next,
+        environmentEdits,
+        registryLogins,
+      }
       return settle
         ? settle(config, next).pipe(Effect.as(changed))
         : Effect.succeed(changed)
@@ -555,7 +627,7 @@ export function heldByAppBrick(
     if (next.dockerfile !== saved.dockerfile) return "Its Dockerfile"
   }
   if (next.command !== saved.command) return "Its start command"
-  if (next.healthcheck?.command !== saved.healthcheck?.command) {
+  if (!sameHealthCheck(next.healthcheck, saved.healthcheck)) {
     return "Its health check"
   }
   if (next.mounts !== saved.mounts) {
@@ -594,7 +666,11 @@ export interface AppFollowing {
 
 /** A change to one: a Kiln file it leaves out stays as it was. */
 export type AppChange = Omit<AppFollowing, "kilnFile"> & {
+  installedLinks?: ReadonlyArray<InstalledLink>
+  environmentEdits?: EnvironmentEdits | undefined
   kilnFile?: AppKilnFile | null
+  /** The registry logins it's to use, by ID; those it uses when left out. */
+  registryLogins?: ReadonlyArray<string> | undefined
 }
 
 /**
@@ -645,15 +721,39 @@ export const changeAppEffect = Effect.fn("apps.change")(function* <E, R>(
         const { databaseIds, peers, ...previous } =
           yield* decryptStoredConfig(row)
         const followed = yield* readAppKilnFile(row)
+        const previousBrick = yield* decryptBrick(row)
         const {
           brick,
           config,
+          installedLinks,
+          environmentEdits,
           kilnFile = followed,
+          registryLogins,
         } = yield* change({
-          brick: yield* decryptBrick(row),
+          brick: previousBrick,
           config: previous,
           kilnFile: followed,
         })
+        if (
+          previous.environment !== config.environment ||
+          installedLinks ||
+          environmentEdits
+        ) {
+          yield* reconcileLinks(
+            transaction,
+            appId,
+            previous.environment,
+            config.environment,
+            installedLinks,
+            installedLinks
+              ? (followed?.environment ?? previousBrick?.environment)
+              : [],
+            environmentEdits
+          )
+        }
+        if (registryLogins) {
+          yield* pickRegistryLogins(transaction, relayId, appId, registryLogins)
+        }
         const kept = yield* kilnFileText(kilnFile)
         const before = configuredVolumeIds(previous)
         const after = configuredVolumeIds(config)
@@ -948,6 +1048,18 @@ export const deleteAppRecordEffect = Effect.fn("apps.delete")(function* (
           )
         }
       }
+      yield* tx.execute(
+        `DELETE FROM ${databaseTable("shared_variable")} WHERE scope_kind='app' AND scope_id=? AND EXISTS (SELECT 1 FROM ${databaseTable("app")} WHERE app_id=? AND relay_id=?)`,
+        [appId, appId, relayId]
+      )
+      yield* tx.execute(
+        `DELETE FROM ${databaseTable("value_link")} WHERE app_id=? AND EXISTS (SELECT 1 FROM ${databaseTable("app")} WHERE app_id=? AND relay_id=?)`,
+        [appId, appId, relayId]
+      )
+      yield* tx.execute(
+        `DELETE FROM ${databaseTable("app_registry_login")} WHERE app_id=? AND EXISTS (SELECT 1 FROM ${databaseTable("app")} WHERE app_id=? AND relay_id=?)`,
+        [appId, appId, relayId]
+      )
       yield* tx.execute(
         `DELETE FROM ${databaseTable("app")} WHERE relay_id = ? AND app_id = ?`,
         [relayId, appId]

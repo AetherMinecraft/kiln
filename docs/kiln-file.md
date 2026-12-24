@@ -18,12 +18,22 @@ The format is defined in
 
 ```yaml
 format: kiln.file/v1
+alias: shop
 build: { type: dockerfile, path: Dockerfile }
 command: npm start
 healthcheck: { command: wget -qO- localhost:3000/health }
+databases:
+  main: { brick: mysql, alias: shop-db, inputs: { version: "8.4" } }
 environment:
   LOG_LEVEL: info
   WORKERS: 4
+  APP_URL: "{{ self.url }}"
+  DB_HOST: "{{ main.host }}"
+  DB_PORT: "{{ main.port }}"
+  DB_NAME: "{{ main.database }}"
+  DB_USER: "{{ main.username }}"
+  DB_PASS: "{{ main.password }}"
+  API_KEY: "{{ var.API_KEY }}"
 ports:
   - { containerPort: 2525, hostPort: 25 }
 mounts:
@@ -32,15 +42,6 @@ mounts:
   - { path: /etc/app/flags, content: "beta=true\n" }
   - { path: /var/run/docker.sock, host: /var/run/docker.sock, readOnly: true }
 limits: { memory: 1G, cpu: 2 }
-databases:
-  main: { brick: mysql, inputs: { version: "8.4" } }
-connect:
-  main:
-    DB_HOST: "{{ host }}"
-    DB_PORT: "{{ port }}"
-    DB_NAME: "{{ name }}"
-    DB_USER: "{{ username }}"
-    DB_PASS: "{{ password }}"
 routes:
   - hostname: acme.com
     targetPort: 3000
@@ -48,6 +49,13 @@ routes:
     proxied: true
     primary: true
 ```
+
+Give the App and its database recognizable [aliases](shared-variables.md#instance-aliases)
+such as `shop` and `shop-db`. Within this file, reference the database by
+its key `main`. Kiln fills in `DB_PASS` from the selected database and
+`APP_URL` from the primary route. Choose a saved variable for `API_KEY`
+during setup or pass `--shared-variable API_KEY=<variable-id>` to
+`kiln apps create`. The secret stays out of the repository.
 
 ## What it sets
 
@@ -61,25 +69,97 @@ nothing else: a part it leaves out is its owner's, to set in Hearth.
 
 | Part          | The setting in Hearth                |                                           |
 | ------------- | ------------------------------------ | ----------------------------------------- |
+| `tags`        | Tags for the App at creation        | A list of names, as on each database     |
+| `alias`       | Suggested alias for the new App      | Override with `--alias` at creation       |
 | `build`       | The source's build file              | `type`: `dockerfile` or `compose`; `path` |
 | `command`     | Start command                        | For a Dockerfile                          |
-| `healthcheck` | Health check                         | `{ command }`, for a Dockerfile           |
-| `environment` | Variables, a name to a value         | Other variables are its owner's           |
+| `healthcheck` | Health check                         | For a Dockerfile: see [Health](health.md) |
+| `environment` | A mapping or a block of `.env` text  | Other variables are its owner's           |
 | `ports`       | Published ports                      | For a Dockerfile                          |
 | `mounts`      | Volumes, files and paths on the node | See below                                 |
 | `limits`      | Memory and CPU                       | See below                                 |
 | `routes`      | Web routes                           | See below                                 |
 | `databases`   | Databases it is connected to         | See below                                 |
-| `connect`     | Variables for reaching each database | See below                                 |
+| `connect`     | Database templates in existing files | Prefer references in `environment`        |
+
+Platform administrators can add `tags: [production, nightly]` to the App
+or a `databases.<key>` entry. Each list accepts up to 64 names, each 1–48
+characters long. Kiln creates missing tags and reuses names regardless of
+case. A database selected for reuse keeps its tags unchanged. A new one also
+gets its Brick’s default tags. Like `alias`, these are setup values. Later
+commits leave tags alone, so a repository push cannot enroll an instance
+in a schedule or grant a variable scope.
 
 A Compose file says how each of its services starts, is checked and is
 published, as Hearth's pages leave those to it, so a file that builds one
-is refused `command`, `healthcheck` and `ports`.
+is refused `command`, `healthcheck` and `ports`. A service's
+[health check](health.md) can still be replaced in Hearth.
 
-A Kiln file never holds a secret. A secret is a variable its owner sets in
-Hearth, which the file leaves alone because it doesn't name it, or one
-Kiln fills in for it, as a database's password. A file sets 1,024
-variables at most, its `connect` ones among them.
+Use references for credentials, shared settings and values that can change
+between deployments. Keep literal secrets in Hearth. A file can set up to
+1,024 variables, including database variables. Each variable can appear
+only once. A reference occupies the entire value and expands once. Quote
+it in a YAML mapping or use it directly in a block of `.env` text.
+
+### Using the Developer view
+
+Copy the lines from **Environment → Developer** into a YAML block. Keep
+literal secrets out of the repository.
+
+```yaml
+format: kiln.file/v1
+alias: stats
+build: { type: dockerfile, path: Dockerfile }
+databases:
+  main: { brick: mysql, alias: pinewood-mysql }
+environment: |
+  LOG_LEVEL=info
+  INSTANCE={{ self.id }}
+  PROXY={{ velocity.host }}
+  DB_HOST={{ main.host }}
+  DB_PORT={{ main.port }}
+  DB_PASS={{ main.password }}
+  NETWORK_NAME={{ var.NETWORK_NAME }}
+```
+
+During setup, select an existing database for `main` or let Kiln create
+one. The App keeps that choice by instance ID. A new database gets the
+alias `pinewood-mysql` and the App defaults to `stats`. Other Apps can
+use `{{ pinewood-mysql.host }}` once their owners approve the source.
+
+`velocity.host` asks for an existing instance. Choose it in Hearth during
+initialization or setup. Following the repository keeps that ID and checks
+the App owner's access at deploy time. A new field on an existing source
+needs approval before deployment, even when the alias has a single match.
+See [Built-in references](shared-variables.md#built-in-references) for
+the available fields.
+With `kiln apps create`, use `--bind PROXY=velocity.host@a1b2c3d4e5f6`
+and `--shared-variable NETWORK_NAME=<variable-id>` to supply these choices.
+Repeat the flags for additional fields.
+
+`var.NETWORK_NAME` requests an input you assign to the App. Choose its
+Personal, group or Relay source in **Environment variables** during setup.
+Even if a Personal variable has the same name, you must select it for
+this App. A later commit can reuse a granted input. Add any new input
+in **Environment → Variables** before deployment. A missing input stops
+deployment.
+
+For an App with a web route, use `SITE_URL={{ self.url }}` for the full
+HTTPS URL or `SITE_HOST={{ self.domain }}` for just the primary hostname.
+Kiln resolves both on each deployment. Declare the route in `routes`
+if the App needs it on its first deployment.
+
+### Upgrading existing followed Apps
+
+Older installs may lack the approved database fields in Hearth. Changing
+the repository alone cannot grant them. Before deploying, back up the
+App record and check its `kiln_file` JSON. In `databaseFields`, map each
+existing database ID from `databases` to the fields the owner approved
+in the previous recipe. For example, a recipe that used only the host
+and password would have `"databaseFields":{"a1b2c3d4e5f6":["host","password"]}`.
+Use the connection field names (`name` for the database name and
+`connection` for the URL). Keep the other settings intact. Review any
+new fields separately. The next successful apply saves the current grants.
 
 ### Ports
 
@@ -107,6 +187,34 @@ A file from the repository is UTF-8 text of at most 100 KB, as one typed
 into Hearth is. A Compose project's mounts name the `service` they are mounted in, or
 none for every service.
 
+### Rendering a configuration file
+
+Add `template: true` to a `file` or `content` mount to substitute the App's
+environment at deployment. For example, use the database connection from
+the example above and add a [shared variable](shared-variables.md) as
+`NETWORK_NAME` when adding the App.
+
+```yaml
+mounts:
+  - path: /etc/app/stats.conf
+    file: deploy/stats.conf
+    template: true
+```
+
+In `deploy/stats.conf` write the local environment names.
+
+```ini
+network={{ env.NETWORK_NAME }}
+host={{ env.DB_HOST }}
+port={{ env.DB_PORT }}
+```
+
+Hearth substitutes each reference once, literally, before sending the
+configuration to the Relay. Choose quoting suitable for the file format.
+An unset name or an oversized result stops the deployment. A plain mount
+keeps its contents unchanged. The repository keeps the template. Anyone
+who can read the mounted file can read the rendered values.
+
 ### Limits
 
 `limits` are memory and CPU: `{ memory: 512M, cpu: 1.5 }` for a Dockerfile's
@@ -125,6 +233,7 @@ Each is a web route as the Add Route dialog saves one, by the same fields:
 | `path`          | A path under the domain                         | None             |
 | `www`           | `none`, `redirect` or `serve`, for its www twin | `none`           |
 | `httpsRedirect` | Whether plain HTTP redirects to HTTPS           | `true`           |
+| `compress`      | Whether Kiln's Traefik compresses it            | `true`           |
 | `stripPrefix`   | Whether its path is stripped                    | `true`           |
 | `name`          | A label                                         | None             |
 | `redirect`      | `{ to, permanent?, preservePath? }`, see below  | None             |
@@ -148,34 +257,38 @@ the App's primary address its owner's to choose.
 
 ### Databases
 
-`databases` are the databases its App is connected to, each by a key the
-file knows it by: lowercase letters, digits and dashes, eight at most. A key
-is the database's identity, as a volume's name is: the same key is the
-same database, whatever it is called in Hearth.
+Each key under `databases` identifies a database for this App. Keep the
+key stable even if the database's name or alias changes.
+Keys and aliases start with a lowercase letter and can contain lowercase
+letters, digits and dashes, up to 32 characters. Kiln reserves `var`, `env`
+and the [built-in reference names](shared-variables.md#built-in-references).
 
 | Field          |                                                         | Left out        |
 | -------------- | ------------------------------------------------------- | --------------- |
 | `brick`        | One of Kiln's database Bricks: `mysql`, `postgres`, ... | Required        |
+| `alias`        | Reference name for a newly created database             | The key         |
 | `inputs`       | That Brick's answers, such as its `version`             | Its defaults    |
 | `databaseName` | The database's name inside it                           | `kiln_<its ID>` |
 | `username`     | Its login's name                                        | `kiln_<random>` |
 
-`connect` gives the App its variables for reaching each, under its key:
-each a template of what Kiln gives for a database, as a group Brick's
-`connect` is, filled in when the App is made and again at each deployment
-that follows the file, so a password rotated since is the new one.
+An existing database keeps its alias. In `environment`, use the key from
+this file for each field the App needs. A followed file resolves these
+references on every deployment, so a rotated password takes effect on the
+next deploy.
 
-| Template           |                                                 |
-| ------------------ | ----------------------------------------------- |
-| `{{ host }}`       | Its address on the Relay, `database-<id>`       |
-| `{{ port }}`       | The port it listens on                          |
-| `{{ name }}`       | The database's name inside it                   |
-| `{{ username }}`   | Its login                                       |
-| `{{ password }}`   | Its login's password                            |
-| `{{ connection }}` | All of them as the URL its engine is reached by |
+| Reference             | Value                                          |
+| --------------------- | ---------------------------------------------- |
+| `{{ main.host }}`     | Address on the Relay, `database-<id>`           |
+| `{{ main.port }}`     | Listening port                                 |
+| `{{ main.database }}` | Database name inside the engine                |
+| `{{ main.username }}` | Login name                                     |
+| `{{ main.password }}` | Login password                                 |
+| `{{ main.url }}`      | Connection URL for this engine                 |
 
-A variable is set once in a file: in `environment` or in one database's
-`connect`, never both.
+Existing files can still use `connect`. To migrate a single field, move
+the variable from `connect.main` to `environment` and prefix the field with
+`main.`. Use `main.database` for the old `name` field and `main.url` for
+`connection`. Keep templates that combine multiple fields in `connect`.
 
 Making the App, whoever adds it chooses, for each database the file names,
 a new one, or one already on its Relay of the same engine. A new one is
@@ -237,7 +350,6 @@ something it set is refused, and says where to change it:
 | A published port         | That port; other ports are free                    |
 | A route                  | That route, whole; other routes are free           |
 | A route's `primary`      | The App's primary address, a tunnel name included  |
-| A database's `connect`   | Those variables, as for any variable it sets       |
 | A limit                  | That field of that service                         |
 | `build`                  | The source's build file; its branch stays free     |
 | Anything                 | That it deploys from a repository at all           |
@@ -256,7 +368,7 @@ own keeps it when it follows a file that names none.
 | Removes a volume's mount           | It is unmounted; the volume stays, with what it holds  |
 | Removes `command` or `healthcheck` | The App goes back to its image's own                   |
 | Removes a limit                    | It stays as it last was, its owner's to change         |
-| Changes a database's `connect`     | Its variables are filled in again, then it deploys     |
+| Adds a field on a bound database   | Grant it in Environment before deployment              |
 | Adds a database                    | It is made and connected, then the commit deploys      |
 | Removes a database                 | Once the commit deploys, it is disconnected and kept   |
 | Renames a database's key           | The old one is disconnected and a new one is made      |

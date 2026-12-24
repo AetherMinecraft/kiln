@@ -1,29 +1,26 @@
 import { createFileRoute } from "@tanstack/react-router"
 import { z } from "zod"
 
-import {
-  InstancesPage,
-  instanceStatusFilters,
-  type InstanceFilters,
-} from "@/components/instance-groups/instances-page"
-import {
-  infraAppsCollectionOptions,
-  infraDatabasesCollectionOptions,
-  infraServersCollectionOptions,
-} from "@/lib/collections/infra-directories"
+import { InstancesPage } from "@/components/instance-groups/instances-page"
 import {
   DATA_TABLE_SEARCH_MAX_LENGTH,
   useDataTableSearchStore,
 } from "@/lib/data-table-search"
 import { infraRelayOptionsQueryOptions } from "@/lib/infra-directory"
+import {
+  instanceStatusFilters,
+  type InstanceFilters,
+} from "@/lib/instance-filters"
 import { pageTitle } from "@/lib/page-title"
-import { instanceGroupsQueryOptions } from "@/lib/query-options"
+import { preloadCollections } from "@/lib/preload-collections"
+import { instanceGroupsQueryOptions, tagsQuery } from "@/lib/query-options"
 import { requireInfrastructureDestinationAccess } from "@/lib/route-access"
 
 export const Route = createFileRoute("/_app/infra/instances/")({
   validateSearch: z.object({
     favorites: z.boolean().optional(),
     // A group's ID, or `none` for those in no group.
+    tag: z.uuid().optional(),
     group: z.string().max(64).optional(),
     invitation: z.uuid().optional(),
     kind: z.enum(["app", "database", "server"]).optional(),
@@ -41,10 +38,9 @@ export const Route = createFileRoute("/_app/infra/instances/")({
   // groups they're in, and what the add button offers.
   loader: async ({ context }) => {
     await Promise.all([
-      context.dbClient.collection(infraServersCollectionOptions).preload(),
-      context.dbClient.collection(infraAppsCollectionOptions).preload(),
-      context.dbClient.collection(infraDatabasesCollectionOptions).preload(),
+      preloadCollections(context.queryClient, "servers", "apps", "databases"),
       context.queryClient.ensureQueryData(instanceGroupsQueryOptions()),
+      context.queryClient.ensureQueryData(tagsQuery),
       context.queryClient.ensureQueryData(infraRelayOptionsQueryOptions("app")),
       context.queryClient.ensureQueryData(
         infraRelayOptionsQueryOptions("database")
@@ -58,6 +54,7 @@ export const Route = createFileRoute("/_app/infra/instances/")({
 function InstancesRoute() {
   const {
     favorites,
+    tag,
     group,
     kind,
     relay,
@@ -66,7 +63,14 @@ function InstancesRoute() {
   } = Route.useSearch()
   const navigate = Route.useNavigate()
   const searchStore = useDataTableSearchStore(search)
-  const filters: InstanceFilters = { favorites, group, kind, relay, status }
+  const filters: InstanceFilters = {
+    favorites,
+    tag,
+    group,
+    kind,
+    relay,
+    status,
+  }
   return (
     <InstancesPage
       filters={filters}
@@ -77,6 +81,7 @@ function InstancesRoute() {
           search: (previous) => ({
             ...previous,
             favorites: next.favorites || undefined,
+            tag: next.tag,
             group: next.group,
             kind: next.kind,
             relay: next.relay,

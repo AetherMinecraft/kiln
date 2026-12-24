@@ -1,0 +1,60 @@
+format: kiln.brick/v2
+kind: game-server
+type: minecraft
+alias: nanolimbo
+metadata:
+  id: nanolimbo
+  name: NanoLimbo
+  revision: 1
+  summary: Lightweight Minecraft limbo server for proxy fallback.
+  author: Nan1t
+  keywords: [minecraft, java, proxy, limbo]
+  platforms: [amd64, arm64]
+inputs:
+  - key: version
+    label: NanoLimbo version
+    help: NanoLimbo release to install.
+    type: text
+    default: "1.13.0"
+    pattern: "^[0-9]+(?:\\.[0-9]+){1,3}$"
+    max: 32
+  - key: server_jar_file
+    label: Server Jar File
+    help: Filename Kiln downloads and starts.
+    type: text
+    default: nanolimbo.jar
+    pattern: "^[A-Za-z0-9][A-Za-z0-9._\\-]{0,123}\\.jar$"
+    max: 128
+  - key: java_args
+    label: Java arguments
+    help: Extra JVM flags. Heap size and startup command arguments are managed by Kiln and cannot be set here.
+    type: text
+    optional: true
+    default: ""
+    pattern: "^(?!.*(?:^|\\s)(?:@(?!@)\\S+|-Xm[sx]\\S*|-XX:(?:-UseContainerSupport|-UseCGroupMemoryLimitForHeap|InitialHeapSize|MaxHeapSize|SoftMaxHeapSize|MaxRAMPercentage|MinRAMPercentage|InitialRAMPercentage|MaxRAMFraction|InitialRAMFraction|MinRAMFraction|MaxRAM|VMOptionsFile|Flags)(?:=\\S*)?|--nogui|-jar)(?:\\s|$)).*$"
+    max: 2048
+deploy:
+  type: image
+  image: "ghcr.io/kiln-site/bricks-java:21"
+  runtime: "Java 21"
+  env:
+    KILN_IMPLEMENTATION: nanolimbo
+    KILN_VERSION: "{{ version }}"
+    KILN_ARTIFACT_URL: "https://github.com/Nan1t/NanoLimbo/releases/download/v{{ version }}/NanoLimbo.jar"
+    KILN_ARTIFACT_FILE: "{{ server_jar_file }}"
+    KILN_NANOLIMBO_SETTINGS_URL: "https://raw.githubusercontent.com/Nan1t/NanoLimbo/v{{ version }}/src/main/resources/settings.yml"
+    KILN_INSTALLATION_MARKER: .kiln-ember-installed
+    KILN_SERVER_KIND: application
+    KILN_SERVER_ARGS: ""
+    KILN_JAVA_ARGS: "{{ java_args }}"
+    KILN_JAVA_MAX_RAM_PERCENTAGE: "75.0"
+    MIN_RAM: 128M
+  # The whole container's limit; Java uses up to 75% of it for its heap.
+  memory: 512M
+  pids: 512
+  volumes: [/server]
+  ports:
+    - { name: game, port: 25565 }
+game-server:
+  game: Minecraft
+  stop: [stop]

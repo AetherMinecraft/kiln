@@ -1,6 +1,13 @@
 import { instanceKind, type ResourceType } from "@workspace/contracts"
 import { Effect } from "effect"
 
+import { Database } from "@/effect/database"
+import {
+  removePolicyReferences,
+  publishPolicyChange,
+} from "@/effect/security-policies"
+import { deleteAlertsEffect } from "@/effect/alerts"
+import { deleteUptimeEffect } from "@/effect/uptime"
 import { deleteInstanceDeploymentsEffect } from "@/effect/app-deployments"
 import {
   instanceGroupOfEffect,
@@ -73,6 +80,12 @@ export const cleanUpDeletedResourceEffect = Effect.fn(
       )
     )
   }
+  const database = yield* Database
+  const policiesChanged = yield* database.transaction(
+    "policies.removeResource",
+    (tx) => removePolicyReferences(tx, [id])
+  )
+  if (policiesChanged) publishPolicyChange()
   // Apps can't be shared, so they have no grants.
   if (kind !== "app") yield* deleteResourceAccessEffect(relayId, kind, id)
   yield* promiseEffect(async () => {
@@ -92,6 +105,7 @@ export const cleanUpDeletedResourceEffect = Effect.fn(
   yield* deleteInstanceDeploymentsEffect(instanceKind(kind), id)
   // What it decided about its updates, and what Kiln found.
   yield* deleteInstanceUpdatesEffect(id)
+  yield* deleteAlertsEffect(resource)
   // Its place in a group, and the group when it was the last in it. The
   // rest of the group, on any Relay, hears it left.
   const group = yield* instanceGroupOfEffect(id)
@@ -104,6 +118,8 @@ export const cleanUpDeletedResourceEffect = Effect.fn(
     : kind === "app"
       ? deleteAppRecordEffect(relayId, id)
       : deleteManagedDatabaseRecordEffect(relayId, id)
+  // After its record: until then an App that opted out has to stay so.
+  if (kind === "app") yield* deleteUptimeEffect(id)
 })
 
 // The one step only worth reporting: a stale cache refreshes on its own.
@@ -114,7 +130,9 @@ function cleanupStep<TError, TRequirements>(
 ) {
   return cleanup.pipe(
     Effect.asVoid,
-    Effect.catch((error) => reportCleanupFailureEffect(operation, resource, error))
+    Effect.catch((error) =>
+      reportCleanupFailureEffect(operation, resource, error)
+    )
   )
 }
 

@@ -1,5 +1,8 @@
-import { Outlet, createFileRoute, redirect } from "@tanstack/react-router"
+import { offerFullView } from "@/lib/route-access"
+import { createFileRoute, redirect } from "@tanstack/react-router"
 
+import { TunnelWorkspaceShell } from "@/components/tunnel/tunnel-workspace"
+import { workspaceLayout } from "@/components/workspace-layout"
 import {
   selectTunnel,
   tunnelPermissionsOf,
@@ -9,9 +12,10 @@ import { tunnelsQueryOptions } from "@/lib/query-options"
 export const Route = createFileRoute("/_app/tunnel/$tunnelId")({
   staleTime: Infinity,
   beforeLoad: async ({ context, params }) => {
-    const tunnels = await context.queryClient.ensureQueryData(
-      tunnelsQueryOptions()
-    )
+    const tunnels = await context.queryClient.fetchQuery({
+      ...tunnelsQueryOptions(),
+      staleTime: Infinity,
+    })
     // A tunnel added moments ago may not be in the cached list yet.
     const tunnel =
       selectTunnel(tunnels, params.tunnelId) ??
@@ -22,10 +26,13 @@ export const Route = createFileRoute("/_app/tunnel/$tunnelId")({
         }),
         params.tunnelId
       )
-    if (!tunnel) throw redirect({ to: "/infra/tunnels", replace: true })
+    if (!tunnel) {
+      offerFullView(context.queryClient)
+      throw redirect({ to: "/infra/tunnels", replace: true })
+    }
     return {
       tunnel: { id: tunnel.id, permissions: tunnelPermissionsOf(tunnel) },
     }
   },
-  component: Outlet,
+  component: workspaceLayout(TunnelWorkspaceShell),
 })

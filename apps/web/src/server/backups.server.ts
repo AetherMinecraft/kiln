@@ -2,13 +2,13 @@ import { createHash, randomBytes, randomUUID } from "node:crypto"
 
 import {
   PermissionDeniedError,
+  RelayUnavailableError,
   ResourceNotFoundError,
   StateConflictError,
 } from "@/effect/errors"
+import { readAppVolumes } from "@/lib/volume-reads.server"
 import {
   relaySnapshotSchema,
-  relayVolumesSchema,
-  type AccessGrantScopeType,
   type BackupArtifactKind,
   type BackupDownloadFormat,
   type BackupTarget,
@@ -16,6 +16,7 @@ import {
 
 import { createBackupDownloadShareEffect } from "@/effect/backup-download-shares"
 import {
+  cancelCreateInHearthEffect,
   forgetBackupEffect,
   getBackupCatalogRecordEffect,
   linkBackupEffect,
@@ -51,13 +52,11 @@ import {
   isPlatformAdmin,
   listUserGrants,
   requireRelayPermission,
-  type AccessGrant,
 } from "@/lib/access-control"
 import { hasBackupPermission } from "@/lib/backup-access"
+import { backupStarters } from "@/server/backup-starters.server"
 import {
-  appBackupPermission,
-} from "@/lib/backup-target-permissions"
-import {
+  backupReader,
   requireBackupTargetPermission,
   requireBackupTargetRestore,
 } from "@/server/backup-target-access.server"
@@ -82,6 +81,7 @@ import {
   reconcileRelayBackups,
   relayHoldsTask,
   relayTaskReply,
+  scheduleBackupReconciliation,
 } from "@/lib/backup-reconciliation"
 import {
   activeRelay,
@@ -130,13 +130,10 @@ export async function getBackupRunsPageHandler(
   const page = await runAppEffect(
     "backups.page",
     listBackupCatalogPageEffect({
-      ...(isPlatformAdmin(user)
-        ? { allowedScopes: [], appScopes: [] }
-        : backupReadableScopes(await listUserGrants(user.id))),
+      ...(await backupReader(user)),
       app: query.app ? await appBackupFilter(query.app, user.id) : null,
       cursor,
       direction: query.direction,
-      isAdmin: isPlatformAdmin(user),
       limit: backupRunsPageSize,
       scope: query.scope,
       search: query.search,
@@ -146,7 +143,7 @@ export async function getBackupRunsPageHandler(
     }),
     { signal }
   )
-  const items = page.items.map(publicBackupRun)
+  const items = await publicBackupRuns(user, page.items)
   const last = items.at(-1)
   return {
     items,
@@ -170,14 +167,11 @@ export async function getBackupRunForQueryHandler(
   const page = await runAppEffect(
     "backups.getForQuery",
     listBackupCatalogPageEffect({
-      ...(isPlatformAdmin(user)
-        ? { allowedScopes: [], appScopes: [] }
-        : backupReadableScopes(await listUserGrants(user.id))),
+      ...(await backupReader(user)),
       app: query.app ? await appBackupFilter(query.app, user.id) : null,
       backupId: data.backupId,
       cursor: null,
       direction: query.direction,
-      isAdmin: isPlatformAdmin(user),
       limit: 1,
       scope: query.scope,
       search: query.search,
@@ -187,8 +181,8 @@ export async function getBackupRunForQueryHandler(
     }),
     { signal }
   )
-  const item = page.items[0]
-  return item ? publicBackupRun(item) : null
+  const [item] = await publicBackupRuns(user, page.items)
+  return item ?? null
 }
 
 export async function syncBackupRunsHandler(
@@ -213,16 +207,32 @@ export async function syncBackupRunsHandler(
   return { synced: true as const }
 }
 
-function publicBackupRun(item: BackupCatalogPageRecord): BackupRun {
-  const { createdBy: _, objectKey: __, ...record } = item.record
-  return {
-    ...record,
-    artifacts: record.artifacts.map(
-      ({ objectKey: ___, ...artifact }) => artifact
-    ),
-    orderKey: { id: record.id, value: item.orderValue },
-    relayPresent: item.relayPresent,
-  }
+async function publicBackupRuns(
+  user: AuthenticatedUser,
+  items: ReadonlyArray<BackupCatalogPageRecord>
+): Promise<Array<BackupRun>> {
+  const startedBy = await backupStarters(
+    user,
+    items.map(({ record }) => record)
+  )
+  return items.map((item, index) => {
+    const {
+      createdBy: _createdBy,
+      objectKey: _,
+      scheduleName: _scheduleName,
+      ...record
+    } = item.record
+    return {
+      ...record,
+      artifacts: record.artifacts.map(
+        ({ objectKey: __, ...artifact }) => artifact
+      ),
+      orderKey: { id: record.id, value: item.orderValue },
+      relayPresent: item.relayPresent,
+      startedBy: startedBy[index] ?? null,
+      tagIds: item.tagIds,
+    }
+  })
 }
 
 export async function getBackupPolicyHandler(
@@ -263,6 +273,12 @@ export async function getBackupUsageHandler(
   )
 }
 
+const UNREACHED = Symbol("The Relay couldn't be asked")
+
+/**
+ * Stops a backup being made. One its Relay never received, or that waits on
+ * a Relay that's away, is cancelled in Hearth, so it never waits for good.
+ */
 export async function cancelBackupHandler(
   user: AuthenticatedUser,
   data: BackupIdInput,
@@ -291,13 +307,35 @@ export async function cancelBackupHandler(
   }
   const relay = await requireBackupRelay(backup.relayId)
   const target = { id: backup.targetId, kind: backup.targetKind }
-  const reply = await relayRpc(
-    relay,
-    "backup.task.cancel",
-    { backupId: backup.id, target, taskId: backup.taskId },
-    15_000,
-    subject
+  const reply = await recoverPromise(
+    () =>
+      relayRpc(
+        relay,
+        "backup.task.cancel",
+        { backupId: backup.id, target, taskId: backup.taskId },
+        15_000,
+        subject
+      ),
+    (cause) => {
+      // A Relay's refusal carries a code; one that can't be reached has none.
+      if (cause instanceof RelayUnavailableError && !cause.code) {
+        return UNREACHED
+      }
+      throw cause
+    }
   )
+  if (reply === UNREACHED || reply === null || reply === undefined) {
+    const cancelled = await runAppEffect(
+      "backups.cancelInHearth",
+      cancelCreateInHearthEffect(backup.taskId)
+    )
+    // The Relay may have it all the same, sent before it went away or as it
+    // was asked: the next pass has it stop.
+    scheduleBackupReconciliation(relay, subject)
+    if (!cancelled) throw new Error("This backup is no longer being created")
+    publishBackupChange(relay.id, backup.id)
+    return { cancelled: true as const, relayAccepted: reply !== UNREACHED }
+  }
   const task = await runAppEffect(
     "backups.cancelReply",
     relayTaskReply(reply, backup.taskId)
@@ -317,12 +355,13 @@ export async function cancelBackupHandler(
     "backups.reconcileCancel",
     reconcileBackupTaskEffect(task, relay.id)
   )
+  // Said however it ended: finished instead of cancelled is news too.
+  publishBackupChange(relay.id, backup.id)
   // Finished before it could be stopped: a bucket copy it uploaded waits for
   // Hearth to see it, as after any report of a create that succeeded.
   if (changed && task.status === "succeeded") {
-    const { requestBucketCopyChecks } = await import(
-      "@/lib/bucket-copy-checks.server"
-    )
+    const { requestBucketCopyChecks } =
+      await import("@/lib/bucket-copy-checks.server")
     requestBucketCopyChecks()
   }
   if (task.status !== "cancelled") {
@@ -337,8 +376,7 @@ export async function cancelBackupHandler(
   if (after?.taskId !== backup.taskId || after.taskStatus !== "cancelled") {
     throw new Error("This backup is no longer being created")
   }
-  publishBackupChange(relay.id, backup.id)
-  return { cancelled: true as const }
+  return { cancelled: true as const, relayAccepted: true }
 }
 
 export async function deleteBackupHandler(
@@ -1138,16 +1176,13 @@ async function appBackupFilter(
       loadAppConfigEffect(app.relayId, app.appId)
     ),
     recoverPromise(
-      async () => {
-        const relay = (await listPersistedRelays()).find(
-          (candidate) => candidate.id === app.relayId && candidate.enabled
-        )
-        return relay
-          ? relayVolumesSchema.parse(
-              await relayRpc(relay, "relay.volumes.read", {}, 10_000, userId)
-            )
-          : null
-      },
+      // Saved IDs are unioned in below, including ones the Relay hasn't imported.
+      async () =>
+        readAppVolumes(
+          await activeRelay(app.relayId),
+          { view: "app-backups", appId: app.appId, configured: [] },
+          { subject: userId, timeoutMs: 10_000 }
+        ),
       () => null
     ),
   ])
@@ -1166,26 +1201,4 @@ async function appBackupFilter(
 
 async function requireBackupRelay(relayId: string): Promise<PersistedRelay> {
   return activeRelay(relayId)
-}
-
-// Backup grants live on Relays, game servers, and databases, never on one
-// App; an App's backups follow the App's own permissions.
-function backupReadableScopes(grants: ReadonlyArray<AccessGrant>) {
-  return {
-    allowedScopes: grants.filter(
-      (grant): grant is AccessGrant & { resourceType: AccessGrantScopeType } =>
-        grant.resourceType !== "app" && grantHasPermission(grant, "backup.read")
-    ),
-    appScopes: grants.flatMap((grant) =>
-      (grant.resourceType === "relay" || grant.resourceType === "app") &&
-      grantHasPermission(grant, appBackupPermission("backup.read"))
-        ? [
-            {
-              appId: grant.resourceType === "app" ? grant.resourceId : null,
-              relayId: grant.relayId,
-            },
-          ]
-        : []
-    ),
-  }
 }

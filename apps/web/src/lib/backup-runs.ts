@@ -1,16 +1,17 @@
 import {
-  appIdSchema,
   backupTargetKindSchema,
   backupTargetSchema,
-  relayIdSchema,
   type BackupTargetKind,
-} from "@workspace/contracts"
+} from "@workspace/contracts/backup-targets"
+import { appIdSchema, relayIdSchema } from "@workspace/contracts/instance-id"
 import { z } from "zod"
 
 import type { CursorPage } from "@/lib/cursor-page"
 
 export const backupRunSorts = ["name", "target", "size", "createdAt"] as const
 export const backupRunsSearchMaxLength = 200
+/** More changed backups than this are read with their whole list. */
+export const targetedBackupChangeLimit = 10
 export type BackupRunSort = (typeof backupRunSorts)[number]
 export type BackupRunSortDirection = "asc" | "desc"
 export type BackupRunStatus = "active" | "available" | "failed"
@@ -66,6 +67,7 @@ export interface BackupRunArtifact {
 }
 
 export interface BackupRun {
+  tagIds: string[]
   artifacts: Array<BackupRunArtifact>
   artifactKind:
     | "archive"
@@ -90,6 +92,12 @@ export interface BackupRun {
   relayId: string
   relayPresent: boolean
   resticSnapshotId: string | null
+  /**
+   * What `reason` leaves out: the schedule that took it, or the person who
+   * asked for it. Null when neither is known, as for a schedule's backup
+   * from before Kiln kept which.
+   */
+  startedBy: string | null
   status: "available" | "deleted" | "deleting" | "failed" | "queued" | "running"
   storageId: string | null
   targetId: string

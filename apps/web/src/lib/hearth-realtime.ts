@@ -1,19 +1,29 @@
-import type { InfiniteData, QueryClient, QueryKey } from "@tanstack/react-query"
+import type {
+  InfiniteData,
+  Query,
+  QueryClient,
+  QueryKey,
+} from "@tanstack/react-query"
 
+import { recoverPromise } from "@/effect/promise"
 import type {
   HearthRealtimeScope,
   HearthRealtimeTopic,
 } from "@/lib/hearth-realtime-topics"
 import { instanceInventoryScope } from "@/lib/instance-inventory"
 import { queryKeys } from "@/lib/query-options"
+import { refreshActivity } from "@/lib/activity-cache"
 import {
   backupRunsInputFromQueryKey,
+  targetedBackupChangeLimit,
   type BackupRunsPage,
 } from "@/lib/backup-runs"
 import {
   patchBackupRunsData,
-  resetBackupRunsToFirstPage,
+  rereadBackupRuns,
+  rereadShownBackupRuns,
 } from "@/lib/backup-runs-cache"
+import { askForBackupRuns } from "@/lib/pending-backup-runs"
 import { getBackupRunForQuery } from "@/server/backups"
 
 interface HearthRealtimeQueryScope {
@@ -35,16 +45,37 @@ const manualWebHostnamesKey = [...queryKeys.domains.settings, "manual"]
 // Every App's backup settings, under `queryKeys.backups.app`.
 const appBackupsKey = ["backups", "app"]
 
+// Membership and read access determine which icon a group can show.
+const groupQueries = [
+  prefix(queryKeys.instanceGroups.all),
+  exact(queryKeys.icons.index),
+  prefix(queryKeys.icons.details),
+]
+
+// These lists are filtered by the viewer’s current grants, even when a
+// change on one Relay leaves the viewer with access to the page.
+const accessFilteredLists = [
+  prefix(queryKeys.alerts.all),
+  prefix(queryKeys.appDeployments.all({})),
+  prefix(queryKeys.sharedValues),
+  exact(queryKeys.tunnels),
+  prefix(queryKeys.uptime.all),
+]
+
 const hearthRealtimeQueryScopes = {
   access: [
+    ...accessFilteredLists,
+    exact(queryKeys.securityPolicies.directory),
+    ...groupQueries,
     exact(queryKeys.relay.reachability),
-    exact(queryKeys.servers.directory),
+    prefix(queryKeys.servers.directory),
     prefix(queryKeys.servers.navigation),
     exact(queryKeys.apps.directory),
     exact(queryKeys.databases.directory),
     prefix(["infra-directory"]),
     prefix(["instance-inventory"]),
     exact(queryKeys.access.capabilities),
+    exact(queryKeys.instanceTags),
     prefix(["resource-access"]),
     // Who owns an app, and whether the viewer may hand it on.
     prefix(["app-owner"]),
@@ -54,12 +85,19 @@ const hearthRealtimeQueryScopes = {
     prefix(["platform-invitations"]),
     prefix(["users"]),
   ],
-  activity: [prefix(["activity"])],
+  // Its lists read only their newest page again (`refreshActivity`).
+  activity: [],
+  "alert-channels": [exact(queryKeys.alertChannels)],
+  alerts: [prefix(queryKeys.alerts.all)],
+  uptime: [prefix(queryKeys.uptime.all)],
   "app-deployments": [prefix(["app-deployments"])],
   "app-directory": [
+    exact(queryKeys.securityPolicies.directory),
     exact(queryKeys.apps.directory),
+    exact(queryKeys.icons.index),
     // A deleted App leaves its group.
     prefix(queryKeys.instanceGroups.all),
+    exact(queryKeys.instanceTags),
   ],
   apps: [
     prefix(["apps"]),
@@ -69,6 +107,8 @@ const hearthRealtimeQueryScopes = {
     prefix(["app-deployments", "summary"]),
   ],
   "backup-settings": [
+    exact(queryKeys.backups.tagRetention),
+    exact(queryKeys.instanceTagEffects),
     prefix(["backups", "policy"]),
     prefix(["backups", "usage"]),
   ],
@@ -80,14 +120,17 @@ const hearthRealtimeQueryScopes = {
   ],
   "database-credentials": [prefix(["databases"])],
   "database-directory": [
+    exact(queryKeys.securityPolicies.directory),
     exact(queryKeys.databases.directory),
     exact(queryKeys.schedules.options),
+    exact(queryKeys.icons.index),
     // A deleted database leaves its group.
     prefix(queryKeys.instanceGroups.all),
+    exact(queryKeys.instanceTags),
   ],
   databases: [prefix(["instance-inventory", "database"])],
   domains: [
-    exact(queryKeys.servers.directory),
+    prefix(queryKeys.servers.directory),
     prefix(queryKeys.servers.navigation),
     prefix(["domains"]),
   ],
@@ -97,16 +140,36 @@ const hearthRealtimeQueryScopes = {
   "file-activity": [prefix(["file-activity"])],
   "github-sync": [prefix(["github-sync"])],
   "instance-directory": [
-    exact(queryKeys.servers.directory),
+    exact(queryKeys.securityPolicies.directory),
+    prefix(queryKeys.servers.directory),
     prefix(queryKeys.servers.navigation),
     exact(queryKeys.schedules.options),
+    exact(queryKeys.icons.index),
     // A deleted game server leaves its group.
     prefix(queryKeys.instanceGroups.all),
+    exact(queryKeys.instanceTags),
   ],
   // Which group an instance is in, on the pages of its members.
-  "instance-groups": [prefix(queryKeys.instanceGroups.all)],
+  "instance-groups": groupQueries,
+  "security-policies": [
+    prefix(queryKeys.securityPolicies.all),
+    prefix(queryKeys.securityPolicies.writeLimit),
+    exact(queryKeys.linkedClis),
+    exact(queryKeys.instanceTagEffects),
+  ],
+  // What a tag sets off follows schedules, policies, retention and variables, never
+  // membership, so tag edits leave it be.
+  "instance-tags": [
+    prefix(["backups", "policy"]),
+    prefix(["backups", "usage"]),
+    prefix(queryKeys.securityPolicies.instances),
+    exact(queryKeys.instanceTags),
+    prefix(queryKeys.sharedValues),
+    prefix(["backups", "runs"]),
+  ],
   "instance-web-routes": [prefix(["web-routes"]), exact(manualWebHostnamesKey)],
   "kiln-settings": [prefix(queryKeys.kilnSettings.all)],
+  "log-drain": [prefix(queryKeys.logDrain.all)],
   notifications: [exact(queryKeys.notifications)],
   preferences: [exact(queryKeys.uiPreferences)],
   "relay-health": [
@@ -124,29 +187,36 @@ const hearthRealtimeQueryScopes = {
     exact(queryKeys.schedules.volumeOptions),
   ],
   relays: [
+    exact(queryKeys.securityPolicies.directory),
+    // Removing a Relay takes its instances out of their groups.
+    ...groupQueries,
     prefix(["infra-directory"]),
     prefix(["instance-inventory"]),
     exact(queryKeys.access.capabilities),
+    exact(queryKeys.instanceTags),
     exact(queryKeys.relay.reachability),
     exact(queryKeys.relays),
     exact(queryKeys.databases.directory),
-    exact(queryKeys.servers.directory),
+    prefix(queryKeys.servers.directory),
     prefix(queryKeys.servers.navigation),
     exact(queryKeys.apps.directory),
     exact(queryKeys.domains.settings),
     exact(queryKeys.schedules.all),
     exact(queryKeys.schedules.options),
     exact(queryKeys.tunnels),
-    prefix(["activity"]),
     prefix(["relays", "proxy"]),
     exact(queryKeys.relayProxyModes),
     // Pausing, resuming or removing a Relay changes what can be updated.
     exact(queryKeys.updateIndicator),
   ],
   "resource-deletions": [prefix(["resource-deletion"])],
-  schedules: [exact(queryKeys.schedules.all)],
+  // A tag picker says what each tag's schedules do.
+  schedules: [
+    exact(queryKeys.schedules.all),
+    exact(queryKeys.instanceTagEffects),
+  ],
   security: [prefix(["security"])],
-  tailscale: [exact(queryKeys.tunnels)],
+  tailscale: [exact(queryKeys.tunnels), exact(queryKeys.instanceTags)],
   // Only the sidebar's button: the updater holds its own reads still while
   // an update runs.
   updates: [exact(queryKeys.updateIndicator)],
@@ -162,14 +232,17 @@ function queryScopes(
     // One Relay's access edit: refresh that Relay's records and what the
     // viewer can reach, never the platform user or invitation lists.
     return [
+      ...accessFilteredLists,
+      ...groupQueries,
       exact(queryKeys.relay.reachability),
-      exact(queryKeys.servers.directory),
+      prefix(queryKeys.servers.directory),
       prefix(queryKeys.servers.navigation),
       exact(queryKeys.apps.directory),
       exact(queryKeys.databases.directory),
       prefix(["infra-directory"]),
       prefix(["instance-inventory"]),
       exact(queryKeys.access.capabilities),
+      exact(queryKeys.instanceTags),
       prefix(["resource-access", scope.relayId]),
       prefix(["app-owner", scope.relayId]),
       prefix(["access-resources"]),
@@ -190,7 +263,7 @@ function queryScopes(
   }
   if (topic === "domains" && scope?.instanceId) {
     return [
-      exact(queryKeys.servers.directory),
+      prefix(queryKeys.servers.directory),
       prefix(queryKeys.servers.navigation),
       exact(queryKeys.domains.settings),
       exact(queryKeys.domains.instance(scope.relayId, scope.instanceId)),
@@ -259,10 +332,14 @@ function queryScopes(
 export async function refreshHearthRealtimeTopics(
   queryClient: QueryClient,
   topics: ReadonlyArray<HearthRealtimeTopic>,
-  scope?: HearthRealtimeScope
+  scope?: HearthRealtimeScope,
+  /** Reads the caller has already refreshed itself. */
+  skip?: (query: Query) => boolean,
+  /** The backups that changed, when several did at once. */
+  backupIds = scope?.backupId ? [scope.backupId] : undefined
 ): Promise<void> {
   if (topics.includes("backups") || topics.includes("relays")) {
-    await refreshBackupRuns(queryClient, scope?.backupId)
+    await refreshBackupRuns(queryClient, backupIds)
   } else if (topics.includes("database-directory")) {
     await invalidateNameDependentBackupRuns(queryClient)
   }
@@ -290,11 +367,18 @@ export async function refreshHearthRealtimeTopics(
           )
       )
   )
-  await Promise.all(
-    scopesToRefresh.map(({ exact, queryKey }) =>
-      queryClient.invalidateQueries({ exact, queryKey }, { throwOnError: true })
-    )
-  )
+  const included = skip && ((query: Query) => !skip(query))
+  await Promise.all([
+    ...scopesToRefresh.map(({ exact, queryKey }) =>
+      queryClient.invalidateQueries(
+        { exact, queryKey, ...(included && { predicate: included }) },
+        { throwOnError: true }
+      )
+    ),
+    ...(topics.includes("activity") || topics.includes("relays")
+      ? [refreshActivity(queryClient, included)]
+      : []),
+  ])
 }
 
 export function invalidateNameDependentBackupRuns(
@@ -308,18 +392,31 @@ export function invalidateNameDependentBackupRuns(
   })
 }
 
-async function refreshBackupRuns(
+/**
+ * Rereads cached backup run lists: with a few runs, patches those into each
+ * shown list; without, or with many, reads shown lists again as far as they're
+ * loaded. Lists not shown are marked stale.
+ */
+export async function refreshBackupRuns(
   queryClient: QueryClient,
-  backupId: string | undefined
+  backupIds: ReadonlyArray<string> | undefined,
+  predicate?: (query: Query) => boolean
 ): Promise<void> {
   const queries = queryClient.getQueryCache().findAll({
     queryKey: ["backups", "runs"],
+    ...(predicate ? { predicate } : {}),
   })
   await Promise.all(
     queries.map(async (query) => {
       const input = backupRunsInputFromQueryKey(query.queryKey)
       if (!input) return
       if (query.getObserversCount() === 0) {
+        // A page being opened may be reading this list already. That read can
+        // miss this change, and finishing it would clear the mark.
+        await queryClient.cancelQueries({
+          exact: true,
+          queryKey: query.queryKey,
+        })
         await queryClient.invalidateQueries({
           exact: true,
           queryKey: query.queryKey,
@@ -327,29 +424,67 @@ async function refreshBackupRuns(
         })
         return
       }
-      if (!backupId) {
-        await resetBackupRunsToFirstPage(queryClient, input)
+      if (!backupIds || backupIds.length > targetedBackupChangeLimit) {
+        await rereadBackupRuns(queryClient, input)
         return
       }
-      const replacement = await getBackupRunForQuery({
-        data: { ...input, backupId },
-      })
+      const takeAnswer = askForBackupRuns(query, backupIds)
+      const changes = await Promise.all(
+        backupIds.map(async (backupId) => ({
+          backupId,
+          replacement: await getBackupRunForQuery({
+            data: { ...input, backupId },
+          }),
+        }))
+      )
+      // A read under way, of the first page or the next, may have missed these
+      // changes and would write over them. `fetch` joins it.
+      while (query.state.fetchStatus === "fetching") {
+        await recoverPromise(
+          () => query.fetch(),
+          () => undefined
+        )
+      }
+      // Its access changed, and another list took its place.
+      if (queryClient.getQueryCache().get(query.queryHash) !== query) return
+      // Patching would pass the rest of a stale list off as current.
+      if (query.state.isInvalidated) {
+        await rereadBackupRuns(queryClient, input)
+        return
+      }
       const current = queryClient.getQueryData<
         InfiniteData<BackupRunsPage, string | null>
       >(query.queryKey)
-      const patch = patchBackupRunsData(
-        current,
-        backupId,
-        replacement,
-        input.sort
-      )
-      if (patch.kind === "reset") {
-        await resetBackupRunsToFirstPage(queryClient, input)
-        return
+      let next = current
+      for (const { backupId, replacement } of changes) {
+        if (!takeAnswer(backupId)) continue
+        const patch = patchBackupRunsData(next, backupId, replacement, input)
+        if (patch.kind === "reread") {
+          await rereadBackupRuns(queryClient, input)
+          return
+        }
+        if (patch.kind === "update") next = patch.data
       }
-      if (patch.kind === "update") {
-        queryClient.setQueryData(query.queryKey, patch.data)
-      }
+      if (next !== current) queryClient.setQueryData(query.queryKey, next)
     })
+  )
+}
+
+/**
+ * Refreshes the backups someone just changed. The change is made either way,
+ * so a list that can't be read says it's out of date rather than failing it.
+ */
+export async function refreshChangedBackupRuns(
+  queryClient: QueryClient,
+  backupIds: ReadonlyArray<string>
+): Promise<void> {
+  const refreshed = await recoverPromise(
+    () => refreshBackupRuns(queryClient, backupIds).then(() => true),
+    () => false
+  )
+  if (refreshed) return
+  await recoverPromise(
+    () => rereadShownBackupRuns(queryClient),
+    () => undefined
   )
 }

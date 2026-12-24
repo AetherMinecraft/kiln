@@ -4,8 +4,14 @@ import { basename } from "node:path"
 
 import {
   CPU_LIMIT_MILLIS_PER_CORE,
+  APP_ENVIRONMENT_NAME_PATTERN,
+  appEnvironmentReserved,
+  sourceReference,
+  isContext,
+  CliSourceId,
   CliFilePath,
   CliKilnDatabaseKey,
+  CliRegistryLoginId,
   CliVariableName,
   isInstanceId,
   MINIMUM_CPU_LIMIT_MILLIS,
@@ -387,3 +393,70 @@ export const readText = Effect.fn("cli.text.read")(function* (
     tooLarge
   )
 })
+
+export const isRegistryLoginId = Schema.is(CliRegistryLoginId)
+
+/** `--registry-login <id>`, repeatable: saved logins an App pulls with. */
+export const registryLoginFlag = Flag.String("registry-login").pipe(
+  Flag.withDescription(
+    "Pull its private images with this saved login, by its ID from `kiln registries list`; repeat it for several registries"
+  ),
+  Flag.filter(
+    isRegistryLoginId,
+    () => "a login's ID. Run `kiln registries list` to find it"
+  ),
+  Flag.atLeast(0)
+)
+
+// Include the field as well as its destination so a recipe changing
+// between review and creation can't substitute a password.
+export const bindFlag = Flag.String("bind").pipe(
+  Flag.withDescription(
+    "Approve an instance field for an App, e.g. DB_HOST=mysql.host@a1b2c3d4e5f6"
+  ),
+  Flag.atLeast(0),
+  Flag.mapTryCatch((values) => {
+    const seen = new Set<string>()
+    return values.map((text) => {
+      const [name, value, extra] = text.split("=")
+      const [field, id, more] = value?.split("@") ?? []
+      const ref = sourceReference("{{ " + field + " }}")
+      if (
+        !name ||
+        !APP_ENVIRONMENT_NAME_PATTERN.test(name) ||
+        appEnvironmentReserved(name) ||
+        seen.has(name) ||
+        extra !== undefined ||
+        more !== undefined ||
+        !ref ||
+        isContext(ref.key) ||
+        !id ||
+        !isInstanceId(id)
+      )
+        throw new Refused(
+          "Use NAME=alias.field@instance-id once per environment variable."
+        )
+      seen.add(name)
+      return { name, alias: ref.key, field: ref.field, sourceId: id }
+    })
+  }, refusedMessage)
+)
+export const sharedVariableFlag = Flag.String("shared-variable").pipe(
+  Flag.withDescription(
+    "Approve an App input by shared variable ID, NAME=variable-id"
+  ),
+  Flag.atLeast(0),
+  Flag.mapTryCatch(
+    assignmentsOf(
+      (name, id) =>
+        APP_ENVIRONMENT_NAME_PATTERN.test(name) &&
+        !appEnvironmentReserved(name) &&
+        Schema.is(CliSourceId)(id),
+      "Use NAME=variable-id."
+    ),
+    refusedMessage
+  ),
+  Flag.map((entries) =>
+    Object.entries(entries).map(([name, sourceId]) => ({ name, sourceId }))
+  )
+)

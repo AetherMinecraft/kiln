@@ -1,4 +1,9 @@
-import { relayVolumesSchema, type AccessPermission } from "@workspace/contracts"
+import { verifyAction } from "./policy-verification.server"
+import { deletionRules } from "@/effect/security-policies"
+import { readVolumeNames } from "@/lib/volume-reads.server"
+import { instanceKind } from "@workspace/contracts"
+import { getRequest } from "@tanstack/react-start/server"
+import type { AccessPermission } from "@workspace/contracts"
 
 import { listAppRecordsEffect } from "@/effect/managed-apps"
 import { listManagedDatabaseRecordsEffect } from "@/effect/managed-databases"
@@ -14,7 +19,6 @@ import {
   instanceDeletionName,
   requireDeleteConfirmation,
 } from "@/lib/delete-confirmation.server"
-import { relayRpc } from "@/lib/relay-connection"
 import { activeRelay } from "@/lib/relay-registry"
 import {
   cancelResourceDeletion,
@@ -152,7 +156,8 @@ export async function listVolumeDeletionsHandler(input: {
 /**
  * Tries a deletion that stopped again, with its final backup or without
  * one. Dropping a final backup it was asked to take changes what was
- * confirmed, so it asks the deletion confirmation again. Once its Relay was
+ * confirmed, so it asks the deletion confirmation again. An unchanged
+ * retry still checks the current policy before starting a deletion. Once its Relay was
  * asked to delete it, it's finished as it was asked, with no new final
  * backup, and nothing more is asked.
  */
@@ -176,14 +181,40 @@ export async function retryResourceDeletionHandler(
     deletion.relayDeletingAt !== null || deletion.relayDeletedAt !== null
   const finalBackup = input.finalBackup && !started && input.kind !== "app"
   if (finalBackup) await requireFinalBackupPermission(input, user)
-  if (!finalBackup && deletion.finalBackup && !started) {
+  const check =
+    !started && input.kind !== "volume"
+      ? await runAppEffect(
+          "policy.retry",
+          deletionRules(
+            user.id,
+            {
+              resourceType: input.kind,
+              resourceId: input.resourceId,
+              relayId: input.relayId,
+            },
+            finalBackup
+          )
+        )
+      : null
+  if (!started && !finalBackup && deletion.finalBackup) {
     await requireDeleteConfirmation({
+      ...(input.kind === "volume"
+        ? {}
+        : {
+            instance: {
+              kind: instanceKind(input.kind),
+              id: input.resourceId,
+              relayId: input.relayId,
+            },
+            finalBackup,
+            headers: getRequest().headers,
+          }),
       confirmation: input.confirmation ?? "",
       name: await resourceName(input),
       password: input.password ?? "",
       user,
     })
-  }
+  } else if (check) await verifyAction(user, check)
   // Only from the attempt read above: one kept or retried meanwhile, while
   // this request was checking, is refused.
   await requestResourceDeletion({
@@ -214,13 +245,9 @@ async function resourceName(target: ResourceDeletionTarget): Promise<string> {
     )
   }
   if (target.kind === "volume") {
-    const { volumes } = relayVolumesSchema.parse(
-      await relayRpc(
-        await activeRelay(target.relayId),
-        "relay.volumes.read",
-        {},
-        30_000
-      )
+    const { volumes } = await readVolumeNames(
+      await activeRelay(target.relayId),
+      target.resourceId
     )
     return (
       volumes.find((volume) => volume.id === target.resourceId)?.name ??

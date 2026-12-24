@@ -1,3 +1,4 @@
+import { usePersonalView } from "@/components/use-personal-view"
 import * as React from "react"
 import {
   useMutation,
@@ -12,7 +13,7 @@ import {
   relayBrowserAuthorizationChanges,
 } from "@/lib/authenticated-relay-socket"
 import type { RelayObservedState } from "@workspace/contracts"
-import { relayInstanceLifecycleEventTime } from "@workspace/contracts"
+import { relayInstanceLifecycleEventTime } from "@workspace/contracts/instance-lifecycle"
 
 import {
   Tooltip,
@@ -188,6 +189,7 @@ function RelayResourceStreamController({
   instance: InstanceWorkspaceInstance
   relayConnected: boolean
 }) {
+  const personal = usePersonalView()
   const queryClient = useQueryClient()
   React.useEffect(() => {
     if (!relayConnected) return
@@ -269,7 +271,7 @@ function RelayResourceStreamController({
     return () => {
       connectionFiber.interruptUnsafe()
     }
-  }, [instance.id, instance.relayId, queryClient, relayConnected])
+  }, [instance.id, instance.relayId, personal, queryClient, relayConnected])
 
   return null
 }

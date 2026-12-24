@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto"
-import { parse as parseLegacyUrl } from "node:url"
 
+import type { KilnSealedPush } from "@workspace/contracts"
 import type { RowDataPacket } from "mysql2/promise"
-import webpush from "web-push"
+import * as webpush from "web-push"
 import { Clock, Context, Effect, Layer, Option, Schema } from "effect"
 
 import appIcon192 from "@/assets/branding/app-icon-192.png?no-inline"
@@ -20,6 +20,15 @@ import {
   kilnPublicUrl,
 } from "@/lib/environment"
 import { accountPolicyFromRow, isEligibleAccount } from "@/lib/account-policy"
+import {
+  isUpdate,
+  notificationGroupKey,
+  updateSummary,
+  updateReviewHref,
+  updateKinds,
+  type UpdateKind,
+} from "@/lib/notification-groups"
+import { kilnOutageTag, type NotificationContent } from "@/lib/notifications"
 import { notificationDetail, notificationTitle } from "@/lib/notification-text"
 import { isPushServiceEndpoint } from "@/lib/push-endpoint"
 
@@ -42,6 +51,9 @@ export interface PushMessage {
   close?: Array<string>
   icon: string
   tag: string
+  renotify?: boolean
+  /** It's news when what it replaces on the device had another state. */
+  state?: string
   title: string
   url: string
 }
@@ -70,14 +82,9 @@ export class WebPush extends Context.Service<
     WebPush.of({
       send: (subscription, message, vapid) =>
         Effect.gen(function* () {
-          // web-push requests what Node's legacy parser reads; refuse an
-          // endpoint it would aim anywhere but the host that was checked.
-          if (
-            parseLegacyUrl(subscription.endpoint).hostname !==
-            new URL(subscription.endpoint).hostname
-          )
+          if (!isPushServiceEndpoint(subscription.endpoint))
             return yield* ExternalServiceError.make({
-              message: "Push endpoint host is ambiguous",
+              message: "Invalid push service endpoint",
               service: "web-push",
             })
           return yield* Effect.tryPromise({
@@ -109,6 +116,41 @@ export class WebPush extends Context.Service<
         }),
     })
   )
+}
+
+/** How long push services take a message sealed now, at the least. */
+export const sealedPushLifetimeMs = (12 * 60 - 5) * 60_000
+
+/**
+ * Encrypts and signs a message for one device without sending it, for a Relay
+ * to send as it is should Hearth be down. It holds none of Hearth's keys.
+ */
+export function sealPush(
+  { endpoint, keys }: PushSubscriptionInput,
+  message: Omit<PushMessage, "badge" | "icon">,
+  vapid: VapidKeys
+): KilnSealedPush {
+  const { body, headers } = webpush.generateRequestDetails(
+    { endpoint, keys },
+    JSON.stringify(pushMessage(message)),
+    {
+      TTL: 12 * 60 * 60,
+      // One that still waits for the device is replaced like one it shows.
+      topic: message.tag,
+      urgency: "high",
+      // Good for 12 hours unless it's told otherwise.
+      vapidDetails: { subject: vapidSubject(), ...vapid },
+    }
+  )
+  return {
+    body: Buffer.from(body ?? "").toString("base64"),
+    headers: Object.fromEntries(
+      Object.entries(headers).flatMap(([name, value]) =>
+        // Whoever sends it counts it.
+        name.toLowerCase() === "content-length" ? [] : [[name, String(value)]]
+      )
+    ),
+  }
 }
 
 // Push services want a way to reach whoever sends; Apple refuses localhost.
@@ -401,7 +443,25 @@ const deliverableSubscriptionsEffect = Effect.fnUntraced(function* (
   }
 })
 
+/** The users' devices that may get pushes now, each once. */
+export const pushDevicesEffect = Effect.fnUntraced(function* (
+  userIds: ReadonlyArray<string>
+) {
+  if (!userIds.length) return []
+  const { deliverable } = yield* deliverableSubscriptionsEffect(userIds)
+  const devices = new Map(
+    deliverable.map(({ auth, endpoint, p256dh }) => [
+      endpoint,
+      { endpoint, keys: { auth, p256dh } } satisfies PushSubscriptionInput,
+    ])
+  )
+  return [...devices.values()].sort((one, other) =>
+    one.endpoint < other.endpoint ? -1 : 1
+  )
+})
+
 interface PendingNotificationRow extends RowDataPacket {
+  push_due_at: number | string | null
   created_at: number | string
   data: unknown
   dismissed_at: number | string | null
@@ -415,6 +475,26 @@ interface PendingNotificationRow extends RowDataPacket {
 // down, stays in the inbox without buzzing anyone's phone.
 const pushWindowMs = 60 * 60_000
 const pushBatchSize = 200
+// Let the last few checks come due too, without cutting short an active
+// tab's chance to acknowledge each offer. Other kinds keep their deadline.
+const updateWindowMs = 1500
+const updatePlaceholders = updateKinds.map(() => "?").join(", ")
+
+function announcementKey(
+  user: string,
+  id: string,
+  content: NotificationContent
+) {
+  return JSON.stringify([user, notificationGroupKey({ id, content })])
+}
+
+// Reuse one tag per account and kind, including across claim batches. Never
+// put an account identifier or a list of hundreds of IDs on the lock screen.
+function updateTag(userId: string, kind: UpdateKind) {
+  return (
+    kind + ":" + createHash("sha256").update(userId).digest("hex").slice(0, 24)
+  )
+}
 
 /**
  * When the next notification waiting to be pushed is due, or null when none
@@ -426,10 +506,11 @@ export const nextPushDueEffect = Effect.fnUntraced(function* () {
     RowDataPacket & { due: number | string | null }
   >(
     "notifications.push.pending",
-    `SELECT MIN(COALESCE(push_due_at, 0)) AS due
+    `SELECT MIN(COALESCE(push_due_at, 0) +
+          CASE WHEN kind IN (${updatePlaceholders}) THEN ? ELSE 0 END) AS due
        FROM ${databaseTable("notification")}
       WHERE push_pending IN (1, ?)`,
-    [pushPendingWhenDue]
+    [...updateKinds, updateWindowMs, pushPendingWhenDue]
   )
   return row?.due === null || row?.due === undefined ? null : Number(row.due)
 })
@@ -448,20 +529,41 @@ const closedSincePushedEffect = Effect.fnUntraced(function* (
   if (!userIds.length) return closed
   const database = yield* Database
   const rows = yield* database.queryRows<
-    RowDataPacket & { id: string; user_id: string }
+    RowDataPacket & {
+      id: string
+      user_id: string
+      kind: string
+      settled: number | string
+    }
   >(
     "notifications.push.closed",
-    `SELECT id, user_id FROM ${databaseTable("notification")}
+    `SELECT id, user_id, kind, (read_at IS NOT NULL OR dismissed_at IS NOT NULL) AS settled FROM ${databaseTable("notification")}
       WHERE user_id IN (${userIds.map(() => "?").join(", ")})
         AND created_at >= ? AND pushed_at IS NOT NULL
-        AND (read_at IS NOT NULL OR dismissed_at IS NOT NULL)
+        AND (read_at IS NOT NULL OR dismissed_at IS NOT NULL OR kind IN (${updatePlaceholders}))
       ORDER BY created_at DESC`,
-    [...userIds, now - closeWindowMs]
+    [...userIds, now - closeWindowMs, ...updateKinds]
   )
+  // A device may still have an individual push or a summary. Keep the
+  // summary until the last pushed offer of its kind settles.
+  const settled = new Map<string, string>()
+  const open = new Set<string>()
   for (const row of rows) {
+    const kind = updateKinds.find((kind) => kind === row.kind)
+    if (kind) {
+      const tag = updateTag(row.user_id, kind)
+      if (!Number(row.settled)) {
+        open.add(tag)
+        continue
+      }
+      settled.set(tag, row.user_id)
+    }
     const ids = closed.get(row.user_id) ?? []
     if (ids.length < closeLimit) ids.push(row.id)
     closed.set(row.user_id, ids)
+  }
+  for (const [tag, user] of settled) {
+    if (!open.has(tag)) closed.get(user)?.push(tag)
   }
   return closed
 })
@@ -489,50 +591,145 @@ export const pushPendingNotificationsEffect = Effect.fn("notifications.push")(
       `SELECT 1 FROM ${databaseTable("push_subscription")} LIMIT 1`
     )
     const vapid = anySubscriptions.length ? yield* vapidKeysEffect() : null
-    const claimed = yield* database.transaction(
+    const { claimed, previous } = yield* database.transaction(
       "notifications.push.claim",
       (tx) =>
         Effect.gen(function* () {
-          const rows = yield* tx.queryRows<PendingNotificationRow>(
-            `SELECT id, user_id, kind, data, created_at, read_at, dismissed_at
+          const due = yield* tx.queryRows<PendingNotificationRow>(
+            `SELECT id, user_id, kind, data, created_at, read_at, dismissed_at, push_due_at
                FROM ${table}
               WHERE push_pending IN (1, ?)
                 AND (push_due_at IS NULL OR push_due_at <= ?)
-              ORDER BY created_at
+              ORDER BY push_due_at, created_at
               LIMIT ${pushBatchSize}
               FOR UPDATE SKIP LOCKED`,
             [pushPendingWhenDue, now]
           )
+          // An unrelated push can wake the worker mid-burst. In deadline
+          // order, only release peers once their first offer has waited.
+          const ready = new Set<string>()
+          const rows = due.filter((row) => {
+            const kind = updateKinds.find((kind) => kind === row.kind)
+            if (!kind) return true
+            const key = kind + ":" + row.user_id
+            if (Number(row.push_due_at) + updateWindowMs <= now) ready.add(key)
+            return ready.has(key)
+          })
+          // A release can be discovered over several sweeps. Check for
+          // earlier unread members before stamping this batch as pushed.
+          // A tab acknowledgement also counts as an announcement.
+          const recipients = [
+            ...new Set(
+              rows
+                .filter((row) => updateKinds.some((kind) => kind === row.kind))
+                .map((row) => row.user_id)
+            ),
+          ]
+          const previous = recipients.length
+            ? yield* tx.queryRows<
+                RowDataPacket & {
+                  id: string
+                  user_id: string
+                  kind: string
+                  data: unknown
+                  announced_at: number | string
+                }
+              >(
+                `SELECT id, user_id, kind, data, IF(pushed_at IS NULL, seen_at, 0) AS announced_at
+                 FROM ${table}
+                WHERE user_id IN (${recipients.map(() => "?").join(", ")})
+                  AND kind IN (${updatePlaceholders})
+                  AND dismissed_at IS NULL AND read_at IS NULL AND push_pending IS NULL
+                  AND (pushed_at IS NOT NULL OR seen_at IS NOT NULL)`,
+                [...recipients, ...updateKinds]
+              )
+            : []
           if (rows.length)
             yield* tx.execute(
               `UPDATE ${table} SET push_pending = NULL, pushed_at = ?
                 WHERE id IN (${rows.map(() => "?").join(", ")})`,
               [now, ...rows.map((row) => row.id)]
             )
-          return rows
+          return { claimed: rows, previous }
         })
     )
-    const pending = claimed.flatMap((row) => {
+    // A previous push covers even a large sweep split across claims. A
+    // tab can only acknowledge offers that existed when it saw the toast.
+    // Leave any unacknowledged peers from that same check eligible.
+    const announced = new Map<string, number>()
+    for (const row of previous) {
+      const decoded = decodeNotificationContent(row.kind, row.data)
+      if (Option.isNone(decoded)) continue
+      const key = announcementKey(row.user_id, row.id, decoded.value)
+      announced.set(
+        key,
+        Math.min(announced.get(key) ?? Infinity, Number(row.announced_at))
+      )
+    }
+    const groups = new Map<
+      string,
+      {
+        userId: string
+        rows: Array<{ id: string; content: NotificationContent }>
+      }
+    >()
+    for (const row of claimed) {
       if (
         row.read_at !== null ||
         row.dismissed_at !== null ||
         Number(row.created_at) < now - pushWindowMs
       )
-        return []
-      const content = decodeNotificationContent(row.kind, row.data)
-      return Option.isSome(content)
-        ? [
-            {
-              message: pushMessage({
-                body: notificationDetail(content.value) ?? undefined,
-                tag: row.id,
-                title: notificationTitle(content.value),
-                url: `/notifications/${row.id}`,
-              }),
-              userId: row.user_id,
-            },
-          ]
-        : []
+        continue
+      const decoded = decodeNotificationContent(row.kind, row.data)
+      if (Option.isNone(decoded)) continue
+      const content = decoded.value
+      if (
+        isUpdate(content) &&
+        (announced.get(announcementKey(row.user_id, row.id, content)) ??
+          Infinity) < Number(row.created_at)
+      )
+        continue
+      const key = isUpdate(content)
+        ? updateTag(row.user_id, content.kind)
+        : row.id
+      const group = groups.get(key)
+      const entry = { id: row.id, content }
+      if (group) group.rows.push(entry)
+      else groups.set(key, { userId: row.user_id, rows: [entry] })
+    }
+    const pending = Array.from(groups, ([tag, { userId, rows }]) => {
+      const first = rows[0]!
+      const { content, id } = first
+      if (rows.length > 1 && isUpdate(content)) {
+        const { title, detail } = updateSummary(rows)
+        return {
+          userId,
+          message: pushMessage({
+            body: detail,
+            // Repeats were filtered out before grouping. A fresh release
+            // should still alert when it replaces a summary on the device.
+            renotify: true,
+            tag,
+            title,
+            url: updateReviewHref(content.kind),
+          }),
+        }
+      }
+      return {
+        userId,
+        message: pushMessage({
+          body: notificationDetail(content) ?? undefined,
+          ...(content.kind === "kiln.unreachable"
+            ? // A Relay may have said so already.
+              {
+                state: content.resolvedAt === null ? "down" : "over",
+                tag: kilnOutageTag,
+              }
+            : { tag: id }),
+          title: notificationTitle(content),
+          url: `/notifications/${id}`,
+        }),
+      }
     })
     if (!pending.length || !vapid) return claimed.length
 

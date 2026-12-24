@@ -1,9 +1,16 @@
 import { createServerFn, createServerOnlyFn } from "@tanstack/react-start"
-import { relayIdSchema } from "@workspace/contracts"
+import {
+  relayIdSchema,
+  type RelaySystemUpdate,
+  updateWaitingPhase,
+} from "@workspace/contracts"
 import { Effect, Option } from "effect"
 import { z } from "zod"
 
-import { kilnReleaseManifestEffect } from "@/effect/github-releases"
+import {
+  kilnReleaseManifestEffect,
+  type PublicKilnRelease,
+} from "@/effect/github-releases"
 import { promiseEffect, recoverPromise } from "@/effect/promise"
 import {
   checkKilnReleasesEffect,
@@ -27,21 +34,28 @@ import { grantHasPermission } from "@/lib/permissions"
 import type { PersistedRelay } from "@/lib/relay-registry"
 import { listPersistedRelays } from "@/lib/relay-registry"
 import {
+  channelReleases,
   compareLatestReleaseVersion,
   findKilnRelease,
+  kilnImageChannel,
 } from "@/lib/release-version"
 import {
-  updateTargetVersion,
+  systemUpdateRequest,
   validateUpdateManifest,
 } from "@/lib/update-manifest"
 import { exclusive, hearthKey, partKey, relayKey } from "@/operations/lanes"
 import {
   operation,
   runOperationPromise,
+  type OperationCaller,
   signedIn,
 } from "@/operations/operation"
 import { requireEligibleResourceUser } from "@/server/auth"
 import { authorizedRelay } from "@/server/relay-access"
+import {
+  endRelayWaitOperation,
+  relayWorkWait,
+} from "@/server/relay-work.server"
 
 const componentSchema = z.enum(["hearth", "relay"])
 const startUpdateTargetSchema = z.object({
@@ -49,6 +63,8 @@ const startUpdateTargetSchema = z.object({
   relayId: z.string().min(1).nullable(),
 })
 const startUpdatesSchema = z.object({
+  // Without waiting for the Relays' deployments and restores.
+  now: z.boolean().optional(),
   // Names the updates this request starts, so the browser can find them in
   // the Relays' snapshots if the reply is lost.
   requestId: z.uuid().optional(),
@@ -110,11 +126,12 @@ async function requireUpdateAccess() {
   return requireEligibleResourceUser()
 }
 
+/** The Relays a person may update, or every one when Hearth updates itself. */
 async function updateRelaysForUser(
-  user: Awaited<ReturnType<typeof requireEligibleResourceUser>>
+  user: Awaited<ReturnType<typeof requireEligibleResourceUser>> | null
 ): Promise<Array<PersistedRelay>> {
   const relays = (await listPersistedRelays()).filter((relay) => relay.enabled)
-  if (isPlatformAdmin(user)) return relays
+  if (!user || isPlatformAdmin(user)) return relays
   const grants = await listUserGrants(user.id)
   const allowed = new Set(
     grants.flatMap((grant) =>
@@ -178,7 +195,7 @@ export const getUpdateIndicator = createServerFn({ method: "GET" }).handler(
     ])
     if (
       (platformAdmin && connection.isHearthUpdating()) ||
-      relays.some((relay) => connection.isRelayUpdating(relay.id))
+      relays.some((relay) => connection.isRelayUpdateStarted(relay.id))
     ) {
       return "updating"
     }
@@ -250,7 +267,9 @@ const updateOverviewEffect = Effect.fnUntraced(function* ({
         // The versions each component ran before, so the changelog can show
         // where it came from. Recording them is best effort.
         recordComponentVersionsEffect([
-          ...(platformAdmin ? [{ key: "hearth", version: currentVersion }] : []),
+          ...(platformAdmin
+            ? [{ key: "hearth", version: currentVersion }]
+            : []),
           ...relayRows.map((relay) => ({
             key: `relay:${relay.relayId}`,
             version: relay.currentVersion,
@@ -356,7 +375,10 @@ export const getUpdateEligibility = createServerFn({ method: "GET" }).handler(
                         pending: true as const,
                         relayId: relay.id,
                       }),
-                      onSome: (answer) => ({ ...answer, pending: false as const }),
+                      onSome: (answer) => ({
+                        ...answer,
+                        pending: false as const,
+                      }),
                     })
                   )
                 )
@@ -441,9 +463,7 @@ function awaitSharedAnswer<A>(key: string, run: () => Promise<A>) {
   })
 }
 
-export type UpdateEligibility = Awaited<
-  ReturnType<typeof getUpdateEligibility>
->
+export type UpdateEligibility = Awaited<ReturnType<typeof getUpdateEligibility>>
 
 // Asks a Relay about its own container. One Hearth knows is away is shown
 // unavailable at once: it reconnects by itself, and asking would only wait
@@ -502,6 +522,8 @@ const findHearthTarget = Effect.fnUntraced(function* (
       Effect.map((inspection) =>
         inspection.component === "hearth" && inspection.sameInstallation
           ? {
+              container: inspection.container,
+              currentImage: inspection.currentImage,
               currentVersion: inspection.currentVersion,
               eligible: inspection.eligible,
               reason: inspection.reason,
@@ -540,7 +562,9 @@ const findHearthTarget = Effect.fnUntraced(function* (
           candidates.map((relay) =>
             inspectOn(relay).pipe(
               Effect.flatMap((found) =>
-                found ? Effect.succeed(found) : Effect.fail("elsewhere" as const)
+                found
+                  ? Effect.succeed(found)
+                  : Effect.fail("elsewhere" as const)
               )
             )
           )
@@ -548,6 +572,144 @@ const findHearthTarget = Effect.fnUntraced(function* (
   hearthRelayId = target?.relayId ?? null
   return target
 })
+
+// Unattended updates check the whole installation before replacing anything.
+// An unreachable or externally managed outdated Relay should surface in the
+// schedule run instead of leaving a partially upgraded installation. They
+// stay on the channel Kiln follows: the tag of Hearth's container, or with
+// that out of sight or pinned, the tag every updatable Relay shares.
+export const inspectKilnForUpdate = createServerOnlyFn(
+  async (
+    // Null when Kiln's own Update Kiln automation asks.
+    user: Awaited<ReturnType<typeof requireEligibleResourceUser>> | null,
+    feed: ReadonlyArray<PublicKilnRelease>
+  ) => {
+    if (user && !isPlatformAdmin(user))
+      throw new Error("Only a platform administrator can update Kiln")
+    const [relays, connection, hostname] = await Promise.all([
+      updateRelaysForUser(user),
+      import("@/lib/relay-connection"),
+      getContainerHostname(),
+    ])
+    const [hearth, inspections] = await runAppEffect(
+      "Updates.inspectKiln",
+      Effect.all(
+        [
+          findHearthTarget(relays, hostname, connection),
+          Effect.forEach(
+            relays,
+            (relay) =>
+              inspectSystem(relay, {}, connection).pipe(
+                Effect.map((inspection) => ({ inspection, relay }))
+              ),
+            { concurrency: 8 }
+          ),
+        ],
+        { concurrency: 2 }
+      )
+    )
+    const hearthChannel = hearth && kilnImageChannel(hearth.currentImage)
+    const channels = new Set(
+      hearthChannel
+        ? [hearthChannel]
+        : inspections.flatMap(({ inspection }) =>
+            inspection.component === "relay" && inspection.eligible
+              ? [kilnImageChannel(inspection.currentImage)]
+              : []
+          )
+    )
+    const [channel] = channels
+    if (channels.size !== 1 || !channel) {
+      throw new Error(
+        "Can't tell whether Kiln follows stable or nightly releases: run Hearth from :latest or :latest-nightly, or every Relay from the same one"
+      )
+    }
+    const listed = channelReleases(channel, feed)
+    const [newest] = listed
+    // No release on its channel, so nothing to install.
+    if (!newest) return { batches: [], manifest: null, releases: listed }
+    const versionOf = ({ inspection, relay }: (typeof inspections)[number]) =>
+      connection.relayConnectionNode(relay.id)?.version ??
+      inspection.currentVersion
+    const behind =
+      hearthBehindLatest(listed) ||
+      inspections.some(
+        (found) => compareLatestReleaseVersion(versionOf(found), listed) !== 0
+      )
+    if (!behind) return { batches: [], manifest: null, releases: listed }
+    // A promoted stable runs the nightly version it was built as, which its
+    // manifest names, so what already runs that build is current too.
+    const manifest = await runAppEffect(
+      "Updates.manifest",
+      kilnReleaseManifestEffect(newest.tag)
+    )
+    validateUpdateManifest(manifest, newest.version, "relay")
+    const releases =
+      manifest.imageVersion === undefined
+        ? listed
+        : [
+            {
+              ...newest,
+              aliases: [...newest.aliases, manifest.imageVersion],
+            },
+            ...listed.slice(1),
+          ]
+    const updateHearth = hearthBehindLatest(releases)
+    if (updateHearth && !hearth?.eligible) {
+      throw new Error(
+        hearth?.reason ??
+          "Hearth updates require a paired Relay on the same Docker host"
+      )
+    }
+    const batches: Array<{
+      relayId: string
+      targets: Array<{
+        component: "hearth" | "relay"
+        targetContainer: string
+      }>
+    }> = []
+    const refused: Array<string> = []
+    for (const found of inspections) {
+      const { inspection, relay } = found
+      const comparison = compareLatestReleaseVersion(versionOf(found), releases)
+      const targets: (typeof batches)[number]["targets"] = []
+      if (updateHearth && hearth?.relayId === relay.id) {
+        targets.push({ component: "hearth", targetContainer: hearth.container })
+      }
+      if (comparison !== 0) {
+        if (
+          comparison !== 1 ||
+          inspection.component !== "relay" ||
+          !inspection.eligible
+        ) {
+          refused.push(
+            `${relay.name}: ${inspection.reason ?? "Cannot verify an upgrade to this release"}`
+          )
+          continue
+        }
+        targets.push({
+          component: "relay",
+          targetContainer: inspection.container,
+        })
+      }
+      if (targets.length === 0) continue
+      // Inspecting needs only reading. Check updating is allowed before
+      // anything is replaced, or Hearth could update and a Relay refuse.
+      if (
+        relay.role !== "full_access" &&
+        !relay.actions.includes("relay.update")
+      ) {
+        refused.push(
+          `${relay.name}: Hearth isn't allowed to update it. Give Hearth's pairing the relay.update action`
+        )
+        continue
+      }
+      batches.push({ relayId: relay.id, targets })
+    }
+    if (refused.length > 0) throw new Error(refused.join("; "))
+    return { batches, manifest, releases }
+  }
+)
 
 // The timeout covers connecting as well as the request, which the request's
 // own timeout doesn't.
@@ -570,8 +732,7 @@ function inspectSystem(
   }).pipe(
     Effect.timeoutOrElse({
       duration: inspectTimeoutMs,
-      orElse: () =>
-        Effect.fail(new Error("The Relay didn't answer in time")),
+      orElse: () => Effect.fail(new Error("The Relay didn't answer in time")),
     }),
     Effect.map((result) => systemInspectionSchema.parse(result))
   )
@@ -614,23 +775,21 @@ export type LatestKilnReleases = Awaited<
 const checkReleases = operation<void>()({
   name: "updates.checkReleases",
   doing: "Checking for Kiln releases",
+  // Checks spend Hearth's GitHub requests, so only those who can update
+  // something may ask for one. Kiln's own automation checks as Hearth.
   authorize: ({ user }) =>
-    signedIn(user).pipe(
-      Effect.tap((person) =>
-        promiseEffect(async () => {
-          // Checks spend Hearth's GitHub requests, so only those who can
-          // update something may ask for one.
-          if (
-            !isPlatformAdmin(person) &&
-            (await updateRelaysForUser(person)).length === 0
-          ) {
-            throw PermissionDeniedError.make({
-              message: "You don't have permission to update Kiln",
-            })
-          }
+    promiseEffect(async () => {
+      if (
+        user &&
+        !isPlatformAdmin(user) &&
+        (await updateRelaysForUser(user)).length === 0
+      ) {
+        throw PermissionDeniedError.make({
+          message: "You don't have permission to update Kiln",
         })
-      )
-    ),
+      }
+      return user
+    }),
   locks: () => [],
   run: ({ context: user }) =>
     promiseEffect(async () => {
@@ -639,14 +798,15 @@ const checkReleases = operation<void>()({
         checkKilnReleasesEffect()
       )
       // The admin who checked sees what it found; the others hear of it now.
-      if (!checked.failed && isPlatformAdmin(user)) {
+      // When Kiln checks for itself, every administrator hears of it.
+      if (!checked.failed && (user === null || isPlatformAdmin(user))) {
         const { notifyLatestKilnReleaseEffect } =
           await import("@/lib/kiln-update-notifications")
         await runAppEffect(
           "updates.check-releases.notify",
           notifyLatestKilnReleaseEffect(
             import.meta.env.VITE_KILN_VERSION,
-            user.id
+            user?.id ?? null
           ).pipe(
             Effect.catchCause((cause) =>
               Effect.logWarning("Could not announce Kiln releases", cause)
@@ -656,14 +816,16 @@ const checkReleases = operation<void>()({
       }
       return checked
     }),
-  audit: () => ({ id: "releases", kind: "platform" }),
+  // Kiln's own checks show in its automation's history, not Activity.
+  audit: ({ user }) => (user ? { id: "releases", kind: "platform" } : null),
 })
 
+export const runReleaseCheck = createServerOnlyFn((caller: OperationCaller) =>
+  runOperationPromise(checkReleases, undefined, caller)
+)
+
 export const checkForKilnReleases = createServerFn({ method: "POST" }).handler(
-  async () =>
-    runOperationPromise(checkReleases, undefined, {
-      user: await requireUpdateAccess(),
-    })
+  async () => runReleaseCheck({ user: await requireUpdateAccess() })
 )
 
 // The release this Relay runs, by name, and for those who can update it the
@@ -790,6 +952,29 @@ const handOverUpdates = operation<{
   }),
 })
 
+/**
+ * The updates asked for, when their Relay already waits to begin them, as
+ * ones a schedule or someone else started. Asking again joins them, since the
+ * Relay refuses a second.
+ */
+function waitingUpdates(
+  reported: ReadonlyArray<RelaySystemUpdate> | null,
+  targets: ReadonlyArray<{ readonly component: "hearth" | "relay" }>,
+  version: string
+): ReadonlyArray<RelaySystemUpdate> | null {
+  const waiting = targets.flatMap(
+    ({ component }) =>
+      reported?.find(
+        (update) =>
+          update.component === component &&
+          update.status === "running" &&
+          update.phase === updateWaitingPhase &&
+          update.version === version
+      ) ?? []
+  )
+  return waiting.length === targets.length ? waiting : null
+}
+
 export const startSystemUpdates = createServerFn({ method: "POST" })
   .validator(startUpdatesSchema)
   .handler(async ({ data }) => {
@@ -819,19 +1004,22 @@ export const startSystemUpdates = createServerFn({ method: "POST" })
         started: [],
       }
     }
-    const [manifest, relays, { relayRpc }, hearthContainer] = await Promise.all(
-      [
-        runAppEffect(
-          "updates.manifest",
-          kilnReleaseManifestEffect(latestRelease.tag)
-        ),
-        updateRelaysForUser(user),
-        import("@/lib/relay-connection"),
-        data.targets.some(({ component }) => component === "hearth")
-          ? getContainerHostname()
-          : Promise.resolve(null),
-      ]
-    )
+    const [
+      manifest,
+      relays,
+      { relayRpc, relaySystemUpdates },
+      hearthContainer,
+    ] = await Promise.all([
+      runAppEffect(
+        "updates.manifest",
+        kilnReleaseManifestEffect(latestRelease.tag)
+      ),
+      updateRelaysForUser(user),
+      import("@/lib/relay-connection"),
+      data.targets.some(({ component }) => component === "hearth")
+        ? getContainerHostname()
+        : Promise.resolve(null),
+    ])
     const prepared = await Effect.runPromise(
       Effect.forEach(
         data.targets,
@@ -877,9 +1065,6 @@ export const startSystemUpdates = createServerFn({ method: "POST" })
                 component: requested.component,
                 relay,
                 targetContainer: inspection.container,
-                targetImage: immutableImage(
-                  manifest.components[requested.component]
-                ),
               }
             },
             catch: (cause) => cause,
@@ -934,7 +1119,6 @@ export const startSystemUpdates = createServerFn({ method: "POST" })
         targets: Array<{
           component: "hearth" | "relay"
           targetContainer: string
-          targetImage: string
         }>
       }
     >()
@@ -947,44 +1131,40 @@ export const startSystemUpdates = createServerFn({ method: "POST" })
       group.targets.push({
         component: result.target.component,
         targetContainer: result.target.targetContainer,
-        targetImage: result.target.targetImage,
       })
       groups.set(result.target.relay.id, group)
     }
 
-    const targetVersion = updateTargetVersion(manifest)
     const batchResults = await Effect.runPromise(
       Effect.forEach(
         groups.values(),
         (group) =>
           Effect.tryPromise({
             try: async () => {
-              const legacyTarget =
-                group.targets.length === 1 ? group.targets[0] : undefined
+              const waiting = waitingUpdates(
+                relaySystemUpdates(group.relay.id),
+                group.targets,
+                latestRelease.version
+              )
+              if (waiting) {
+                if (data.now) {
+                  await runOperationPromise(
+                    endRelayWaitOperation,
+                    { before: "update", relayId: group.relay.id },
+                    { user }
+                  )
+                }
+                return { group, operations: waiting }
+              }
               const operations = await runOperationPromise(
                 handOverUpdates,
                 {
                   components: group.targets.map(({ component }) => component),
                   relay: group.relay,
-                  request: {
-                    helperImage: immutableImage(manifest.components.relay),
-                    ...(data.requestId ? { requestId: data.requestId } : {}),
-                    targets: group.targets.map((target) => ({
-                      targetContainer: target.targetContainer,
-                      targetImage: target.targetImage,
-                      version: targetVersion,
-                    })),
-                    // A single target can also be understood by Relays from
-                    // before batched updates, preserving the rolling upgrade
-                    // path.
-                    ...(legacyTarget
-                      ? {
-                          targetContainer: legacyTarget.targetContainer,
-                          targetImage: legacyTarget.targetImage,
-                          version: targetVersion,
-                        }
-                      : {}),
-                  },
+                  request: systemUpdateRequest(manifest, group.targets, {
+                    requestId: data.requestId,
+                    waitMs: data.now ? 0 : await relayWorkWait(group.relay.id),
+                  }),
                 },
                 { user }
               )
@@ -1170,10 +1350,6 @@ function hearthBehindLatest(
     compareLatestReleaseVersion(import.meta.env.VITE_KILN_VERSION, releases) ===
       1
   )
-}
-
-function immutableImage(component: { digest: string; image: string }): string {
-  return `${component.image}@${component.digest}`
 }
 
 function errorMessage(cause: unknown): string {

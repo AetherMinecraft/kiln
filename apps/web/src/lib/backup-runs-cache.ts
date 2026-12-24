@@ -1,212 +1,121 @@
-import {
-  type InfiniteData,
-  type QueryKey,
-  type QueryClient,
-  replaceEqualDeep,
-} from "@tanstack/react-query"
+import type { InfiniteData, QueryClient } from "@tanstack/react-query"
 
 import type {
   BackupRun,
   BackupRunsPage,
   BackupRunsQuery,
 } from "@/lib/backup-runs"
-import {
-  backupRunsInputFromQueryKey,
-  backupRunsQueryKey,
-  normalizeBackupRunsQuery,
-} from "@/lib/backup-runs"
-import { getBackupRunsPage } from "@/server/backups"
+import { backupRunsInputFromQueryKey } from "@/lib/backup-runs"
+import { rereadInfiniteList } from "@/lib/infinite-list"
+import { backupRunsInfiniteQueryOptions } from "@/lib/query-options"
 
-export async function resetBackupRunsToFirstPage(
+/** Reads a list again as far as it's loaded. */
+export function rereadBackupRuns(
   queryClient: QueryClient,
   input: BackupRunsQuery,
   signal?: AbortSignal
 ): Promise<void> {
-  const normalized = normalizeBackupRunsQuery(input)
-  const { cursor: _, ...query } = normalized
-  const queryKey = backupRunsQueryKey(query)
-  signal?.throwIfAborted()
-  await queryClient.cancelQueries({ exact: true, queryKey }, { silent: true })
-  signal?.throwIfAborted()
-  const firstPage = await getBackupRunsPage({
-    data: { ...query, cursor: null },
-    signal,
-  })
-  signal?.throwIfAborted()
-  queryClient.setQueryData<InfiniteData<BackupRunsPage, string | null>>(
-    queryKey,
-    { pageParams: [null], pages: [firstPage] }
-  )
-}
-
-export async function resetActiveBackupRunsToFirstPage(
-  queryClient: QueryClient,
-  signal?: AbortSignal
-): Promise<void> {
-  signal?.throwIfAborted()
-  const active = queryClient
-    .getQueryCache()
-    .findAll({ queryKey: ["backups", "runs"], type: "active" })
-  await Promise.all(
-    active.flatMap((query) => {
-      const input = backupRunsInputFromQueryKey(query.queryKey)
-      return input
-        ? [resetBackupRunsToFirstPage(queryClient, input, signal)]
-        : []
-    })
-  )
-}
-
-export async function refreshActiveBackupRunsFirstPages(
-  queryClient: QueryClient,
-  signal?: AbortSignal
-): Promise<void> {
-  signal?.throwIfAborted()
-  const active = queryClient
-    .getQueryCache()
-    .findAll({ queryKey: ["backups", "runs"], type: "active" })
-  await Promise.all(
-    active.flatMap((query) => {
-      const input = backupRunsInputFromQueryKey(query.queryKey)
-      return input
-        ? [refreshBackupRunsFirstPage(queryClient, input, signal)]
-        : []
-    })
-  )
-}
-
-async function refreshBackupRunsFirstPage(
-  queryClient: QueryClient,
-  input: BackupRunsQuery,
-  signal?: AbortSignal
-): Promise<void> {
-  const normalized = normalizeBackupRunsQuery(input)
-  const { cursor: _, ...query } = normalized
-  const queryKey = backupRunsQueryKey(query)
-  signal?.throwIfAborted()
-  const firstPage = await getBackupRunsPage({
-    data: { ...query, cursor: null },
-    signal,
-  })
-  await commitRefreshedBackupRunsFirstPage(
+  return rereadInfiniteList(
     queryClient,
-    queryKey,
-    firstPage,
+    backupRunsInfiniteQueryOptions(input),
     signal
   )
 }
 
-async function commitRefreshedBackupRunsFirstPage(
+export async function rereadShownBackupRuns(
   queryClient: QueryClient,
-  queryKey: QueryKey,
-  firstPage: BackupRunsPage,
   signal?: AbortSignal
 ): Promise<void> {
   signal?.throwIfAborted()
-  const current = queryClient.getQueryData<
-    InfiniteData<BackupRunsPage, string | null>
-  >(queryKey)
-  if (!backupRunsFirstPageBoundaryIsStable(current, firstPage)) {
-    await queryClient.cancelQueries({ exact: true, queryKey }, { silent: true })
-  }
-  signal?.throwIfAborted()
-  queryClient.setQueryData<InfiniteData<BackupRunsPage, string | null>>(
-    queryKey,
-    (latest) => mergeRefreshedBackupRunsFirstPage(latest, firstPage)
-  )
-}
-
-function mergeRefreshedBackupRunsFirstPage(
-  current: InfiniteData<BackupRunsPage, string | null> | undefined,
-  firstPage: BackupRunsPage
-): InfiniteData<BackupRunsPage, string | null> {
-  if (!current || current.pages.length === 0) {
-    return { pageParams: [null], pages: [firstPage] }
-  }
-  const currentFirstPage = current.pages[0]
-  const refreshedFirstPage = replaceEqualDeep(currentFirstPage, firstPage)
-  if (refreshedFirstPage === currentFirstPage) return current
-
-  if (backupRunsFirstPageBoundaryIsStable(current, refreshedFirstPage)) {
-    return {
-      ...current,
-      pages: [refreshedFirstPage, ...current.pages.slice(1)],
-    }
-  }
-  return { pageParams: [null], pages: [refreshedFirstPage] }
-}
-
-function backupRunsFirstPageBoundaryIsStable(
-  current: InfiniteData<BackupRunsPage, string | null> | undefined,
-  refreshedFirstPage: BackupRunsPage
-): boolean {
-  const currentFirstPage = current?.pages[0]
-  return Boolean(
-    currentFirstPage &&
-    currentFirstPage.nextCursor === refreshedFirstPage.nextCursor &&
-    currentFirstPage.items.length === refreshedFirstPage.items.length &&
-    currentFirstPage.items.every(
-      (backup, index) => backup.id === refreshedFirstPage.items[index]?.id
-    )
+  const active = queryClient
+    .getQueryCache()
+    .findAll({ queryKey: ["backups", "runs"], type: "active" })
+  await Promise.all(
+    active.flatMap((query) => {
+      const input = backupRunsInputFromQueryKey(query.queryKey)
+      return input ? [rereadBackupRuns(queryClient, input, signal)] : []
+    })
   )
 }
 
 export type BackupRunPatch =
   | { kind: "noop" }
-  | { kind: "reset" }
+  | { kind: "reread" }
   | {
       data: InfiniteData<BackupRunsPage, string | null>
       kind: "update"
     }
 
+/** Puts one backup into a list as it is now, or takes it out. */
 export function patchBackupRunsData(
   data: InfiniteData<BackupRunsPage, string | null> | undefined,
   backupId: string,
   replacement: BackupRun | null,
-  sort: BackupRunsQuery["sort"]
+  { direction, sort }: Pick<BackupRunsQuery, "direction" | "sort">
 ): BackupRunPatch {
-  if (!data || data.pages.length === 0) {
-    return replacement ? { kind: "reset" } : { kind: "noop" }
-  }
+  const last = data?.pages.at(-1)
+  if (!data || !last) return { kind: replacement ? "reread" : "noop" }
   const existing = findBackupRun(data.pages, backupId)
-  if (!existing) {
-    return replacement ? { kind: "reset" } : { kind: "noop" }
-  }
-  if (!replacement) {
+  if (!existing && !replacement) return { kind: "noop" }
+
+  if (
+    existing &&
+    replacement &&
+    (existing.orderKey.value === replacement.orderKey.value ||
+      // One that's still running would move with every size it reports.
+      (sort === "size" && backupRunIsActive(replacement)))
+  ) {
     const pages = data.pages.map((page) => ({
       ...page,
-      items: page.items.filter((backup) => backup.id !== backupId),
+      // Its order stays the one it's placed by, so it moves once it finishes.
+      items: page.items.map((run) =>
+        run.id === backupId ? { ...replacement, orderKey: run.orderKey } : run
+      ),
     }))
-    const pageParams = [...data.pageParams]
-    while (pages.length > 1 && pages.at(-1)?.items.length === 0) {
-      pages.pop()
-      pageParams.pop()
+    return { data: { ...data, pages }, kind: "update" }
+  }
+
+  // The next page starts after the last row that's loaded. Without that row,
+  // what belongs around it could be missed.
+  if (last.nextCursor !== null && last.items.at(-1)?.id === backupId) {
+    return { kind: "reread" }
+  }
+  const pages = data.pages.map((page) => ({
+    ...page,
+    items: page.items.filter(({ id }) => id !== backupId),
+  }))
+  if (replacement) {
+    const comesFirst = (other: BackupRun) =>
+      compareBackupRuns(replacement, other, direction) < 0
+    const page = pages.find(({ items }) => items.some(comesFirst))
+    if (page) {
+      page.items.splice(page.items.findIndex(comesFirst), 0, replacement)
+    } else if (last.nextCursor === null) {
+      pages.at(-1)?.items.push(replacement)
+    } else if (!existing) {
+      // Past what's loaded, it comes with the next page.
+      return { kind: "noop" }
     }
-    if (
-      pages.every((page) => page.items.length === 0) &&
-      pages.some((page) => page.nextCursor !== null)
-    ) {
-      return { kind: "reset" }
-    }
-    return { data: { pageParams, pages }, kind: "update" }
   }
-  const orderChanged = existing.orderKey.value !== replacement.orderKey.value
-  const canPatchChangedOrder = sort === "size" && backupRunIsActive(replacement)
-  if (orderChanged && sort !== "createdAt" && !canPatchChangedOrder) {
-    return { kind: "reset" }
+  return { data: { ...data, pages }, kind: "update" }
+}
+
+// As Hearth orders them: by value, those without one last either way, then ID.
+function compareBackupRuns(
+  { orderKey: left }: BackupRun,
+  { orderKey: right }: BackupRun,
+  direction: BackupRunsQuery["direction"]
+): number {
+  if (left.value !== right.value) {
+    if (left.value === null) return 1
+    if (right.value === null) return -1
   }
-  return {
-    data: {
-      ...data,
-      pages: data.pages.map((page) => ({
-        ...page,
-        items: page.items.map((backup) =>
-          backup.id === replacement.id ? replacement : backup
-        ),
-      })),
-    },
-    kind: "update",
-  }
+  const [first, second] =
+    left.value === null || right.value === null || left.value === right.value
+      ? [left.id, right.id]
+      : [left.value, right.value]
+  const ascending = first < second ? -1 : first > second ? 1 : 0
+  return direction === "asc" ? ascending : -ascending
 }
 
 function findBackupRun(

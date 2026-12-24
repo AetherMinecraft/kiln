@@ -51,22 +51,6 @@ export interface AuditTarget {
   readonly kind: string
 }
 
-export interface AuditEvent {
-  readonly action: string
-  readonly actor: AuditActor
-  readonly details: Readonly<
-    Record<string, string | ConfigurationSummary>
-  > | null
-  readonly errorCode: string | null
-  readonly finishedAt: number | null
-  readonly id: string
-  readonly occurredAt: number
-  readonly operationId: string | null
-  readonly outcome: AuditOutcome
-  readonly relayId: string | null
-  readonly target: AuditTarget
-}
-
 /**
  * The actor a Relay request's subject names: a user, a CLI credential acting
  * for a user (`cli/<credential>/<user>`), or Hearth itself.
@@ -409,6 +393,10 @@ export interface ActivityAuditEvent {
  * the game servers named.
  */
 export interface ActivityAuditQuery {
+  /** Goes on after this record, or with no ID, from before this time. */
+  readonly before?:
+    | { readonly id: string | null; readonly occurredAt: number }
+    | undefined
   readonly from?: number | undefined
   readonly to?: number | undefined
   readonly limit: number
@@ -458,6 +446,13 @@ export const listActivityAuditEvents = Effect.fn("audit.listActivity")(
          FROM ${databaseTable("audit_event")} a
          LEFT JOIN ${databaseTable("configuration_revision")} r ON r.operation_id=a.operation_id AND r.confirmed=1
         WHERE activity = 1 AND a.relay_id = ?
+          ${
+            query.before === undefined
+              ? ""
+              : query.before.id === null
+                ? "AND finished_at < ?"
+                : "AND finished_at <= ? AND (finished_at < ? OR id < ?)"
+          }
           ${query.from === undefined ? "" : "AND finished_at >= ?"}
           ${query.to === undefined ? "" : "AND finished_at <= ?"}
           ${reach.kind === "relay" ? "" : "AND a.target_kind = ?"}
@@ -470,6 +465,15 @@ export const listActivityAuditEvents = Effect.fn("audit.listActivity")(
         LIMIT ?`,
       [
         query.relayId,
+        ...(query.before === undefined
+          ? []
+          : query.before.id === null
+            ? [query.before.occurredAt]
+            : [
+                query.before.occurredAt,
+                query.before.occurredAt,
+                query.before.id,
+              ]),
         ...(query.from === undefined ? [] : [query.from]),
         ...(query.to === undefined ? [] : [query.to]),
         ...(reach.kind === "relay" ? [] : [scopeType("server")]),
@@ -611,59 +615,4 @@ export const reconcilePendingRelayChanges = Effect.fn(
     if (rows.length < RECONCILE_PAGE || !last) return unsettled
     after = { id: last.id, occurredAt: Number(last.occurred_at) }
   }
-})
-
-interface AuditRow extends RowDataPacket {
-  action: string
-  actor_credential_id: string | null
-  actor_kind: AuditActor["kind"]
-  actor_user_id: string | null
-  details: unknown
-  error_code: string | null
-  finished_at: number | string | null
-  id: string
-  occurred_at: number | string
-  operation_id: string | null
-  outcome: AuditOutcome
-  relay_id: string | null
-  target_id: string
-  target_kind: string
-}
-
-/** The newest audit events, optionally for one target, newest first. */
-export const listAuditEvents = Effect.fn("audit.list")(function* (options: {
-  readonly limit: number
-  readonly target?: AuditTarget
-}) {
-  const database = yield* Database
-  const rows = yield* database.queryRows<AuditRow>(
-    "audit.list",
-    `SELECT * FROM ${databaseTable("audit_event")}
-      ${options.target ? "WHERE target_kind = ? AND target_id = ?" : ""}
-      ORDER BY occurred_at DESC, id DESC
-      LIMIT ?`,
-    [
-      ...(options.target ? [options.target.kind, options.target.id] : []),
-      Math.min(Math.max(options.limit, 1), 500),
-    ]
-  )
-  return rows.map((row): AuditEvent => ({
-    action: row.action,
-    actor: {
-      credentialId: row.actor_credential_id,
-      kind: row.actor_kind,
-      userId: row.actor_user_id,
-    },
-    details: Predicate.isObject(row.details)
-      ? (row.details as Record<string, string | ConfigurationSummary>)
-      : null,
-    errorCode: row.error_code,
-    finishedAt: row.finished_at === null ? null : Number(row.finished_at),
-    id: row.id,
-    occurredAt: Number(row.occurred_at),
-    operationId: row.operation_id,
-    outcome: row.outcome,
-    relayId: row.relay_id,
-    target: { id: row.target_id, kind: row.target_kind },
-  }))
 })
