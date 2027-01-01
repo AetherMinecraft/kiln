@@ -163,6 +163,12 @@ import {
 import { alertPageSize, type AlertScope } from "@/lib/alerts"
 import { getUptime, getUptimePreferences } from "@/server/uptime"
 import { getAlertChannels } from "@/server/alert-channels"
+import {
+  getMyWorkspaces,
+  getRelayWorkspaces,
+  getWorkspace,
+  getWorkspaceDirectory,
+} from "@/server/workspaces"
 import { getAlerts } from "@/server/alerts"
 import {
   getAppDeployments,
@@ -181,6 +187,7 @@ import { getTags } from "@/server/tags"
 import { getRepositoryKilnFile } from "@/server/kiln-file"
 import {
   getAppBricks,
+  getAppBrickSettings,
   getAppConfig,
   getAppDirectory,
   getAppOwner,
@@ -211,6 +218,14 @@ export const queryKeys = {
     preferences: ["uptime", "preferences"] as const,
   },
   alertChannels: ["alert-channels"] as const,
+  workspaces: {
+    all: ["workspaces"] as const,
+    detail: (id: string) => ["workspaces", "detail", id] as const,
+    details: ["workspaces", "detail"] as const,
+    directory: ["workspaces", "directory"] as const,
+    forRelays: ["workspaces", "relays"] as const,
+    mine: ["workspaces", "mine"] as const,
+  },
   alerts: {
     all: ["alerts"] as const,
     open: ["alerts", "open"] as const,
@@ -332,6 +347,9 @@ export const queryKeys = {
     all: ["apps"] as const,
     config: (relayId: string, appId: string) =>
       ["apps", relayId, appId, "config"] as const,
+    // Under its config, which it is read again with.
+    brickSettings: (relayId: string, appId: string) =>
+      ["apps", relayId, appId, "config", "brick-settings"] as const,
     directory: ["apps", "directory"] as const,
   },
   instanceGroups: {
@@ -624,9 +642,9 @@ export function resourceUserCountQueryOptions(scope: {
   })
 }
 
-// Who owns a resource, or null when the platform does. Keyed under the
-// Access page's own queries, so a transfer refreshes it; nothing announces
-// an owner renaming themselves, so it goes stale after a while too.
+// The workspace that owns a resource. Keyed under the Access page's own
+// queries, so a transfer refreshes it. Not everyone who sees it is told when
+// it's renamed, so it goes stale after a while too.
 export function resourceOwnerQueryOptions(scope: {
   relayId: string
   resourceId: string
@@ -873,9 +891,9 @@ export function appDirectoryQueryOptions() {
   })
 }
 
-// Who created the app, outside "apps" so its changes don't refetch it. Like
-// a resource's owner, it goes stale after a while for owners who rename
-// themselves.
+// The workspace that owns the app, and who's in charge of it, outside "apps" so
+// its changes don't refetch it. It goes stale after a while, like a resource's
+// owner.
 export function appOwnerQueryOptions(relayId: string, appId: string) {
   return queryOptions({
     queryKey: ["app-owner", relayId, appId] as const,
@@ -889,6 +907,15 @@ export function appConfigQueryOptions(relayId: string, appId: string) {
   return queryOptions({
     queryKey: queryKeys.apps.config(relayId, appId),
     queryFn: () => getAppConfig({ data: { appId, relayId } }),
+    staleTime: 30_000,
+  })
+}
+
+/** The answers of its Brick an App can change while it follows it. */
+export function appBrickSettingsQueryOptions(relayId: string, appId: string) {
+  return queryOptions({
+    queryKey: queryKeys.apps.brickSettings(relayId, appId),
+    queryFn: () => getAppBrickSettings({ data: { appId, relayId } }),
     staleTime: 30_000,
   })
 }
@@ -2052,8 +2079,7 @@ export function resolvedAlertsQueryOptions(scope: AlertScope | undefined) {
       return last && { alertId: last.alertId, openedAt: last.openedAt }
     },
     initialPageParam: undefined as
-      | { alertId: string; openedAt: number }
-      | undefined,
+      { alertId: string; openedAt: number } | undefined,
     staleTime: Infinity,
   })
 }
@@ -2063,6 +2089,42 @@ export function alertChannelsQueryOptions() {
   return queryOptions({
     queryKey: queryKeys.alertChannels,
     queryFn: () => getAlertChannels(),
+    staleTime: Infinity,
+  })
+}
+
+/** The viewer's workspaces, and those they're invited to. */
+export function myWorkspacesQueryOptions() {
+  return queryOptions({
+    queryKey: queryKeys.workspaces.mine,
+    queryFn: () => getMyWorkspaces(),
+    staleTime: Infinity,
+  })
+}
+
+/** Every workspace, for those who run Kiln. */
+export function workspaceDirectoryQueryOptions() {
+  return queryOptions({
+    queryKey: queryKeys.workspaces.directory,
+    queryFn: () => getWorkspaceDirectory(),
+    staleTime: Infinity,
+  })
+}
+
+/** One workspace, for whoever is in it or runs Kiln. */
+export function workspaceQueryOptions(id: string) {
+  return queryOptions({
+    queryKey: queryKeys.workspaces.detail(id),
+    queryFn: () => getWorkspace({ data: { workspaceId: id } }),
+    staleTime: Infinity,
+  })
+}
+
+/** The workspaces the viewer may add a Relay to. */
+export function relayWorkspacesQueryOptions() {
+  return queryOptions({
+    queryKey: queryKeys.workspaces.forRelays,
+    queryFn: () => getRelayWorkspaces(),
     staleTime: Infinity,
   })
 }

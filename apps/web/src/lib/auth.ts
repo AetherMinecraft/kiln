@@ -16,12 +16,13 @@ import type { RowDataPacket } from "mysql2/promise"
 import { Effect } from "effect"
 
 import { sendEmail } from "@/effect/email"
-import { forkAppEffect, reportAppError } from "@/effect/runtime"
+import { forkAppEffect, reportAppError, runAppEffect } from "@/effect/runtime"
 import { isAccountVerified } from "@/lib/account-policy"
 import { AuthCodeEmail } from "@/emails/auth-code-email"
 import { databasePool } from "@/lib/database"
 import { databaseTable, databaseTableName } from "@/lib/database-config"
 import { developmentBypassUserId } from "@/lib/development-bypass"
+import { developmentSignIn } from "@/lib/development-sign-in"
 import { parseDisplayName } from "@/lib/display-name"
 import {
   betterAuthSecrets,
@@ -44,6 +45,33 @@ const publicUrl = kilnPublicUrl()
 const authUrl = betterAuthUrl()
 const signupTrustedWithoutDelivery = () =>
   emailDeliveryConfig() === null && publicSignupEnabled()
+
+// Nobody is in no workspace (docs/workspaces.md). Their account is kept
+// either way.
+async function giveWorkspace(userId: string) {
+  const { ensureWorkspaceEffect } = await import("@/effect/own-workspaces")
+  const { announceOwnWorkspaceEffect } =
+    await import("@/lib/workspace-changes.server")
+  await runAppEffect(
+    "account.workspace",
+    ensureWorkspaceEffect(userId).pipe(
+      Effect.flatMap((made) =>
+        made ? announceOwnWorkspaceEffect(userId) : Effect.void
+      ),
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Could not give someone a workspace", cause)
+      )
+    )
+  )
+}
+
+// Their own workspace is called after them until it's given a name.
+async function announceName(userId: string) {
+  const { announceOwnWorkspaceEffect } =
+    await import("@/lib/workspace-changes.server")
+  await runAppEffect("account.name", announceOwnWorkspaceEffect(userId))
+}
+
 export const auth = betterAuth({
   appName: "Kiln",
   baseURL: authUrl.origin,
@@ -102,6 +130,10 @@ export const auth = betterAuth({
   },
   databaseHooks: {
     session: {
+      create: {
+        // In case it failed as their account was made.
+        after: (session) => giveWorkspace(session.userId),
+      },
       delete: {
         before: async (session) => {
           await recordBetterAuthAuthorizationChange(session.userId, [
@@ -143,6 +175,8 @@ export const auth = betterAuth({
           }
         },
         after: async (user) => {
+          // The first administrator gets theirs once they're set up as one.
+          if (user.role !== "admin") await giveWorkspace(user.id)
           if (!signupTrustedWithoutDelivery()) return
           await databasePool.execute(
             `INSERT INTO ${databaseTable("auth_audit")} (user_id, event, metadata, created_at)
@@ -206,6 +240,7 @@ export const auth = betterAuth({
             reauthenticate: true,
             userIds: [user.id],
           })
+          if (context?.path === "/update-user") await announceName(user.id)
         },
       },
       delete: {
@@ -291,6 +326,7 @@ export const auth = betterAuth({
         "/multi-session/set-active",
         "/multi-session/revoke",
         "/multi-session/remember-active",
+        "/development/sign-in",
       ])
       if (!onboardingPaths.has(context.path)) {
         const session = await getSessionFromCtx(context)
@@ -422,6 +458,7 @@ export const auth = betterAuth({
     passwordConfirmation(),
     multiSession({ maximumSessions: maximumBrowserAccounts }),
     browserAccountMemory(),
+    developmentSignIn(),
     tanstackStartCookies(),
   ],
 })
